@@ -5,7 +5,7 @@
 | ------------- | ----------------------------------------------------------------------------------- |
 | **planId**    | `ss-cluster`                                                                        |
 | **Milestone** | [M5](../../M5/README.md). Board 1 of the [semantic graph](../README.md#boards). Search design: [README](./README.md). |
-| **Duration**  | About 6 weeks. The replication layer and the layout (steps 4, 5, 9, and 10) are about half of it. |
+| **Duration**  | About 6 weeks. The replication layer and the layout (steps 4, 5, 10, and 11) are about half of it. |
 | **Board**     | [SS.state.yaml](./SS.state.yaml)                                                    |
 
 
@@ -13,37 +13,38 @@ Graph role, replication, and write order: [scale.md](../scale.md). Graph schema:
 
 This board builds everything [scale.md](../scale.md) designs: **surrealastic** (`crates/surrealastic`, replication and layout), the search cluster on it, three graph copies, recovery, failure detection, backups, and shard splits. Each search node is a full SurrealDB server with the **search schema only**. Every search shard and every wiki graph is a replica set of equal copies, written with a fence, a contiguous `lsn`, and a per-copy `_repl_log`. HA default is three search nodes and `replica_count = 1` ([README — high availability](./README.md#high-availability)).
 
-Steps 4–10 run on two search nodes and one graph node, so a search copy can be lost while writes and reads continue. Step 11 adds the third search node, so a replacement copy can land while the dead node is still gone. Step 12 gives the graph three copies acked on two. Step 13 adds backups and the log archive. Step 14 splits shards online.
+Steps 4–11 run on two search nodes and one graph node, so a search copy can be lost while writes and reads continue. Step 12 adds the third search node, so a replacement copy can land while the dead node is still gone. Step 13 gives the graph three copies acked on two. Step 14 adds backups and the log archive. Step 15 splits shards online.
 
 ## Where the board is
 
-Steps 1–7 are done (step 7 on 2026-10-08). Steps 8–14 are not started. Next is [step 8](#8-step-query). The [M4](../../M4/README.md) person pass does not block the board. Detail per step is the [summary](#steps-summary) below.
+Steps 1–9 are done (step 9 on 2026-11-01). Steps 10–15 are not started. Next is [step 10](#10-step-recover). The [M4](../../M4/README.md) person pass does not block the board. Detail per step is the [summary](#steps-summary) below.
 
-**Shipped.** Compose profile `graph` runs SurrealDB `v2.7.0`: one graph node (`:28730`, namespace `graph`, no `SEARCH` index) and two search nodes (`:28731`, `:28732`, namespace `search` only), one volume and a 1 GB cap each. Both search nodes have the BM25 indexes. Postgres holds the fixture wiki in `layout_db` (`shard_count` 2, `replica_count` 1); `search_cluster`, `search_node`, and `search_allocation` are gone. `crates/surrealastic` replicates any SurrealDB database and lays one out: the `repl_*` map, `layout_db`, a fenced writer lease, a guarded `_repl_log` in the same transaction as the data, fan-out with ack, rendezvous placement, and TLS. A layout write commits on one set, records each item in `_layout_item` and the commit’s item list in `_layout_commit`, then applies by `key % shard_count`, including a cursor entry on a shard with no items. A shard that cannot ack stays queued and is rebuilt from `_layout_commit` after its cursor. Refill reads the item table, not a sibling shard. The crate has no page, doc, or field hash. `venus-graph` projects one job with one `layout.write`: `hkey` is the item key, `doc_id` is the item, and `serve` holds `writer:{ws}`. After `last_flushed` commits, the sidecar upserts `graph_jobs`. `serve` claims that row with `SKIP LOCKED` and, with no fixture, records the sha.
+**Shipped.** Compose profile `graph` runs SurrealDB `v2.7.0`: one graph node (`:28730`, namespace `graph`, no `SEARCH` index) and two search nodes (`:28731`, `:28732`, namespace `search` only), one volume and a 1 GB cap each. Both search nodes have the BM25 indexes. Postgres holds the fixture wiki in `layout_db` (`shard_count` 2, `replica_count` 1); `search_cluster`, `search_node`, and `search_allocation` are gone. `crates/surrealastic` replicates any SurrealDB database and lays one out: the `repl_*` map, `layout_db`, a fenced writer lease, a guarded `_repl_log` in the same transaction as the data, fan-out with ack, rendezvous placement, and TLS. A layout write commits on one set, records each item in `_layout_item` and the commit’s item list in `_layout_commit`, then applies by `key % shard_count`, including a cursor entry on a shard with no items. A shard that cannot ack stays queued and is rebuilt from `_layout_commit` after its cursor. Refill reads the item table, not a sibling shard. The crate has no page, doc, or field hash. `venus-graph` projects one job with one `layout.write`: `hkey` is the item key, `doc_id` is the item, and `serve` holds `writer:{ws}`. After `last_flushed` commits, the sidecar upserts `graph_jobs`. `serve` claims that row with `SKIP LOCKED` and, with no fixture, records the sha. `serve` also starts the search router. `venus_graph::search` and `venus_graph::exact` read through it: a named doc is one shard, and a query does not read Postgres.
 
 **Layers.** The same six as [scale.md](../scale.md#layers). Replication and the layout are shipped.
 
 | Layer | Shipped | Still to build |
 |---|---|---|
-| **Venus** (`venus-graph`) | [6](#6-step-project) one `layout.write` per job, `hkey` as the item key, migrate into `layout_db`, `serve` holds the writer lease. [7](#7-step-enqueue) `graph_jobs` after flush; `serve` claims with `SKIP LOCKED` while it holds the writer lease. | [8](#8-step-query) the router. |
-| **Layout** (surrealastic) | [5](#5-step-layout) commit set, `_layout_item`, `_layout_commit`, shard cursor, queued apply, refill, `schema` hook. | [9](#9-step-recover) refill after a trimmed log, queue rebuild on takeover, an ahead shard copy refilled from the commit set. [14](#14-step-split) split and rebuild. |
-| **Replication** (surrealastic) | [4](#4-step-repl-core) log, fence, fan-out, placement. | [9](#9-step-recover) catch-up, snapshot, takeover fence, occupied lsn, hole fill, divergence, retention. [12](#12-step-graph-copies) graph ack 2 of 3. |
-| **Graph commit set** | One node, the graph schema, and one commit per job (`page.hkey`, headings, mentions, edges, `_layout_item`). | [12](#12-step-graph-copies) three copies. [13](#13-step-backup) archive and restore. |
-| **Search shards** | Two nodes. One database per shard copy. Items land by `hkey % shard_count`, each row carrying `indexed_sha`. | [11](#11-step-third-node) the third node, replacement, `removed`. |
-| **Postgres** | `repl_lease`, `repl_node`, `repl_set`, `repl_copy`, `layout_db`. Step 3’s `search_cluster` has been carried into `layout_db`. | [10](#10-step-monitor) node state. [11](#11-step-third-node) `repl_node_seq`. |
+| **Venus** (`venus-graph`) | [6](#6-step-project) one `layout.write` per job, `hkey` as the item key, migrate into `layout_db`, `serve` holds the writer lease. [7](#7-step-enqueue) `graph_jobs` after flush; `serve` claims with `SKIP LOCKED` while it holds the writer lease. [8](#8-step-query) the router: merged `@@`, one shard for a named doc, hedge, failover, hydrate. [9](#9-step-heading-keys) heading record ids, hydrate by `rid`. | — |
+| **Layout** (surrealastic) | [5](#5-step-layout) commit set, `_layout_item`, `_layout_commit`, shard cursor, queued apply, refill, `schema` hook. | [10](#10-step-recover) refill after a trimmed log, queue rebuild on takeover, an ahead shard copy refilled from the commit set. [15](#15-step-split) split and rebuild. |
+| **Replication** (surrealastic) | [4](#4-step-repl-core) log, fence, fan-out, placement. | [10](#10-step-recover) catch-up, snapshot, takeover fence, occupied lsn, hole fill, divergence, retention. [13](#13-step-graph-copies) graph ack 2 of 3. |
+| **Graph commit set** | One node, the graph schema, and one commit per job (`page.hkey`, headings, mentions, edges, `_layout_item`). | [13](#13-step-graph-copies) three copies. [14](#14-step-backup) archive and restore. |
+| **Search shards** | Two nodes. One database per shard copy. Items land by `hkey % shard_count`, each row carrying `indexed_sha`. | [12](#12-step-third-node) the third node, replacement, `removed`. |
+| **Postgres** | `repl_lease`, `repl_node`, `repl_set`, `repl_copy`, `layout_db`. Step 3’s `search_cluster` has been carried into `layout_db`. | [11](#11-step-monitor) node state. [12](#12-step-third-node) `repl_node_seq`. |
 
 **Further, by step.**
 
 | Step | Adds |
 |---|---|
 | [7](#7-step-enqueue) | `graph_jobs` after `last_flushed`. A down cluster does not fail a flush. |
-| [8](#8-step-query) | Word search across shards: two choices, one hedge, failover, `min_commit`, hydrate from the graph. |
-| [9](#9-step-recover) | A copy that missed entries catches up; a wiped copy returns by snapshot; a new writer keeps every acked entry and rebuilds the shard queue. |
-| [10](#10-step-monitor) | Nodes go `suspect`, `down`, and `up`. Each set is green, yellow, or red. |
-| [11](#11-step-third-node) | A third search node. A node down past the delay gets a replacement. `replica_count` stays 1. A removed node keeps its id. |
-| [12](#12-step-graph-copies) | Three graph copies, acked on two. Losing one does not stop graph writes. |
-| [13](#13-step-backup) | The graph log is archived before trim. A graph restores to any archived `lsn`. |
-| [14](#14-step-split) | The fixture wiki goes from 2 shards to 4 while writes and reads continue. A shrink is a new `epoch`. |
+| [8](#8-step-query) | Word search across shards: two choices, one hedge, failover, `min_commit`, hydrate from the graph. A named doc reads one shard. |
+| [9](#9-step-heading-keys) | A heading is `heading:[docId, blockId]`. Hydrate matches that record id, so two headings of one doc stay two hits. |
+| [10](#10-step-recover) | [Recover](./recover.md): a copy that missed entries catches up; a wiped copy returns by snapshot; a new writer keeps every acked entry and rebuilds the shard queue. |
+| [11](#11-step-monitor) | Nodes go `suspect`, `down`, and `up`. Each set is green, yellow, or red. |
+| [12](#12-step-third-node) | A third search node. A node down past the delay gets a replacement. `replica_count` stays 1. A removed node keeps its id. |
+| [13](#13-step-graph-copies) | Three graph copies, acked on two. Losing one does not stop graph writes. |
+| [14](#14-step-backup) | The graph log is archived before trim. A graph restores to any archived `lsn`. |
+| [15](#15-step-split) | The fixture wiki goes from 2 shards to 4 while writes and reads continue. A shrink is a new `epoch`. |
 
 ## Shape
 
@@ -53,24 +54,24 @@ End state of this board:
 surreal-graph    :28730  node 0  pool graph    zone 0   a copy of each wiki graph
 surreal-search-0 :28731  node 1  pool search   zone 1   copies by rendezvous
 surreal-search-1 :28732  node 2  pool search   zone 2   copies by rendezvous
-surreal-search-2 :28733  node 3  pool search   zone 3   step 11
-surreal-graph-1  :28734  node 4  pool graph    zone 4   step 12
-surreal-graph-2  :28735  node 5  pool graph    zone 5   step 12
+surreal-search-2 :28733  node 3  pool search   zone 3   step 12
+surreal-graph-1  :28734  node 4  pool graph    zone 4   step 13
+surreal-graph-2  :28735  node 5  pool graph    zone 5   step 13
 venus-graph serve        writer, router, monitor; crates/surrealastic linked in
 Postgres                 repl_lease, repl_node, repl_set, repl_copy, layout_db
-REPL_ARCHIVE_URL         file:// in dev and tests, s3:// in production   step 13
+REPL_ARCHIVE_URL         file:// in dev and tests, s3:// in production   step 14
 ```
 
 In dev, `node_id` is the port minus 28730, and the zone is the `node_id`. `node_id`s are never reused. Tests read homes from `repl_copy`. They do not hardcode which nodes a set lands on.
 
-Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endian, shifted right by 1. The layout applies `shard = key % shard_count` ([scale.md](../scale.md#shards)). The board’s fixture wiki uses `shard_count = 2`; a new wiki gets 1. With two copies per shard on two search nodes, both shards are on both nodes. Step 14 doubles the fixture wiki to 4 shards.
+Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endian, shifted right by 1. The layout applies `shard = key % shard_count` ([scale.md](../scale.md#shards)). The board’s fixture wiki uses `shard_count = 2`; a new wiki gets 1. With two copies per shard on two search nodes, both shards are on both nodes. Step 15 doubles the fixture wiki to 4 shards.
 
 ## Gate
 
 
 | Steps    | When                                                                                          |
 | -------- | --------------------------------------------------------------------------------------------- |
-| **1–14** | When `dependsOn` is done. Step 7 hooks after `last_flushed`. The M4 person pass does not block it. |
+| **1–15** | When `dependsOn` is done. Step 7 hooks after `last_flushed`. The M4 person pass does not block it. |
 
 
 
@@ -80,7 +81,7 @@ Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endia
 1. Profile `graph` starts three graph copies (`127.0.0.1:28730`, `:28734`, `:28735`) and three search nodes (`:28731`, `:28732`, `:28733`). One volume each. Search nodes have no graph namespace.
 2. `crates/surrealastic` has no Venus types. Every replicated write is a guarded log entry with `lsn`, `prev`, `prev_fence`, and `fence`, in one transaction with its data. Map in the `repl_*` tables and `layout_db`, no role column. Leases carry a `fence`.
 3. Fixture docs: one `layout.write`. The commit set acks with the items in `_layout_item`, then the layout applies each item by `key` and moves that shard’s `_layout:cursor`. A stale fence is refused. A copy that missed an entry refuses the next one with `gap`. Entries stay within 256 items and 4 MiB. A shard with no acking copy stays queued and is applied when a copy returns, without a second write; a new writer rebuilds that queue from the cursors. Every new copy gets its schema from `ensure`.
-4. `@@` merges every shard and never runs on a graph node. Two random choices, one hedge after p95, failover in the same request, `min_lsn`, `partial` after 2 s, hydrate within 100 ms, `unverified` when the graph does not answer. Reads continue while Postgres is down.
+4. `@@` merges every shard and never runs on a graph node. A named doc reads only `key % shard_count`. Two choices, one hedge after p95, failover in the same request, `min_lsn`, `partial` after 2 s, hydrate within 100 ms by record id, `unverified` when the graph does not answer. Two headings of one doc stay two hits. Reads continue while Postgres is down.
 5. A lagging copy catches up from another copy’s `_repl_log` when that log is the history just chosen. A wiped or too-far-behind copy returns by snapshot plus catch-up. A writer takeover stores the new fence before it chooses a reference or appends. On a graph set it propagates the reference tip before any new lsn, and it keeps every acked entry. An entry the majority can ack without is left divergent. A write that committed on fewer copies than `ack` keeps that lsn until it is acked or restored away. An lsn nobody committed, sitting under a newer lsn, is an empty log row. A divergent commit-set copy hands its tags to `lost`. A divergent shard copy is refilled from the commit set, not from its sibling. The log is trimmed. A search shard with no copy, or with a cursor behind the trimmed commit log, is refilled from `_layout_item` on the commit set, never from a sibling shard.
 6. Flush upserts `graph_jobs` after `last_flushed` and still commits if every SurrealDB process is down.
 7. A third search node takes a new copy after one node is stopped past the delay, `replica_count` still 1, `shard_count` still 2.
@@ -131,26 +132,26 @@ Every section of [scale.md](../scale.md) and the step that builds it.
 
 | scale.md                                        | Step |
 | ----------------------------------------------- | ---- |
-| The replication layer, replica sets and policy  | 4 (generic), 6 (Venus sets), 12 (graph policy) |
+| The replication layer, replica sets and policy  | 4 (generic), 6 (Venus sets), 13 (graph policy) |
 | The layout, commit set, key, queued apply, refill | 5  |
-| Item table `_layout_item`, shard cursor, `read` with `min_commit`, `lag` | 5; Venus items in 6; fresh reads in 8; refill after trim and queue rebuild in 9 |
+| Item table `_layout_item`, shard cursor, `read` with `min_commit`, `lag` | 5; Venus items in 6; fresh reads in 8; refill after trim and queue rebuild in 10 |
 | Schema: `schema(set)`, `ensure`, `define` entries | 5 (generic), 6 (Venus statements) |
 | The log, guarded write, body rule               | 4    |
 | Write path: one write, graph body, items        | 6    |
 | Write path: fan-out, one in flight, ack, `REPL_LAG_MAX` | 4 |
-| Write path: occupied lsn, empty hole fill, takeover fence | 9; graph short-of-ack in 12 |
-| Protocol, TLS                                   | 4 (WebSocket, TLS), 9 (export and import), 10 (probe) |
-| Catch-up, snapshot, writer takeover, divergence | 9; graph quorum in 12 |
-| Log retention                                   | 9; archive before trim in 13 |
-| Backups, point-in-time restore                  | 13   |
-| Read path                                       | 8    |
+| Write path: occupied lsn, empty hole fill, takeover fence | 10; graph short-of-ack in 13 |
+| Protocol, TLS                                   | 4 (WebSocket, TLS), 10 (export and import), 11 (probe) |
+| Catch-up, snapshot, writer takeover, divergence | 10; graph quorum in 13 |
+| Log retention                                   | 10; archive before trim in 14 |
+| Backups, point-in-time restore                  | 14   |
+| Read path                                       | 8; heading record ids in 9 |
 | Placement (rendezvous, zones, weight)           | 4    |
-| Replacement and join, draining                  | 11   |
+| Replacement and join, draining                  | 12   |
 | Shards: `hkey` as the item key, new wiki gets 1 | 6    |
-| Shards: split, epoch rebuild, trigger, cap      | 14   |
-| Failure detection, health                       | 10; health levels from 4 |
-| Node ids from `repl_node_seq`, state `removed`  | 11   |
-| Restore, case by case                           | 9, 10, 11, 12, 13 |
+| Shards: split, epoch rebuild, trigger, cap      | 15   |
+| Failure detection, health                       | 11; health levels from 4 |
+| Node ids from `repl_node_seq`, state `removed`  | 12   |
+| Restore, case by case                           | 10, 11, 12, 13, 14 |
 | Postgres tables, lease statement                | 4 (`repl_*`), 5 (`layout_db`) |
 | Compared with Elasticsearch; Tantivy upgrade    | [Tantivy](../tantivy/plan.md), optional board 4. This board keeps SurrealDB `SEARCH`. |
 
@@ -170,13 +171,14 @@ What each step **adds** to the product (not how to test it — that is under eac
 | [5](#5-step-layout)       | [`step-layout`](#5-step-layout)             | ✅ **done.** `surrealastic` layout: commit set, `_layout_item`, `key % shard_count`, shard cursor, queued apply, refill, `schema` hook. |
 | [6](#6-step-project)      | [`step-project`](#6-step-project)           | ✅ **done.** Venus bodies on the layout: `hkey` as `key`, `doc_id` as item, `search_cluster` migrated into `layout_db`, one write per job. |
 | [7](#7-step-enqueue)      | [`step-enqueue`](#7-step-enqueue)           | ✅ **done.** `graph_jobs` after flush. A down cluster does not fail a flush. One writer claims the row. |
-| [8](#8-step-query)        | [`step-query`](#8-step-query)               | **pending.** Router: map cache, two choices, hedge, failover, `min_lsn`, merge, hydrate.      |
-| [9](#9-step-recover)      | [`step-recover`](#9-step-recover)           | **pending.** Catch-up, snapshot, takeover with the fence stored first, divergence, occupied lsn, hole fill, retention. Shard refill stays in the layout. |
-| [10](#10-step-monitor)      | [`step-monitor`](#10-step-monitor)           | **pending.** Monitor lease, probes, node states, position sweep, writer reactions.           |
-| [11](#11-step-third-node) | [`step-third-node`](#11-step-third-node)    | **pending.** Third node joins by rendezvous, replacement after the delay, draining, `removed` state, ids never reused. R stays 1. |
-| [12](#12-step-graph-copies) | [`step-graph-copies`](#12-step-graph-copies) | **pending.** Three graph copies, ack 2 of 3, quorum takeover, graph `lost`.               |
-| [13](#13-step-backup)     | [`step-backup`](#13-step-backup)            | **pending.** Log archive, nightly export, point-in-time restore, graph `rebuild`.            |
-| [14](#14-step-split)      | [`step-split`](#14-step-split)              | **pending.** Split by doubling, epoch rebuild, trigger, cap.                                 |
+| [8](#8-step-query)        | [`step-query`](#8-step-query)               | ✅ **done.** Router: map cache, two choices, hedge, failover, `min_lsn`, merge, hydrate. A named doc reads one set. |
+| [9](#9-step-heading-keys) | [`step-heading-keys`](#9-step-heading-keys) | ✅ **done.** Heading id `heading:[docId, blockId]`. Hydrate matches `rid`, so two headings of one doc stay two hits. |
+| [10](#10-step-recover)      | [`step-recover`](#10-step-recover)           | **pending.** [Recover](./recover.md), eight steps: catch-up, snapshot, occupied lsn, hole, takeover, divergence, shard repair, retention. |
+| [11](#11-step-monitor)      | [`step-monitor`](#11-step-monitor)           | **pending.** Monitor lease, probes, node states, position sweep, writer reactions.           |
+| [12](#12-step-third-node) | [`step-third-node`](#12-step-third-node)    | **pending.** Third node joins by rendezvous, replacement after the delay, draining, `removed` state, ids never reused. R stays 1. |
+| [13](#13-step-graph-copies) | [`step-graph-copies`](#13-step-graph-copies) | **pending.** Three graph copies, ack 2 of 3, quorum takeover, graph `lost`.               |
+| [14](#14-step-backup)     | [`step-backup`](#14-step-backup)            | **pending.** Log archive, nightly export, point-in-time restore, graph `rebuild`.            |
+| [15](#15-step-split)      | [`step-split`](#15-step-split)              | **pending.** Split by doubling, epoch rebuild, trigger, cap.                                 |
 
 
 
@@ -191,7 +193,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 1. step-recon
 
-[Back to overall summary](#steps-summary). Steps: **1** · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: **1** · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                                  |
@@ -242,7 +244,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 2. step-compose
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · **2** · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · **2** · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
@@ -293,7 +295,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 3. step-schema
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · **3** · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · **3** · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
@@ -342,7 +344,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 4. step-repl-core
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · **4** · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · **4** · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
@@ -363,8 +365,8 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 - `ensure(set)` on each copy: creates the database and `_repl` / `_repl_log` ([scale.md — the log](../scale.md#the-log)). `_repl_log` ids are integers.
 - Guarded write ([scale.md](../scale.md#guarded-write)): one SurrealQL transaction per entry with the five checks, the body, the `_repl_log` `UPSERT`, and the `_repl:state` update. Replies `ok`, `already`, `fenced`, `gap at N`, `divergent`, each with the copy’s `applied_lsn` and `applied_fence`.
 - Body rule: bodies are built from `upsert(id, content)`, `delete(id)`, `delete_range(table, from, to)`, and `insert_relation(id, in, out, content)`, with parameters bound. Raw SurrealQL is refused if it contains `rand::`, `time::now`, `CREATE` without an id, `+=`, or `-=`. `at` and any time value are parameters filled once by the writer.
-- Writer: one queue per set. On claim, the head is the highest `applied_lsn` among reachable copies (full takeover in step 9, including the fence write before any new data entry). Entry `n` is `head + 1`, `prev = n − 1`, `prev_fence` = fence of the head entry.
-- Fan-out ([scale.md — write path](../scale.md#write-path)): every `in_sync` copy of the set in parallel. One entry in flight per copy, in `lsn` order. The call returns when `ack` copies answered `ok` or `already`. The other copies keep their entry in flight. A copy that replies `gap`, times out, or falls `REPL_LAG_MAX` behind becomes `lagging` and leaves the live stream. `fenced` stops this writer. `repl_copy` is written only when a copy changes state. An lsn that committed on fewer copies than `ack`, and an empty row for an lsn nobody committed, are step 9.
+- Writer: one queue per set. On claim, the head is the highest `applied_lsn` among reachable copies (full takeover in step 10, including the fence write before any new data entry). Entry `n` is `head + 1`, `prev = n − 1`, `prev_fence` = fence of the head entry.
+- Fan-out ([scale.md — write path](../scale.md#write-path)): every `in_sync` copy of the set in parallel. One entry in flight per copy, in `lsn` order. The call returns when `ack` copies answered `ok` or `already`. The other copies keep their entry in flight. A copy that replies `gap`, times out, or falls `REPL_LAG_MAX` behind becomes `lagging` and leaves the live stream. `fenced` stops this writer. `repl_copy` is written only when a copy changes state. An lsn that committed on fewer copies than `ack`, and an empty row for an lsn nobody committed, are step 10.
 - Connections: one WebSocket per node per process, signed in once, requests multiplexed. `wss://` URLs use `rustls` with the configured CA. No compression.
 - Placement ([scale.md — placement](../scale.md#placement)): a pure function `homes(set_id, copies, members)` with xxh3 rendezvous, `weight`, the zone rule, `node_id` tie-break, `down` nodes still members, `draining` nodes not. Fewer zones than `copies` returns fewer homes.
 - Health per set from `repl_copy` and `repl_node`: green, yellow, red ([scale.md — failure detection](../scale.md#failure-detection)).
@@ -420,7 +422,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 5. step-layout
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · **5** · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · **5** · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
@@ -490,7 +492,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 6. step-project
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · **6** · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · **6** · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
@@ -513,7 +515,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
   1. `commit_body`: that job’s pages (with `hkey`), headings, mentions, and outbound edges, replacing that doc’s rows.
   2. One item per doc: `key = hkey`, `item = doc_id`, `tag` the job id, `rids` the doc’s search record ids, `body` that doc’s search rows (delete on its id range, then upsert), each row carrying the page’s `indexed_sha`. A removed doc is a `delete` item.
   3. The call returns the graph commit. Not acked: the job stays pending, and nothing is applied to a shard. Venus does not set `search_error` and does not stamp `search_sha` from a shard ack.
-- Hooks only on the commit set: `rebuild` and `lost`. Search shards are the layout’s. Step 9 and step 12 call the graph hooks.
+- Hooks only on the commit set: `rebuild` and `lost`. Search shards are the layout’s. Step 10 and step 13 call the graph hooks.
 - Two fixture docs, chosen so `hkey % 2` differs. Each: one heading with `body`, one `mention` kind `uuid`. No file read. A bulk fixture of 300 small docs for the entry limit.
 - Binary `venus-graph serve`: runs migrate, then holds the writer lease and the layout for each workspace in `VENUS_GRAPH_WORKSPACES`. Steps 7, 8, and 10 add the claim loop, the router, and the monitor to it.
 
@@ -560,7 +562,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 7. step-enqueue
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · **7** · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · **7** · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                              |
@@ -607,7 +609,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 8. step-query
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · **8** · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · **8** · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
@@ -617,23 +619,24 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | **title**     | Router: merged search, hedging, failover, fresh reads   |
 | **dependsOn** | `step-project`                                          |
 | **kind**      | implement                                               |
-| **status**    | **pending** ([board](./SS.state.yaml); breakpoint `human`) |
+| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`) |
 
 
 #### Work
 
 Layer `read` ([scale.md — read path](../scale.md#read-path)):
 
-- Map: `repl_set`, `repl_node`, `repl_copy`, and `layout_db` in memory. Reload on `NOTIFY repl_map` and every 30 s. A failed reload keeps the old map.
+- Map: `repl_set`, `repl_node`, `repl_copy`, and `layout_db` in memory. Reload on `NOTIFY repl_map` and every 30 s. A failed reload keeps the old map. A dropped notify connection backs off and connects again. The last router drop stops that task.
 - Pick: candidates are `in_sync` copies on `up` nodes, else `suspect`. Two at random; the one with fewer requests in flight; a tie goes to the lower recent latency.
-- Hedge: per-copy p95 latency, floor `REPL_HEDGE_FLOOR_MS`. After it, send the same read to another candidate. First answer wins. One hedge per set per request.
-- Fail over: a connection error or timeout tries the next candidate in the same request and ejects that node locally for 5 s. No Postgres write.
-- Fresh read: with `min_lsn`, the read starts with the `_repl:state` check and throws `behind`; a copy that is behind fails over. On a shard set, layout `read` with `min_commit` checks `_layout:cursor.commit` the same way; no copy at `min_commit` lists the shard in `partial` with reason `behind`.
+- Hedge: per-copy p95 latency, floor `REPL_HEDGE_FLOOR_MS`. After it, send the same read to another candidate. First answer wins. One hedge per set per request. `REPL_SPECULATIVE=failover` skips that timer and sends the second copy only after an error. A hedge that fails ejects only that copy and leaves the first copy running.
+- Fail over: a connection error or timeout tries the next candidate in the same request and ejects that node locally for 5 s. No Postgres write. A statement the database rejects is returned as that error, and the node stays eligible.
+- Fresh read: with `min_lsn`, the read starts with the `_repl:state` check and throws `behind`; a copy that is behind fails over. On a shard set, `min_commit` checks `_layout:cursor.commit` the same way. A copy that answers and is short of it, or no in-sync copy, lists the shard in `partial` with reason `behind`. A copy that does not answer is `timeout`.
 
 Venus search on it:
 
-- `@@` to every search set of the wiki’s current layout: top `k + offset` by `search::score` per set; merge, remove duplicate record ids, cut. A set with no answer within `SEARCH_SHARD_TIMEOUT_MS` is listed in `partial` with reason `timeout`.
-- A search after a job passes that job’s commit as `min_commit`. Packs report word search as lagging when `lag(db)` is above 0.
+- `@@` with no doc reads every search set of the wiki’s current layout, started together: top `k + offset` by `search::score` per set. Arrivals are merged as they settle, then duplicate record ids are removed and the list is cut. Each set has its own `SEARCH_SHARD_TIMEOUT_MS`. A set that does not answer is listed in `partial` with reason `timeout`.
+- `@@` that names a `doc_id` passes `key = hkey` and reads only the set `key % shard_count`. The layout names that set; Venus does not compute the shard number. The other sets are not dialed and are not listed in `partial`. During a split, reads stay on the current count, so that is the count used.
+- A search after a job passes that job’s commit as `min_commit`. Packs report word search as lagging when the writer’s commit head is above a shard cursor it has applied. An unknown cursor, including a probe that did not answer, does not mark the pack lagging. The query does not read Postgres for that flag.
 - Hydrate: one batched graph read within `SEARCH_HYDRATE_MS`. A hit whose graph row is gone is dropped. No graph answer: hits from search rows (title, `git_path`, heading text, `block_id`), marked `unverified`.
 - `mention.norm` exact lookup reads the graph set only. Packs read any in-sync graph copy, with `min_lsn` of the job that produced them.
 - Library API only (`venus_graph::search`, `venus_graph::exact`), started inside `venus-graph serve`.
@@ -643,6 +646,7 @@ Venus search on it:
 #### Do not
 
 - Read from a `lagging` or `joining` copy.
+- Dial a search set that does not hold the doc when the caller passed a `doc_id`.
 - Run `@@` on a graph node.
 - Read Postgres per query.
 - Serve the browser.
@@ -655,13 +659,14 @@ Venus search on it:
 | Name          | Pass                                                                                                                            |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | Merged words  | The query returns both fixture headings, one from each shard, no duplicates. :28730 has no `SEARCH` index.                      |
+| One doc       | Pause the shard that does not hold doc 0. `@@` with that `doc_id` returns its heading and does not list the paused shard in `partial`. The same query without a `doc_id` lists that shard with reason `timeout`. |
 | Exact         | `norm` on the graph finds the UUID while both search nodes are stopped.                                                        |
 | Spread        | 1 000 reads of one set split between its two copies within 40–60%.                                                             |
 | Failover      | Stop :28731. `@@` returns both docs from :28732 in the same request. No `repl_copy` or `repl_node` row changes.                  |
 | Hedge         | Pause the copy the router picked. The answer comes from the other copy after about p95, not after the timeout. One hedge sent. |
 | Fresh read    | A read with `min_lsn` of the last write never answers from a copy behind it; it fails over.                                    |
-| Fresh words   | Pause :28732, project a new heading for doc 0, resume :28732 without catch-up done. `@@` with `min_commit` of that job never returns the old heading; with no copy at it, the shard is in `partial` with reason `behind`. |
-| Partial       | Pause both copies of shard 1. Within 2 s, hits from shard 0 return and shard 1 is in `partial` with reason `timeout`.          |
+| Fresh words   | Pause :28732, project a new heading for doc 0, resume :28732 without catch-up done. `@@` with `min_commit` of that job never returns the old heading. A copy that answers and is short of that commit, or no in-sync copy, lists the shard with reason `behind`. A copy that does not answer lists `timeout`. |
+| Partial       | Pause both copies of shard 1. Within 2 s, hits from shard 0 return and shard 1 is in `partial` with reason `timeout`. Two shards that do not answer still finish within one shard timeout. |
 | Pack lag      | With shard 1 queued, a pack says word search lags; after apply it does not.                                                     |
 | Graph down    | Stop :28730. `@@` returns both headings, marked `unverified`.                                                                   |
 | Dropped hit   | Delete doc 0 on the graph only. Its search hit is not returned.                                                                |
@@ -674,16 +679,70 @@ Venus search on it:
 
 
 
-<a id="9-step-recover"></a>
+<a id="9-step-heading-keys"></a>
 
-### 9. step-recover
+### 9. step-heading-keys
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · **9** · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · **9** · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
 | ------------- | ------------------------------------------------------- |
 | **n**         | 9                                                       |
+| **id**        | `step-heading-keys`                                     |
+| **title**     | Heading record ids, hydrate by `rid`                    |
+| **dependsOn** | `step-query`                                            |
+| **kind**      | implement                                               |
+| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`) |
+
+
+#### Work
+
+[Heading keys](./heading-keys.md). The record id is the hydrate key. Its parts belong to the table.
+
+- A heading is `heading:[docId, blockId]` on the graph and on the search shard. The search item’s `rids` list that id. The fixture’s one heading keeps block id `h1`.
+- `@@` returns `type::string(id) AS rid`. Hydrate reads those records from the graph in one batch, within `SEARCH_HYDRATE_MS`, and keeps the reply in a map keyed by `rid`.
+- A heading copies `text`, `block_id`, and `level` from that record, and `title` and `git_path` from `page:⟨docId⟩`. The score stays from the search row.
+- A hit is dropped only when its `rid` is missing. An empty page title stays on the hit.
+- Mention and page ids are declared the same way (`mention:[docId, blockId, kind, start]`, `page:⟨docId⟩`). This step does not make `@@` return mentions. Adding a table declares its id and its field list. The map key stays `rid`.
+
+
+
+#### Do not
+
+- Key the hydrate map by `doc_id`.
+- Drop a hit because `title` is null.
+- Teach `surrealastic` `doc_id` or `block_id`.
+- Change `hkey` or which shard a doc lands on.
+
+
+
+#### Test scenarios
+
+
+| Name            | Pass                                                                                                      |
+| --------------- | --------------------------------------------------------------------------------------------------------- |
+| Two headings    | One doc with block ids `h1` and `h2`. `@@` returns both texts, each with its own `block_id`.              |
+| Missing heading | Delete one heading on the graph. That hit is gone. The other heading of the same doc remains.             |
+| Empty title     | A page with an empty title still returns its heading.                                                     |
+| One heading     | Each fixture doc still returns its one heading.                                                           |
+
+
+- **How:** `cargo test -p venus-graph --test query` with profile `graph` up.
+
+
+
+
+<a id="10-step-recover"></a>
+
+### 10. step-recover
+
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · **10** · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+
+
+|               |                                                         |
+| ------------- | ------------------------------------------------------- |
+| **n**         | 10                                                       |
 | **id**        | `step-recover`                                          |
 | **title**     | Catch-up, snapshot, takeover, divergence, retention     |
 | **dependsOn** | `step-project`                                          |
@@ -693,16 +752,18 @@ Venus search on it:
 
 #### Work
 
-- Catch-up ([scale.md](../scale.md#catch-up)): on `gap at N` or a `lagging` copy, read `_repl_log:N+1..` from an in-sync copy of that set, `REPL_CATCHUP_BATCH` entries per range read, and replay each as a guarded write in order on that set’s queue. At the head, the copy rejoins the live stream as `in_sync`.
-- Snapshot ([scale.md](../scale.md#snapshot)) when a copy is new, empty, behind the oldest retained entry, or divergent: read `L0` and its fence from the source, `GET /export`, recreate the target database, `POST /import`, set `_repl:state`, catch up from `L0`. At most `REPL_MAX_BUILDS_PER_NODE` snapshots into one node at once; the rest queue.
-- Takeover ([scale.md](../scale.md#writer-takeover)): on claim, read `_repl:state` from `copies − ack + 1` copies when `ack > 1`, else from every reachable copy. Fewer answer: that set’s writes wait. Store the new `fence` on each copy in that read with `UPDATE _repl:state SET fence = $fence WHERE applied_lsn = $seen AND fence < $fence` before any data entry and before the reference is chosen. Zero rows: read again. Continue only when each of those copies has the new fence and `applied_lsn` is unchanged since the fence write. On a graph set the highest `(applied_lsn, applied_fence)` in that stable majority is the reference. Propagate its last entry to the other copies before any new lsn. An entry that majority does not contain is left on its copy as divergent. A `lagging` copy is not picked while enough others answer.
-- A search shard does not take its ahead copy as the source for the sibling. Empty that copy and refill it from `_layout_item` and `_layout_commit`. Continue from a copy that can still ack.
-- Occupied lsn ([scale.md — when a write does not reach ack](../scale.md#when-a-write-does-not-reach-ack)): `Ok(lsn)` only at `ack`. While a body has committed on fewer copies than `ack` and a resend can still succeed, that lsn stays occupied and the same entry is resent (`already` on a copy that has it). The caller does not submit a second body. When the other copies rejected the body itself, restore the copies that committed back to `prev`, roll the tip back, and return the error. `lost` is not called.
-- Hole fill: when every copy rejected an entry and a newer lsn is already issued, commit an empty `_repl_log` row at the failed lsn with tag `hole`, then resend the successors. `rollback_head` runs only when that lsn is still the tip and nobody committed it. `lost` ignores `hole`.
-- Divergence ([scale.md](../scale.md#divergence)): on `divergent`, find the common point (highest `lsn` where the copy’s and the reference’s `(lsn, fence)` agree). A graph copy is snapshotted from the reference. On the commit set, pass the tags past that point to `lost(set, tags)`, skipping `hole`. The owner’s re-run is a new lsn after that tail is outside the reference. A shard copy is emptied and refilled from the commit set. Do not call the owner. Do not read the sibling shard’s `_repl_log`.
-- No copy left on a shard, or its cursor below the oldest retained commit entry: the layout refills it from `_layout_item` ([scale.md — refill](../scale.md#refill)). No copy left on the commit set: call `rebuild(set)`.
-- Takeover on the layout: the new writer reads each shard’s `_layout:cursor` and applies `_layout_commit` after it in order. A delete is in that list.
-- Retention ([scale.md](../scale.md#log-retention)): delete `_repl_log:..=X` where every copy of the set has applied `X`, and anything past `REPL_LOG_RETAIN` (24 h, or beyond the newest 1M entries). A copy behind the oldest entry returns through a snapshot. Commit-set retention does not wait for shard cursors.
+[Recover](./recover.md). Eight steps, in order. Each step’s scenarios are its own tests. `REPL_CATCHUP_BATCH`, `REPL_MAX_BUILDS_PER_NODE`, and `REPL_LOG_RETAIN` keep the [scale.md defaults](../scale.md#defaults).
+
+| # | Step | Adds |
+| --- | --- | --- |
+| 1 | [Catch-up](./recover.md#1-catch-up) | Replay `_repl_log` after a gap on that set’s queue. |
+| 2 | [Snapshot](./recover.md#2-snapshot) | Export, import, catch up from `L0`. |
+| 3 | [Occupied lsn](./recover.md#3-occupied-lsn) | A short ack keeps its `lsn`, or the committed copies return to `prev`. |
+| 4 | [Hole](./recover.md#4-hole) | An `lsn` nobody committed, under a newer `lsn`, is an empty row tagged `hole`. |
+| 5 | [Takeover](./recover.md#5-takeover) | Store the new fence, then choose the reference and fill the other copy. |
+| 6 | [Divergence](./recover.md#6-divergence) | Divergent copy is snapshotted from the reference. |
+| 7 | [Shard repair](./recover.md#7-shard-repair) | An ahead or missing shard copy is refilled from the commit set. Queued commits apply in order. |
+| 8 | [Retention](./recover.md#8-retention) | Trim what every copy has applied, and anything past `REPL_LOG_RETAIN`. |
 
 
 
@@ -716,49 +777,40 @@ Venus search on it:
 - Leave an lsn with no `_repl_log` row under an issued successor.
 - Run catch-up and live writes for one set on different queues.
 - Trim entries a reachable copy has not applied, unless they are past `REPL_LOG_RETAIN`.
-- Move a copy to another node (step 11).
+- Move a copy to another node (step 12).
 
 
 
 #### Test scenarios
 
+Each row lives on its step in [recover.md](./recover.md). The step 10 suite is still both commands below. Run a step’s own How line while that step is in progress.
 
-| Name           | Pass                                                                                                                            |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Catch-up       | Stop :28732, project a new body for doc 0, start :28732. Its next entry gets `gap at N`. Only `_repl_log` entries after N are replayed from :28731. Copy `in_sync`. Green. |
-| Batch          | :28732 misses 1 200 entries. Catch-up uses three range reads of at most 500.                                                     |
-| Wiped, log kept | Remove :28732’s volume while the log still starts at 1. The copies return by replay from 1, without a snapshot.                |
-| Wiped, trimmed | Remove :28732’s volume after the log is trimmed. The copies return by snapshot from :28731 plus catch-up, with the same `(applied_lsn, applied_fence)` and rows. |
-| Fuzzy export   | Writes continue during the export. After catch-up from `L0`, both copies have the same rows.                                    |
-| Build cap      | Three snapshots into one node: never more than two at once.                                                                      |
-| Takeover       | Stop the writer after :28731 committed an entry and before :28732 did. A second process claims the lease, stores the new fence on the reachable copies with `applied_lsn` unchanged, picks :28731 as reference, and fills :28732. No acked entry is missing. |
-| Fence first    | After claim and before the first data entry, every copy in the read set has `_repl:state.fence` equal to the new fence. An entry that still carries the old fence is refused `fenced` and does not advance `applied_lsn`. |
-| Occupied lsn   | `ack` 2. One copy commits, the other rejects the body. The committed copy is restored to `prev`, the caller receives the error, and a retry is a single new log row. The rejected body is absent. A resendable miss (transport) keeps the same lsn until the second copy answers `already` or `ok`. |
-| Hole           | Two overlapping writes. The older body fails on every copy after the newer lsn is issued. An empty `_repl_log` row with tag `hole` occupies the older lsn, the newer body commits after it, and both copies have a contiguous log. |
-| Divergent      | Commit an entry on :28732 only under the old fence. Pause :28732, take over (reference :28731), write one entry, resume :28732. Its next write replies `divergent`. The owner hook is not called. :28732 is rebuilt by snapshot from :28731. This set is its own source of truth, not a layout shard. |
-| Shard divergent | One copy of shard 1 has an entry the other does not. Takeover continues from the copy that can still ack. The ahead copy is emptied and refilled from `_layout_item` and `_layout_commit`. Shard 0 is not read. The owner hook is not called. |
-| Rebuild        | Wipe both copies of shard 0. The layout refills it from `_layout_item` (`key % 2 = 0`). Shard 1 is not read. The owner hook is not called. |
-| Refill after trim | Stop both copies of shard 1, write and trim the commit set past shard 1’s cursor, start them. Shard 1 is refilled from `_layout_item` into empty databases, then catches up; a doc deleted during the outage is gone, and no `_repl_log` read goes below `L0`. |
-| Queued takeover | Pause shard 1, write two commits, stop the writer. A second process claims the lease and applies both commits to shard 1 in order from its cursor. |
-| Retention      | After every copy applies 100 entries, they are deleted with one range delete. With :28732 down, entries it lacks stay until `REPL_LOG_RETAIN`. |
-| Retention cap  | With `REPL_LOG_RETAIN` set to 50 entries and :28732 down, the log keeps the newest 50; :28732 returns by snapshot.                  |
-
+| Step | Scenarios |
+| --- | --- |
+| [1 Catch-up](./recover.md#1-catch-up) | Catch-up, Batch, Wiped log kept |
+| [2 Snapshot](./recover.md#2-snapshot) | Wiped trimmed, Fuzzy export, Build cap |
+| [3 Occupied lsn](./recover.md#3-occupied-lsn) | Occupied lsn |
+| [4 Hole](./recover.md#4-hole) | Hole |
+| [5 Takeover](./recover.md#5-takeover) | Fence first, Takeover |
+| [6 Divergence](./recover.md#6-divergence) | Divergent |
+| [7 Shard repair](./recover.md#7-shard-repair) | Shard divergent, Rebuild, Queued takeover |
+| [8 Retention](./recover.md#8-retention) | Retention, Retention cap, Refill after trim |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault` and `cargo test -p venus-graph --test hooks`, with profile `graph` up.
 
 
 
 
-<a id="10-step-monitor"></a>
+<a id="11-step-monitor"></a>
 
-### 10. step-monitor
+### 11. step-monitor
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · **10** · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · **11** · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
 | ------------- | ------------------------------------------------------- |
-| **n**         | 10                                                       |
+| **n**         | 11                                                       |
 | **id**        | `step-monitor`                                          |
 | **title**     | Monitor, node states, writer reactions                  |
 | **dependsOn** | `step-recover`                                          |
@@ -771,7 +823,7 @@ Venus search on it:
 - Monitor ([scale.md — failure detection](../scale.md#failure-detection)) in `venus-graph serve`, under lease `monitor` (10 s, renewed every 3 s). Any `serve` process can take it over.
 - Probe every `REPL_PROBE_MS`: `GET /health` plus a one-row read of `_repl:state` in one database on that node.
 - States: `up` → `suspect` after 3 missed probes; `suspect` → `down` after `REPL_DOWN_MS`; any → `up` on the first good probe. `draining` is set by an operator and left alone. Each change writes `repl_node.state` and `state_at` and sends `NOTIFY repl_map`.
-- Writers react: `down` → stop sending to that node’s copies, mark them `lagging`, start the replacement delay (used in step 11); `up` → catch up its lagging copies.
+- Writers react: `down` → stop sending to that node’s copies, mark them `lagging`, start the replacement delay (used in step 12); `up` → catch up its lagging copies.
 - Routers prefer copies not on `suspect` nodes.
 - Position sweep: every 30 s the writer reads `_repl:state` of copies it has not written recently and updates `repl_copy.applied_lsn` when it changed.
 
@@ -803,16 +855,16 @@ Venus search on it:
 
 
 
-<a id="11-step-third-node"></a>
+<a id="12-step-third-node"></a>
 
-### 11. step-third-node
+### 12. step-third-node
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · **11** · [12](#12-step-graph-copies) · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · **12** · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
 | ------------- | ------------------------------------------------------- |
-| **n**         | 11                                                      |
+| **n**         | 12                                                      |
 | **id**        | `step-third-node`                                       |
 | **title**     | Third search node joins; replacement; draining          |
 | **dependsOn** | `step-monitor`                                          |
@@ -863,16 +915,16 @@ Venus search on it:
 
 
 
-<a id="12-step-graph-copies"></a>
+<a id="13-step-graph-copies"></a>
 
-### 12. step-graph-copies
+### 13. step-graph-copies
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · **12** · [13](#13-step-backup) · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · **13** · [14](#14-step-backup) · [15](#15-step-split)
 
 
 |               |                                                         |
 | ------------- | ------------------------------------------------------- |
-| **n**         | 12                                                      |
+| **n**         | 13                                                      |
 | **id**        | `step-graph-copies`                                     |
 | **title**     | Three graph copies, ack 2 of 3                          |
 | **dependsOn** | `step-monitor`                                          |
@@ -920,16 +972,16 @@ Venus search on it:
 
 
 
-<a id="13-step-backup"></a>
+<a id="14-step-backup"></a>
 
-### 13. step-backup
+### 14. step-backup
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · **13** · [14](#14-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · **14** · [15](#15-step-split)
 
 
 |               |                                                         |
 | ------------- | ------------------------------------------------------- |
-| **n**         | 13                                                      |
+| **n**         | 14                                                      |
 | **id**        | `step-backup`                                           |
 | **title**     | Log archive, nightly export, point-in-time restore      |
 | **dependsOn** | `step-graph-copies`                                     |
@@ -972,16 +1024,16 @@ Venus search on it:
 
 
 
-<a id="14-step-split"></a>
+<a id="15-step-split"></a>
 
-### 14. step-split
+### 15. step-split
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-recover) · [10](#10-step-monitor) · [11](#11-step-third-node) · [12](#12-step-graph-copies) · [13](#13-step-backup) · **14**
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · **15**
 
 
 |               |                                                         |
 | ------------- | ------------------------------------------------------- |
-| **n**         | 14                                                      |
+| **n**         | 15                                                      |
 | **id**        | `step-split`                                            |
 | **title**     | Split by doubling, epoch rebuild                        |
 | **dependsOn** | `step-third-node`                                       |
@@ -993,7 +1045,7 @@ Venus search on it:
 
 - Split `c → 2c` ([scale.md — shards](../scale.md#shards)):
   1. Set `shard_count_next = 2c`. Create sets `search:{ws}:{epoch}:{s + c}` on their rendezvous homes. Fill them in one refill pass over `_layout_item`: set `s + c` takes the items whose `key % 2c = s + c`.
-  2. Live writes apply to both shard counts. Reads stay on `c`.
+  2. Live writes apply to both shard counts. Reads stay on `c`. A named doc is read from `key % shard_count` of that count.
   3. When every new set has an in-sync copy whose cursor is at the commit head, flip in one Postgres transaction: `shard_count = 2c`, `shard_count_next = null`.
   4. One entry per old set deletes the items where `key % 2c ≠ s`, by the `rids` stored in `_layout_item`. The router removes duplicate ids until then.
 - Rebuild (any other change, including a shrink): `epoch + 1`, new sets filled by a refill pass over `_layout_item`, dual writes, flip, then drop the old epoch’s sets and databases. The owner is not called.

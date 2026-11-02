@@ -66,6 +66,8 @@ struct Inner {
     apply: tokio::sync::Mutex<()>,
     /// Last TCP probe. The write path trusts this and does not dial.
     probes: tokio::sync::Mutex<HashMap<String, bool>>,
+    /// Shard cursor last applied by this process. A missing shard is unknown.
+    cursors: tokio::sync::Mutex<HashMap<i32, i64>>,
 }
 
 pub struct Layout {
@@ -183,6 +185,7 @@ impl Layout {
             queue: tokio::sync::Mutex::new(BTreeMap::new()),
             apply: tokio::sync::Mutex::new(()),
             probes: tokio::sync::Mutex::new(HashMap::new()),
+            cursors: tokio::sync::Mutex::new(HashMap::new()),
         });
         rebuild_queue(&inner).await?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -275,6 +278,23 @@ impl Layout {
             });
         }
         Ok(out)
+    }
+
+    /// Commit head minus the cursors this process has applied.
+    /// A shard with no remembered cursor is omitted, so a missed probe is not behind.
+    pub async fn cached_lag(&self) -> Vec<ShardLag> {
+        let db = self.db().await;
+        let head = self.inner.writer.head(&db.commit_set).await;
+        let cursors = self.inner.cursors.lock().await;
+        (0..span(&db))
+            .filter_map(|shard| {
+                let cursor = cursors.get(&shard).copied()?;
+                Some(ShardLag {
+                    shard,
+                    behind: head.saturating_sub(cursor),
+                })
+            })
+            .collect()
     }
 
     /// One guarded entry of `DEFINE` / `REMOVE` statements on `set_id`.
@@ -407,7 +427,16 @@ impl Inner {
             let tag = entry_tag(pack);
             self.writer.write(&set_id, body, &tag).await?;
         }
+        self.note_cursor(shard, commit).await;
         Ok(())
+    }
+
+    async fn note_cursor(&self, shard: i32, commit: i64) {
+        let mut cursors = self.cursors.lock().await;
+        let slot = cursors.entry(shard).or_insert(0);
+        if commit > *slot {
+            *slot = commit;
+        }
     }
 
     async fn ready(&self, set_id: &str) -> anyhow::Result<bool> {
@@ -734,6 +763,7 @@ impl Inner {
             let body = shard_body(pack, l0, last)?;
             self.writer.write(&set_id, body, "refill").await?;
         }
+        self.note_cursor(shard, l0).await;
         let head = self.writer.head(&db.commit_set).await;
         if head > l0 {
             let later = read_commits(&self.cluster, &commit, log_tail_start(l0), head).await?;
@@ -1321,7 +1351,7 @@ pub async fn remove_database(
     Ok(())
 }
 
-async fn node_ready(url: &str) -> bool {
+pub(crate) async fn node_ready(url: &str) -> bool {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || probe(&url))
         .await

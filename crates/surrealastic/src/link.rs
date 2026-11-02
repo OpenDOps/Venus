@@ -19,6 +19,7 @@ use crate::guard::{classify, script, ApplyReply, ApplyStatus, Entry};
 pub struct Conn {
     db: Surreal<Client>,
     gate: Mutex<()>,
+    url: String,
 }
 
 pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>> {
@@ -105,16 +106,24 @@ pub async fn cached(
     url: &str,
     config: &Config,
 ) -> anyhow::Result<Arc<Conn>> {
-    if let Some(conn) = map.lock().await.get(node_id) {
-        return Ok(Arc::clone(conn));
+    {
+        let guard = map.lock().await;
+        if let Some(conn) = guard.get(node_id) {
+            if conn.url == url {
+                return Ok(Arc::clone(conn));
+            }
+        }
     }
     let conn = Arc::new(Conn {
         db: dial(url, config).await?,
         gate: Mutex::new(()),
+        url: url.to_string(),
     });
     let mut guard = map.lock().await;
     if let Some(existing) = guard.get(node_id) {
-        return Ok(Arc::clone(existing));
+        if existing.url == url {
+            return Ok(Arc::clone(existing));
+        }
     }
     guard.insert(node_id.to_string(), Arc::clone(&conn));
     Ok(conn)
@@ -331,6 +340,70 @@ pub async fn state_of(conn: &Conn, namespace: &str, database: &str) -> anyhow::R
         field_i64(&text, "applied_lsn").unwrap_or(0),
         field_i64(&text, "applied_fence").unwrap_or(0),
     ))
+}
+
+/// Like `query_json`, but a leading `LET` does not hide the `SELECT`.
+pub async fn query_json_last(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    sql: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let script = format!(
+        "USE NS {} DB {}; {sql}",
+        quoted(namespace),
+        quoted(database)
+    );
+    let _gate = conn.gate.lock().await;
+    let mut response = conn
+        .db
+        .query(script)
+        .await
+        .with_context(|| format!("query {sql}"))?;
+    let mut last = None;
+    let mut failed: Option<String> = None;
+    for index in 0usize..16 {
+        match response.take::<surrealdb::Value>(index) {
+            Ok(value) => {
+                let text = value.to_string();
+                if text == "NONE" {
+                    continue;
+                }
+                let json = if let Ok(json) =
+                    surrealdb::value::from_value::<serde_json::Value>(value.clone())
+                {
+                    json
+                } else if let Some(parsed) = surreal_display_json(&text) {
+                    parsed
+                } else {
+                    serde_json::Value::String(text)
+                };
+                if json.is_array() {
+                    last = Some(json);
+                } else if last.as_ref().is_none_or(|kept| !kept.is_array()) {
+                    last = Some(json);
+                }
+            }
+            Err(err) => {
+                let text = error_text(&err);
+                if text.contains("Query index") || text.contains("out of bounds") {
+                    break;
+                }
+                if text.contains("not executed") {
+                    continue;
+                }
+                failed = Some(text);
+            }
+        }
+    }
+    if let Some(err) = failed {
+        if err.to_ascii_lowercase().contains("behind")
+            || last.as_ref().is_none_or(|kept| !kept.is_array())
+        {
+            anyhow::bail!(err);
+        }
+    }
+    Ok(last.unwrap_or(serde_json::Value::Null))
 }
 
 pub async fn query_json(

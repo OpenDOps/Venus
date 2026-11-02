@@ -23,7 +23,9 @@ async fn main() -> anyhow::Result<()> {
         .map(str::to_string)
         .collect();
     let holder = format!("venus-graph-{}", std::process::id());
-    let held = venus_graph::serve(&database_url, &list, &holder, Config::from_env()).await?;
+    let served = venus_graph::serve(&database_url, &list, &holder, Config::from_env()).await?;
+    let held = served.layouts;
+    let _router = served.router;
     if held.iter().all(Option::is_none) {
         return Ok(());
     }

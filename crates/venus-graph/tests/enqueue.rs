@@ -176,6 +176,7 @@ fn sample() -> Doc {
         indexed_sha: "sha-1".into(),
         heading: "Overview".into(),
         body: "body of doca".into(),
+        extra_headings: Vec::new(),
         mention: "11111111-1111-4111-8111-111111111111".into(),
         remove: false,
     }

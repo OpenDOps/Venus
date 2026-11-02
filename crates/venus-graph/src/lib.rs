@@ -7,6 +7,7 @@ mod hkey;
 mod jobs;
 mod migrate;
 mod project;
+mod query;
 mod schema;
 
 pub use allocation::{
@@ -17,7 +18,8 @@ pub use allocation::{
 pub use hkey::hkey;
 pub use jobs::{claim_job, record_sha, write_job, GraphJob, GRAPH_JOBS_DDL};
 pub use migrate::migrate_surreal;
-pub use project::{open_writer, project, serve, Doc, GraphOwner};
+pub use project::{open_writer, project, serve, Doc, GraphOwner, HeadingBlock, Served};
+pub use query::{exact, search, ExactHit, Hit, SearchOut};
 pub use schema::{accept_graph_schema, accept_search_schema, graph_surql, search_surql};
 
 /// Docker image for the graph process and every search node.
@@ -35,7 +37,7 @@ pub const DEV_SHARD_COUNT: u32 = 2;
 pub const DEV_REPLICA_COUNT: u32 = 1;
 pub const DEV_SEARCH_NODES: u32 = 2;
 
-/// HA default, step 11: a third search node. `replica_count` stays 1.
+/// HA default, step 12: a third search node. `replica_count` stays 1.
 pub const HA_SEARCH_NODES: u32 = 3;
 pub const HA_REPLICA_COUNT: u32 = 1;
 

@@ -1,6 +1,6 @@
 //! ss-cluster step-recon.
 //! Binary: search nodes are `surrealdb/surrealdb:v2` and do not create namespace `graph`.
-//! HA default: exit 7 is three nodes and `replica_count = 1` (step 11).
+//! HA default: exit 7 is three nodes and `replica_count = 1` (step 12).
 //! Coverage: every default in scale.md has a step; no designed part is a non-goal.
 //! Flush `jobs` stay the snapshotter queue.
 //! Copies: every copy of a replica set is equal. No leader copy, no promotion.
@@ -125,14 +125,14 @@ fn ha_default() {
         "replica_count 2 stays a non-goal"
     );
 
-    let third = between(PLAN, "### 11. step-third-node", "### 12. step-graph-copies");
+    let third = between(PLAN, "### 12. step-third-node", "### 13. step-graph-copies");
     assert!(
         third.contains("`shard_count` and `replica_count` stay 2 and 1"),
-        "step 11 keeps shard_count 2 and replica_count 1"
+        "step 12 keeps shard_count 2 and replica_count 1"
     );
     assert!(
         third.contains("Set `replica_count` to 2."),
-        "step 11 must refuse replica_count 2"
+        "step 12 must refuse replica_count 2"
     );
 
     let ha = between(README, "## High availability", "## Rebuild");
@@ -198,7 +198,7 @@ fn copies() {
     for (name, text) in [
         ("scale.md", SCALE),
         ("README cluster", cluster),
-        ("steps 4–13", steps),
+        ("steps 4–15", steps),
     ] {
         assert!(
             !names_leader(text),
@@ -241,14 +241,14 @@ fn copies() {
     for scenario in ["| Placement", "| Fenced", "| Gap", "| One copy down"] {
         assert!(core.contains(scenario), "step 4 must test {scenario}");
     }
-    let third = between(PLAN, "### 11. step-third-node", "### 12. step-graph-copies");
+    let third = between(PLAN, "### 12. step-third-node", "### 13. step-graph-copies");
     assert!(
         third.contains("rendezvous") && third.contains("REPL_REALLOCATE_DELAY_MS"),
-        "step 11 joins by rendezvous and waits the reallocate delay"
+        "step 12 joins by rendezvous and waits the reallocate delay"
     );
-    let graph = between(PLAN, "### 12. step-graph-copies", "### 13. step-backup");
+    let graph = between(PLAN, "### 13. step-graph-copies", "### 14. step-backup");
     for scenario in ["| Majority ack", "| No lost ack", "| Divergent"] {
-        assert!(graph.contains(scenario), "step 11 must test {scenario}");
+        assert!(graph.contains(scenario), "step 13 must test {scenario}");
     }
 }
 
@@ -268,7 +268,7 @@ fn coverage() {
         "scale.md defaults must name its settings"
     );
     for name in names {
-        assert!(steps.contains(name), "steps 4–13 must use {name}");
+        assert!(steps.contains(name), "steps 4–15 must use {name}");
     }
 
     let non_goals = between(PLAN, "## Non-goals", "## Constraints");
@@ -280,10 +280,10 @@ fn coverage() {
     }
     for (step, scenario) in [
         ("### 8. step-query", "| Hedge"),
-        ("### 9. step-recover", "| Divergent"),
-        ("### 10. step-monitor", "| Monitor"),
-        ("### 13. step-backup", "| Point in time"),
-        ("### 14. step-split", "| No early flip"),
+        ("### 10. step-recover", "| Divergent"),
+        ("### 11. step-monitor", "| Monitor"),
+        ("### 14. step-backup", "| Point in time"),
+        ("### 15. step-split", "| No early flip"),
     ] {
         let rest = between(PLAN, step, "## After this board");
         let body = rest.split("\n### ").next().unwrap_or(rest);

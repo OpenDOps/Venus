@@ -116,36 +116,49 @@ steps:
         evidence: "2026-10-08 cargo test -p venus-graph --test enqueue — one worker holds writer:{ws}; the other's write is fenced. The claim records the sha."
   step-query: # 8
     n: 8
-    state: pending
+    state: done
     breakpoint: human
     pr: null
-  step-recover: # 9
+    dodResults:
+      - name: Query
+        status: pass
+        evidence: "2026-10-24 cargo test -p venus-graph --test query — merged words, one doc, exact, spread, failover, hedge, fresh read, fresh words, partial, pack lag, graph down, dropped hit, postgres down, map reload. Profile graph."
+  step-heading-keys: # 9
     n: 9
-    state: pending
+    state: done
     breakpoint: human
     pr: null
-  step-monitor: # 10
+    dodResults:
+      - name: Heading keys
+        status: pass
+        evidence: "2026-11-01 cargo test -p venus-graph --test query — two headings, missing heading, empty title, one heading. Profile graph."
+  step-recover: # 10
     n: 10
     state: pending
     breakpoint: human
     pr: null
-  step-third-node: # 11
+  step-monitor: # 11
     n: 11
     state: pending
     breakpoint: human
     pr: null
-  step-graph-copies: # 12
+  step-third-node: # 12
     n: 12
     state: pending
     breakpoint: human
     pr: null
-  step-backup: # 13
+  step-graph-copies: # 13
     n: 13
     state: pending
     breakpoint: human
     pr: null
-  step-split: # 14
+  step-backup: # 14
     n: 14
+    state: pending
+    breakpoint: human
+    pr: null
+  step-split: # 15
+    n: 15
     state: pending
     breakpoint: human
     pr: null

@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use serde_json::json;
-use surrealastic::{Body, BoxFut, Cluster, Config, Item, Layout, Owner};
+use surrealastic::{Body, BoxFut, Cluster, Config, Item, Layout, Owner, Router};
 
 use crate::hkey::hkey;
 use crate::schema::{graph_surql, search_surql};
 use crate::{db_id, ensure_wiki, migrate_allocation, wiki_layout, DEV_REPLICA_COUNT};
 
 /// A document in one job. `remove` deletes its graph rows and its search item.
+/// The first heading is `heading` and `body`, stored as block id `h1`.
+/// `extra_headings` are further headings of the same page.
 #[derive(Debug, Clone)]
 pub struct Doc {
     pub doc_id: String,
@@ -21,12 +23,22 @@ pub struct Doc {
     pub indexed_sha: String,
     pub heading: String,
     pub body: String,
+    pub extra_headings: Vec<HeadingBlock>,
     pub mention: String,
     pub remove: bool,
 }
 
+/// One heading besides the document's first. Its record id is
+/// `heading:[docId, blockId]`.
+#[derive(Debug, Clone)]
+pub struct HeadingBlock {
+    pub block_id: String,
+    pub text: String,
+    pub body: String,
+}
+
 /// Schema for the commit set and for each shard set. `rebuild` and `lost` run
-/// only when the set is the commit set. Step 9 and step 12 call them.
+/// only when the set is the commit set. Step 10 and step 13 call them.
 pub struct GraphOwner;
 
 impl Owner for GraphOwner {
@@ -82,14 +94,21 @@ pub async fn open_writer(
     }
 }
 
+/// Layouts this process holds, and the router started with them.
+pub struct Served {
+    pub layouts: Vec<Option<Layout>>,
+    pub router: Router,
+}
+
 /// Migrate, then hold the layout for each workspace. A workspace with no row
 /// yet is created with `shard_count = 1`. A held lease yields `None` and no write.
+/// The router listens for map changes for the life of the returned value.
 pub async fn serve(
     database_url: &str,
     workspaces: &[String],
     holder: &str,
     config: Config,
-) -> anyhow::Result<Vec<Option<Layout>>> {
+) -> anyhow::Result<Served> {
     migrate_allocation(database_url).await?;
     for ws in workspaces {
         if wiki_layout(database_url, ws).await.is_err() {
@@ -109,7 +128,11 @@ pub async fn serve(
     for ws in workspaces {
         held.push(open_writer(&cluster, ws, holder).await?);
     }
-    Ok(held)
+    let router = Router::start(cluster).await.context("search router")?;
+    Ok(Served {
+        layouts: held,
+        router,
+    })
 }
 
 /// Replace each document's graph rows and record one search item. One call,
@@ -123,53 +146,69 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
             anyhow::bail!("doc id must be letters and digits");
         }
         let key = hkey(&doc.doc_id);
-        let page = rid("page", &doc.doc_id, "");
-        let heading = rid("heading", &doc.doc_id, "h");
-        let mention = rid("mention", &doc.doc_id, "m");
-        let contains = rid("contains", &doc.doc_id, "c");
-        let mentions = rid("mentions", &doc.doc_id, "e");
-        body = body
-            .delete(&contains)
-            .delete(&mentions)
-            .delete(&mention)
-            .delete(&heading)
-            .delete(&page);
+        let page = page_id(&doc.doc_id);
+        let headings = heading_blocks(doc)?;
+        let mention = mention_id(&doc.doc_id, "h1", "uuid", 0);
+        let mentions = plain_id("mentions", &doc.doc_id, "h1");
+        body = body.delete(&mentions).delete(&mention).delete(&page);
+        for block in &headings {
+            body = body.delete(&block.contains).delete(&block.id);
+        }
+        let mut rids = vec![page.clone()];
+        rids.extend(headings.iter().map(|block| block.id.clone()));
+        rids.push(mention.clone());
         if doc.remove {
             items.push(Item {
                 key,
                 item: doc.doc_id.clone(),
                 tag: job_id.to_string(),
-                rids: vec![page, heading, mention],
+                rids,
                 body: Body::new(),
                 delete: true,
             });
             continue;
         }
-        let digest = body_hash(&doc.body);
+        body = body.upsert(
+            &page,
+            json!({
+                "git_path": doc.git_path,
+                "title": doc.title,
+                "indexed_sha": doc.indexed_sha,
+                "hkey": key,
+                "pass": 1,
+                "incremental_count": 0,
+            }),
+        );
+        for block in &headings {
+            body = body
+                .upsert(
+                    &block.id,
+                    json!({
+                        "doc_id": doc.doc_id,
+                        "block_id": block.block_id,
+                        "level": 1,
+                        "text": block.text,
+                        "body": block.body,
+                        "body_hash": body_hash(&block.body),
+                        "indexed_sha": doc.indexed_sha,
+                    }),
+                )
+                .insert_relation(
+                    &block.contains,
+                    &page,
+                    &block.id,
+                    json!({
+                        "source": "outline",
+                        "from_doc": doc.doc_id,
+                        "indexed_sha": doc.indexed_sha,
+                    }),
+                );
+        }
+        let primary = headings
+            .iter()
+            .find(|block| block.block_id == "h1")
+            .expect("h1");
         body = body
-            .upsert(
-                &page,
-                json!({
-                    "git_path": doc.git_path,
-                    "title": doc.title,
-                    "indexed_sha": doc.indexed_sha,
-                    "hkey": key,
-                    "pass": 1,
-                    "incremental_count": 0,
-                }),
-            )
-            .upsert(
-                &heading,
-                json!({
-                    "doc_id": doc.doc_id,
-                    "block_id": "h1",
-                    "level": 1,
-                    "text": doc.heading,
-                    "body": doc.body,
-                    "body_hash": digest,
-                    "indexed_sha": doc.indexed_sha,
-                }),
-            )
             .upsert(
                 &mention,
                 json!({
@@ -185,18 +224,8 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                 }),
             )
             .insert_relation(
-                &contains,
-                &page,
-                &heading,
-                json!({
-                    "source": "outline",
-                    "from_doc": doc.doc_id,
-                    "indexed_sha": doc.indexed_sha,
-                }),
-            )
-            .insert_relation(
                 &mentions,
-                &heading,
+                &primary.id,
                 &mention,
                 json!({
                     "source": "extract",
@@ -204,45 +233,47 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                     "indexed_sha": doc.indexed_sha,
                 }),
             );
-        let search = Body::new()
-            .delete(&page)
-            .delete(&heading)
-            .delete(&mention)
-            .upsert(
-                &page,
-                json!({
-                    "git_path": doc.git_path,
-                    "title": doc.title,
-                    "indexed_sha": doc.indexed_sha,
-                }),
-            )
-            .upsert(
-                &heading,
+        let mut search = Body::new().delete(&page).delete(&mention);
+        for block in &headings {
+            search = search.delete(&block.id);
+        }
+        search = search.upsert(
+            &page,
+            json!({
+                "git_path": doc.git_path,
+                "title": doc.title,
+                "indexed_sha": doc.indexed_sha,
+            }),
+        );
+        for block in &headings {
+            search = search.upsert(
+                &block.id,
                 json!({
                     "doc_id": doc.doc_id,
-                    "block_id": "h1",
+                    "block_id": block.block_id,
                     "level": 1,
-                    "text": doc.heading,
-                    "body": doc.body,
-                    "indexed_sha": doc.indexed_sha,
-                }),
-            )
-            .upsert(
-                &mention,
-                json!({
-                    "doc_id": doc.doc_id,
-                    "block_id": "h1",
-                    "kind": "uuid",
-                    "text": doc.mention,
-                    "norm": doc.mention,
+                    "text": block.text,
+                    "body": block.body,
                     "indexed_sha": doc.indexed_sha,
                 }),
             );
+        }
+        search = search.upsert(
+            &mention,
+            json!({
+                "doc_id": doc.doc_id,
+                "block_id": "h1",
+                "kind": "uuid",
+                "text": doc.mention,
+                "norm": doc.mention,
+                "indexed_sha": doc.indexed_sha,
+            }),
+        );
         items.push(Item {
             key,
             item: doc.doc_id.clone(),
             tag: job_id.to_string(),
-            rids: vec![page, heading, mention],
+            rids,
             body: search,
             delete: false,
         });
@@ -253,8 +284,69 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
         .with_context(|| format!("project {job_id}"))
 }
 
-fn rid(table: &str, doc_id: &str, suffix: &str) -> String {
-    format!("{table}:{doc_id}{suffix}")
+struct WrittenHeading {
+    block_id: String,
+    text: String,
+    body: String,
+    id: String,
+    contains: String,
+}
+
+fn heading_blocks(doc: &Doc) -> anyhow::Result<Vec<WrittenHeading>> {
+    let mut blocks = vec![WrittenHeading {
+        block_id: "h1".to_string(),
+        text: doc.heading.clone(),
+        body: doc.body.clone(),
+        id: heading_id(&doc.doc_id, "h1"),
+        contains: plain_id("contains", &doc.doc_id, "h1"),
+    }];
+    for extra in &doc.extra_headings {
+        if !blocks.iter().any(|block| block.block_id == extra.block_id) {
+            blocks.push(WrittenHeading {
+                id: heading_id(&doc.doc_id, &extra.block_id),
+                contains: plain_id("contains", &doc.doc_id, &extra.block_id),
+                block_id: extra.block_id.clone(),
+                text: extra.text.clone(),
+                body: extra.body.clone(),
+            });
+            continue;
+        }
+        anyhow::bail!("heading block id {} repeats", extra.block_id);
+    }
+    Ok(blocks)
+}
+
+fn page_id(doc_id: &str) -> String {
+    format!("page:{doc_id}")
+}
+
+fn heading_id(doc_id: &str, block_id: &str) -> String {
+    format!("heading:[{}, {}]", quoted(doc_id), quoted(block_id))
+}
+
+fn mention_id(doc_id: &str, block_id: &str, kind: &str, start: i64) -> String {
+    format!(
+        "mention:[{}, {}, {}, {start}]",
+        quoted(doc_id),
+        quoted(block_id),
+        quoted(kind)
+    )
+}
+
+fn plain_id(table: &str, doc_id: &str, suffix: &str) -> String {
+    format!("{table}:{doc_id}{}", quoted_bare(suffix))
+}
+
+fn quoted(part: &str) -> String {
+    format!("'{}'", quoted_bare(part))
+}
+
+fn quoted_bare(part: &str) -> String {
+    assert!(
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "record id part {part}"
+    );
+    part.to_string()
 }
 
 fn body_hash(body: &str) -> String {

@@ -18,10 +18,15 @@ pub struct Config {
     pub log_retain: Duration,
     pub log_retain_entries: u64,
     pub probe: Duration,
+    /// How often the router reloads the map when `NOTIFY repl_map` does not fire.
+    pub map_reload: Duration,
     pub down: Duration,
     pub reallocate_delay: Duration,
     pub max_builds_per_node: u32,
     pub hedge_floor: Duration,
+    /// Second copy on a slow read. `failover` waits for an error. `hedge` sends
+    /// the same read after this copy's p95.
+    pub speculative: Speculative,
     pub shard_timeout: Duration,
     pub hydrate: Duration,
     pub p95_target: Duration,
@@ -47,10 +52,12 @@ impl Config {
             log_retain: Duration::from_secs(env_u64("REPL_LOG_RETAIN_SECS", 24 * 60 * 60)),
             log_retain_entries: env_u64("REPL_LOG_RETAIN", 1_000_000),
             probe: Duration::from_millis(env_u64("REPL_PROBE_MS", 1_000)),
+            map_reload: Duration::from_millis(env_u64("REPL_MAP_RELOAD_MS", 30_000)),
             down: Duration::from_millis(env_u64("REPL_DOWN_MS", 10_000)),
             reallocate_delay: Duration::from_millis(env_u64("REPL_REALLOCATE_DELAY_MS", 60_000)),
             max_builds_per_node: env_u64("REPL_MAX_BUILDS_PER_NODE", 2) as u32,
             hedge_floor: Duration::from_millis(env_u64("REPL_HEDGE_FLOOR_MS", 20)),
+            speculative: speculative_from(env::var("REPL_SPECULATIVE").ok().as_deref()),
             shard_timeout: Duration::from_millis(env_u64("SEARCH_SHARD_TIMEOUT_MS", 2_000)),
             hydrate: Duration::from_millis(env_u64("SEARCH_HYDRATE_MS", 100)),
             p95_target: Duration::from_millis(env_u64("SEARCH_P95_TARGET_MS", 200)),
@@ -61,6 +68,22 @@ impl Config {
             surreal_pass: env_string("SURREAL_PASS", "venus"),
             tls_ca: env_string("REPL_TLS_CA", ""),
         }
+    }
+}
+
+/// When a second copy is tried for one read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speculative {
+    /// After the first copy returns an error.
+    Failover,
+    /// After the first copy's own p95, when it has not answered yet.
+    Hedge,
+}
+
+pub(crate) fn speculative_from(value: Option<&str>) -> Speculative {
+    match value.map(str::trim) {
+        Some(text) if text.eq_ignore_ascii_case("failover") => Speculative::Failover,
+        _ => Speculative::Hedge,
     }
 }
 
@@ -76,4 +99,19 @@ fn env_string(name: &str, default: &str) -> String {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| default.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{speculative_from, Speculative};
+
+    #[test]
+    fn speculative_env() {
+        assert_eq!(speculative_from(None), Speculative::Hedge);
+        assert_eq!(speculative_from(Some("")), Speculative::Hedge);
+        assert_eq!(speculative_from(Some("hedge")), Speculative::Hedge);
+        assert_eq!(speculative_from(Some("Hedge")), Speculative::Hedge);
+        assert_eq!(speculative_from(Some("failover")), Speculative::Failover);
+        assert_eq!(speculative_from(Some("Failover")), Speculative::Failover);
+    }
 }

@@ -243,7 +243,7 @@ Each shard database holds one row, `_layout:cursor`, with `commit`: the highest 
 | Queue | A shard’s pending commits are those after its cursor, up to the commit head. |
 | Takeover | The new writer reads each shard’s cursor and applies `_layout_commit` from the next lsn through the commit head, in order. A delete is still in that list when the item row is already gone. |
 | Behind the log | A cursor below the oldest retained commit entry: that shard is refilled. |
-| Fresh read | `read(db, query, min_commit)` starts each shard read with `if _layout:cursor.commit < $min_commit THROW "behind"`. A copy that is behind fails over. No copy at `min_commit`: the shard is in `partial` with reason `behind`. |
+| Fresh read | `read(db, query, min_commit)` starts each shard read with `if _layout:cursor.commit < $min_commit THROW "behind"`. A copy that is behind fails over. A copy that answers and is short of `min_commit`, or no in-sync copy, lists the shard in `partial` with reason `behind`. A copy that does not answer uses the shard timeout and lists `timeout`. |
 | Lag | `lag(db)` is the commit head minus each shard’s cursor. A pack may say that word search lags. |
 
 ### Refill
@@ -397,18 +397,18 @@ Restore is a snapshot import from the backup, then a replay from the archive up 
 
 ## Read path
 
-1. **Map.** The router keeps `repl_set`, `repl_node`, `repl_copy`, and `layout_db` in memory. A change sends `NOTIFY repl_map`. The router also reloads every 30 s. Postgres being down does not stop reads.
+1. **Map.** The router keeps `repl_set`, `repl_node`, `repl_copy`, and `layout_db` in memory. A change sends `NOTIFY repl_map`. The router also reloads every 30 s. A dropped notify connection backs off and connects again. A failed reload keeps the old map. Postgres being down does not stop reads. The last router drop stops that task.
 2. **Pick.** Candidates are `in_sync` copies on nodes that are `up` (else `suspect`). Pick two at random and use the one with fewer requests in flight. A tie goes to the lower recent latency.
-3. **Hedge.** If that copy has not answered after its p95 latency (floor `REPL_HEDGE_FLOOR_MS`, 20 ms), send the same read to another candidate. The first answer wins. One hedge per set per request.
-4. **Fail over.** A connection error or a timeout tries the next candidate in the same request. The router ejects that node locally for 5 s. It does not write Postgres.
+3. **Hedge.** `REPL_SPECULATIVE` is `hedge` (default) or `failover`. In `hedge`, if that copy has not answered after its p95 latency (floor `REPL_HEDGE_FLOOR_MS`, 20 ms), send the same read to another candidate. The first answer wins. One hedge per set per request. A hedge that fails ejects only that copy and leaves the first copy running. In `failover`, the second copy is sent only after the first returns an error.
+4. **Fail over.** A connection error or a timeout tries the next candidate in the same request. The router ejects that node locally for 5 s. It does not write Postgres. A statement the database rejects is returned as that error, and the node stays eligible. `behind` stays the cursor and `applied_lsn` check.
 5. **Fresh read.** A caller may send `min_lsn`. The read starts with `if _repl:state.applied_lsn < $min_lsn THROW "behind"`, and a copy that is behind fails over to the next.
 
 For `@@`:
 
-6. Each search set returns its top `k + offset` by `search::score`. The router merges, removes duplicate record ids, and cuts. A shard with no answer within `SEARCH_SHARD_TIMEOUT_MS` (2 s) is listed in `partial` with reason `timeout`; a shard with no copy at `min_commit` is listed with reason `behind`.
-7. **Hydrate.** One batched read of the graph set, budget `SEARCH_HYDRATE_MS` (100 ms). A hit whose graph row is gone is dropped. When no graph copy answers, hits are built from search rows (title, `git_path`, heading text, `block_id`) and marked `unverified`.
+6. With no key, each search set returns its top `k + offset` by `search::score`. The sets start together, and each has its own `SEARCH_SHARD_TIMEOUT_MS` (2 s). Arrivals are merged as they settle. A set that does not answer is listed in `partial` with reason `timeout` and does not add its timeout onto the next set. With a key, only the set `key % shard_count` is read; the other sets are not dialed and are not listed in `partial`. The router removes duplicate record ids and cuts. A copy that answers and whose cursor is short of `min_commit`, or no in-sync copy, is listed with reason `behind`. During a split, the count in that modulo is the current `shard_count` (reads stay on it until the flip).
+7. **Hydrate.** One batched read of the graph set, budget `SEARCH_HYDRATE_MS` (100 ms). The hit matches the graph record by its record id ([heading keys](./search-scale/heading-keys.md)): a heading is `heading:[docId, blockId]`. A hit whose record is gone is dropped. An empty page title stays on the hit. When no graph copy answers, hits are built from search rows (title, `git_path`, heading text, `block_id`) and marked `unverified`.
 
-Packs read any in-sync graph copy, with `min_lsn` set to the job that produced them when they must see it. Word search in a pack passes that job’s commit as `min_commit`, and the pack says word search lags when `lag(db)` is above 0.
+Packs read any in-sync graph copy, with `min_lsn` set to the job that produced them when they must see it. Word search in a pack passes that job’s commit as `min_commit`. The pack says word search lags when the commit head the writer already has is above a shard cursor it has applied. A shard whose cursor is unknown, including a copy that does not answer, does not mark the pack lagging. That check does not read Postgres.
 
 Scores are per shard. A new wiki has one shard, so its scores are comparable. BM25 scores a term 0 when it appears in half or more rows of that copy.
 
@@ -614,6 +614,7 @@ No row returned: another process holds the lease. A writer that cannot renew sto
 | `REPL_REALLOCATE_DELAY_MS` | 60 000 (tests set it low) |
 | `REPL_MAX_BUILDS_PER_NODE` | 2 |
 | `REPL_HEDGE_FLOOR_MS` | 20 |
+| `REPL_SPECULATIVE` | `hedge` (`failover` waits for an error) |
 | `SEARCH_SHARD_TIMEOUT_MS` | 2 000 |
 | `SEARCH_HYDRATE_MS` | 100 |
 | `SEARCH_P95_TARGET_MS` | 200 (split trigger) |

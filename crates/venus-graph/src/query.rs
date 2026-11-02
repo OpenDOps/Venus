@@ -1,0 +1,335 @@
+//! Word search and exact lookup. The layout names the shard. This module does not.
+//! SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::Context;
+use serde_json::Value;
+use surrealastic::{PartialShard, Router};
+
+use crate::hkey::hkey;
+use crate::{commit_set_id, db_id};
+
+/// One merged hit. `unverified` means the graph did not answer, so the fields
+/// came from the search row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub id: String,
+    pub doc_id: String,
+    pub title: String,
+    pub git_path: String,
+    pub text: String,
+    pub block_id: String,
+    pub level: i64,
+    pub score: f64,
+    pub unverified: bool,
+}
+
+/// A word search. `lagging` is true when any shard cursor is behind the commit head.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchOut {
+    pub hits: Vec<Hit>,
+    pub partial: Vec<PartialShard>,
+    pub lagging: bool,
+}
+
+/// An exact `mention.norm` match. Read from the graph set only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactHit {
+    pub doc_id: String,
+    pub norm: String,
+}
+
+/// `@@` across the wiki, or across the one shard that holds `doc_id`.
+pub async fn search(
+    router: &Router,
+    layout: &surrealastic::Layout,
+    ws: &str,
+    words: &str,
+    k: u32,
+    offset: u32,
+    doc_id: Option<&str>,
+    min_commit: Option<i64>,
+    min_lsn: Option<i64>,
+) -> anyhow::Result<SearchOut> {
+    let timeout = router.shard_timeout();
+    let limit = k.saturating_add(offset).max(1);
+    let query = search_sql(words, limit)?;
+    let key = doc_id.map(hkey);
+    let read = router
+        .read_layout(&db_id(ws), &query, min_commit, key, timeout)
+        .await
+        .context("search read")?;
+    let found = merge_hits(parse_hits(&read.rows));
+    let found: Vec<Hit> = found
+        .into_iter()
+        .skip(offset as usize)
+        .take(k as usize)
+        .collect();
+    let hits = match hydrate(router, ws, &found, min_lsn, router.hydrate_budget()).await {
+        Ok(rows) => keep_or_drop(found, rows),
+        Err(_) => found
+            .into_iter()
+            .map(|mut hit| {
+                hit.unverified = true;
+                hit
+            })
+            .collect(),
+    };
+    let lagging = layout.cached_lag().await.iter().any(|row| row.behind > 0);
+    Ok(SearchOut {
+        hits,
+        partial: read.partial,
+        lagging,
+    })
+}
+
+/// `norm` on the graph. Search nodes are not dialed.
+pub async fn exact(
+    router: &Router,
+    ws: &str,
+    norm: &str,
+    min_lsn: Option<i64>,
+) -> anyhow::Result<Vec<ExactHit>> {
+    let query = format!(
+        "SELECT doc_id, norm FROM mention WHERE norm = '{}' LIMIT 20",
+        literal(norm)?
+    );
+    let text = router
+        .read_set(
+            &commit_set_id(ws),
+            &query,
+            None,
+            min_lsn,
+            Duration::from_secs(2),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!(err))
+        .context("exact read")?;
+    Ok(parse_exact(&text))
+}
+
+/// `heading_text` indexes `text` and `body`. Surreal matches both through
+/// `text @1@`. A `body @1@` predicate is rejected once a later record is indexed.
+fn search_sql(words: &str, limit: u32) -> anyhow::Result<String> {
+    let words = literal(words)?;
+    Ok(format!(
+        "SELECT type::string(id) AS rid, doc_id, text, block_id, level, search::score(1) AS score, \
+         type::thing('page', doc_id).title AS title, \
+         type::thing('page', doc_id).git_path AS git_path \
+         FROM heading WHERE text @1@ '{words}' \
+         ORDER BY score DESC LIMIT {limit}"
+    ))
+}
+
+fn literal(value: &str) -> anyhow::Result<String> {
+    if value.contains('\'') || value.contains('\\') || value.contains(';') {
+        anyhow::bail!("search text");
+    }
+    Ok(value.to_string())
+}
+
+async fn hydrate(
+    router: &Router,
+    ws: &str,
+    hits: &[Hit],
+    min_lsn: Option<i64>,
+    timeout: Duration,
+) -> anyhow::Result<HashMap<String, Hit>> {
+    if hits.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = hits
+        .iter()
+        .map(|hit| hit.id.as_str())
+        .filter(|id| accepted_rid(id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let query = format!(
+        "SELECT type::string(id) AS rid, doc_id, block_id, level, text, \
+         type::thing('page', doc_id).title AS title, \
+         type::thing('page', doc_id).git_path AS git_path \
+         FROM {ids}"
+    );
+    let text = router
+        .read_set(&commit_set_id(ws), &query, None, min_lsn, timeout)
+        .await
+        .map_err(|err| anyhow::anyhow!(err))?;
+    let mut out = HashMap::new();
+    for row in rows(&text) {
+        let Some(rid) = text_field(&row, "rid") else {
+            continue;
+        };
+        out.insert(
+            rid.clone(),
+            Hit {
+                id: rid,
+                doc_id: text_field(&row, "doc_id").unwrap_or_default(),
+                title: text_field(&row, "title").unwrap_or_default(),
+                git_path: text_field(&row, "git_path").unwrap_or_default(),
+                text: text_field(&row, "text").unwrap_or_default(),
+                block_id: text_field(&row, "block_id").unwrap_or_default(),
+                level: int_field(&row, "level"),
+                score: 0.0,
+                unverified: false,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn keep_or_drop(found: Vec<Hit>, graph: HashMap<String, Hit>) -> Vec<Hit> {
+    found
+        .into_iter()
+        .filter_map(|hit| {
+            let row = graph.get(&hit.id)?;
+            Some(Hit {
+                title: row.title.clone(),
+                git_path: row.git_path.clone(),
+                text: row.text.clone(),
+                block_id: row.block_id.clone(),
+                level: row.level,
+                unverified: false,
+                ..hit
+            })
+        })
+        .collect()
+}
+
+fn merge_hits(mut found: Vec<Hit>) -> Vec<Hit> {
+    found.sort_by(|a, b| {
+        a.id.cmp(&b.id).then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    found.dedup_by(|a, b| a.id == b.id);
+    found.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    found
+}
+
+fn parse_hits(text: &str) -> Vec<Hit> {
+    rows(text)
+        .into_iter()
+        .filter_map(|row| {
+            let doc_id = text_field(&row, "doc_id")?;
+            Some(Hit {
+                id: text_field(&row, "rid").unwrap_or_else(|| doc_id.clone()),
+                doc_id,
+                title: text_field(&row, "title").unwrap_or_default(),
+                git_path: text_field(&row, "git_path").unwrap_or_default(),
+                text: text_field(&row, "text").unwrap_or_default(),
+                block_id: text_field(&row, "block_id").unwrap_or_default(),
+                level: int_field(&row, "level"),
+                score: row.get("score").map(number).unwrap_or(0.0),
+                unverified: false,
+            })
+        })
+        .collect()
+}
+
+fn parse_exact(text: &str) -> Vec<ExactHit> {
+    rows(text)
+        .into_iter()
+        .filter_map(|row| {
+            Some(ExactHit {
+                doc_id: text_field(&row, "doc_id")?,
+                norm: text_field(&row, "norm").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn rows(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Array(rows)) => out.extend(rows),
+            Ok(value @ Value::Object(_)) => out.push(value),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn number(value: &Value) -> f64 {
+    value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|n| n as f64))
+        .or_else(|| value.as_u64().map(|n| n as f64))
+        .unwrap_or(0.0)
+}
+
+fn int_field(row: &Value, name: &str) -> i64 {
+    match row.get(name) {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(text)) => text.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// `table:key` or `table:['part', 'part']`, the form `type::string(id)` returns.
+fn accepted_rid(id: &str) -> bool {
+    let Some((table, key)) = id.split_once(':') else {
+        return false;
+    };
+    is_name(table) && (is_name(key) || is_array_key(key))
+}
+
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+fn is_array_key(key: &str) -> bool {
+    let Some(inner) = key
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let mut parts = inner.split(", ");
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    is_quoted_name(first) && parts.all(|part| is_quoted_name(part) || is_integer(part))
+}
+
+fn is_quoted_name(part: &str) -> bool {
+    let Some(inner) = part
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    else {
+        return false;
+    };
+    !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_integer(part: &str) -> bool {
+    !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+}
+
+fn text_field(row: &Value, name: &str) -> Option<String> {
+    match row.get(name)? {
+        Value::String(text) => Some(text.clone()),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}

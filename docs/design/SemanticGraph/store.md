@@ -75,7 +75,7 @@ Ids:
 
 `person` / `org` / `team` are mention kinds joined on `norm`. They are not records of their own.
 
-`docId` and `blockId` are the catalog id and the sidecar id. Path is a field, never the id.
+`docId` and `blockId` are the catalog id and the sidecar id. Path is a field, never the id. Hydrate matches these ids ([heading keys](./search-scale/heading-keys.md)).
 
 Edges are relation tables. Every edge carries `from_doc`, `indexed_sha`, `source`. A job writes one doc’s rows and that doc’s outbound edges only, with explicit ids, so a log entry gives the same result on every copy and when replayed ([scale — guarded write](./scale.md#guarded-write)).
 

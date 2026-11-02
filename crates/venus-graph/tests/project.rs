@@ -212,7 +212,7 @@ async fn project_live() {
         let heading = sql(
             world.graph_port,
             &format!(
-                "USE NS graph DB {}; SELECT body FROM heading:holdh;",
+                "USE NS graph DB {}; SELECT body FROM heading:['hold', 'h1'];",
                 graph_database(&ws)
             ),
         );
@@ -325,7 +325,7 @@ async fn serve_holds(world: &World, cluster: &Cluster) {
     let first = serve(&world.pg, &[ws.clone()], "serve-a", config())
         .await
         .expect("Serve");
-    assert!(first[0].is_some(), "Serve");
+    assert!(first.layouts[0].is_some(), "Serve");
     let pool = cluster_pool(&world.pg).await;
     let holder: String = sqlx::query_scalar("SELECT holder FROM repl_lease WHERE name = $1")
         .bind(lease_name(&ws))
@@ -337,7 +337,7 @@ async fn serve_holds(world: &World, cluster: &Cluster) {
     let second = serve(&world.pg, &[ws.clone()], "serve-b", config())
         .await
         .expect("Serve");
-    assert!(second[0].is_none(), "Serve");
+    assert!(second.layouts[0].is_none(), "Serve");
     assert_eq!(
         graph_log(cluster, &world.graph_url, &ws).await,
         before,
@@ -421,8 +421,8 @@ async fn indexed_sha(world: &World, ws: &str) {
         for table in ["page", "heading", "mention"] {
             let id = match table {
                 "page" => format!("page:{DOC0}"),
-                "heading" => format!("heading:{DOC0}h"),
-                _ => format!("mention:{DOC0}m"),
+                "heading" => format!("heading:['{DOC0}', 'h1']"),
+                _ => format!("mention:['{DOC0}', 'h1', 'uuid', 0]"),
             };
             let text = sql(
                 port,
@@ -536,6 +536,7 @@ fn sample(doc_id: &str, sha: &str) -> Doc {
         indexed_sha: sha.to_string(),
         heading: "Overview".to_string(),
         body: format!("body of {doc_id}"),
+        extra_headings: Vec::new(),
         mention: MENTION.to_string(),
         remove: false,
     }
@@ -549,6 +550,7 @@ fn small(doc_id: &str) -> Doc {
         indexed_sha: "s".to_string(),
         heading: "H".to_string(),
         body: "b".to_string(),
+        extra_headings: Vec::new(),
         mention: "u".to_string(),
         remove: false,
     }

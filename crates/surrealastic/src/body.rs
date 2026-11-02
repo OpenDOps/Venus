@@ -334,12 +334,63 @@ fn is_record_id(id: &str) -> bool {
     let Some((table, key)) = id.split_once(':') else {
         return false;
     };
-    !table.is_empty()
-        && !key.is_empty()
-        && table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && table
+    is_name(table) && (is_key(key) || is_array_key(key))
+}
+
+fn is_key(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// `['doc', 'h1']` or `['doc', 'h1', 'uuid', 0]`. Parts are names or integers.
+fn is_array_key(key: &str) -> bool {
+    let Some(inner) = key
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let mut parts = inner.split(", ");
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    is_quoted_name(first) && parts.all(|part| is_quoted_name(part) || is_integer(part))
+}
+
+fn is_quoted_name(part: &str) -> bool {
+    let Some(inner) = part
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    else {
+        return false;
+    };
+    !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_integer(part: &str) -> bool {
+    !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Body;
+    use serde_json::json;
+
+    #[test]
+    fn an_array_record_id_is_written_as_given() {
+        let heading = Body::new().upsert("heading:['doca', 'h1']", json!({"text": "a"}));
+        assert!(heading.sql().contains("UPSERT heading:['doca', 'h1']"));
+        let mention = Body::new().upsert("mention:['doca', 'h1', 'uuid', 0]", json!({}));
+        assert!(mention
+            .sql()
+            .contains("UPSERT mention:['doca', 'h1', 'uuid', 0]"));
+    }
 }

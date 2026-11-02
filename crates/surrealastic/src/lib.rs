@@ -10,12 +10,13 @@ mod hooks;
 mod layout;
 mod link;
 mod place;
+mod router;
 mod store;
 mod writer;
 
 pub use body::{accept_sql, Body};
 pub use cluster::{migrate, Cluster};
-pub use config::Config;
+pub use config::{Config, Speculative};
 pub use guard::{ApplyReply, ApplyStatus, Entry};
 pub use hooks::{BoxFut, Owner};
 pub use layout::{
@@ -24,6 +25,7 @@ pub use layout::{
 };
 pub use link::dial_wss;
 pub use place::{homes, set_health, Health, Member, NodeState};
+pub use router::Router;
 pub use store::{LayoutRow, SetRow};
 pub use writer::Writer;
 
