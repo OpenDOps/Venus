@@ -26,7 +26,7 @@ Steps 1–9 are done (step 9 on 2026-11-01). Steps 10–15 are not started. Next
 | Layer | Shipped | Still to build |
 |---|---|---|
 | **Venus** (`venus-graph`) | [6](#6-step-project) one `layout.write` per job, `hkey` as the item key, migrate into `layout_db`, `serve` holds the writer lease. [7](#7-step-enqueue) `graph_jobs` after flush; `serve` claims with `SKIP LOCKED` while it holds the writer lease. [8](#8-step-query) the router: merged `@@`, one shard for a named doc, hedge, failover, hydrate. [9](#9-step-heading-keys) heading record ids, hydrate by `rid`. | — |
-| **Layout** (surrealastic) | [5](#5-step-layout) commit set, `_layout_item`, `_layout_commit`, shard cursor, queued apply, refill, `schema` hook. | [10](#10-step-recover) refill after a trimmed log, queue rebuild on takeover, an ahead shard copy refilled from the commit set. [15](#15-step-split) split and rebuild. |
+| **Layout** (surrealastic) | [5](#5-step-layout) commit set, `_layout_item`, `_layout_commit`, shard cursor, queued apply, refill, `schema` hook. | [10](#10-step-recover) refill after a trimmed log, queue rebuild on takeover, a divergent shard copy refilled from the commit set. [15](#15-step-split) split and rebuild. |
 | **Replication** (surrealastic) | [4](#4-step-repl-core) log, fence, fan-out, placement. | [10](#10-step-recover) catch-up, snapshot, takeover fence, occupied lsn, hole fill, divergence, retention. [13](#13-step-graph-copies) graph ack 2 of 3. |
 | **Graph commit set** | One node, the graph schema, and one commit per job (`page.hkey`, headings, mentions, edges, `_layout_item`). | [13](#13-step-graph-copies) three copies. [14](#14-step-backup) archive and restore. |
 | **Search shards** | Two nodes. One database per shard copy. Items land by `hkey % shard_count`, each row carrying `indexed_sha`. | [12](#12-step-third-node) the third node, replacement, `removed`. |
@@ -82,7 +82,7 @@ Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endia
 2. `crates/surrealastic` has no Venus types. Every replicated write is a guarded log entry with `lsn`, `prev`, `prev_fence`, and `fence`, in one transaction with its data. Map in the `repl_*` tables and `layout_db`, no role column. Leases carry a `fence`.
 3. Fixture docs: one `layout.write`. The commit set acks with the items in `_layout_item`, then the layout applies each item by `key` and moves that shard’s `_layout:cursor`. A stale fence is refused. A copy that missed an entry refuses the next one with `gap`. Entries stay within 256 items and 4 MiB. A shard with no acking copy stays queued and is applied when a copy returns, without a second write; a new writer rebuilds that queue from the cursors. Every new copy gets its schema from `ensure`.
 4. `@@` merges every shard and never runs on a graph node. A named doc reads only `key % shard_count`. Two choices, one hedge after p95, failover in the same request, `min_lsn`, `partial` after 2 s, hydrate within 100 ms by record id, `unverified` when the graph does not answer. Two headings of one doc stay two hits. Reads continue while Postgres is down.
-5. A lagging copy catches up from another copy’s `_repl_log` when that log is the history just chosen. A wiped or too-far-behind copy returns by snapshot plus catch-up. A writer takeover stores the new fence before it chooses a reference or appends. On a graph set it propagates the reference tip before any new lsn, and it keeps every acked entry. An entry the majority can ack without is left divergent. A write that committed on fewer copies than `ack` keeps that lsn until it is acked or restored away. An lsn nobody committed, sitting under a newer lsn, is an empty log row. A divergent commit-set copy hands its tags to `lost`. A divergent shard copy is refilled from the commit set, not from its sibling. The log is trimmed. A search shard with no copy, or with a cursor behind the trimmed commit log, is refilled from `_layout_item` on the commit set, never from a sibling shard.
+5. A lagging copy catches up from another copy’s `_repl_log` when that log is the history just chosen. A wiped or too-far-behind copy returns by snapshot plus catch-up. A writer takeover stores the new fence before it chooses a reference or appends. On a graph set it propagates the reference tip before any new lsn, and it keeps every acked entry. An entry the majority can ack without is left divergent. A write that committed on fewer copies than `ack` keeps that lsn until it is acked or restored away. An lsn nobody committed, sitting under a newer lsn, is an empty log row. A divergent commit-set copy hands its tags to `lost`. A divergent shard copy is refilled from the commit set, not from its other copy or another shard; a shard copy that is only behind is caught up. The log is trimmed. A search shard with no copy, or with a cursor behind the trimmed commit log, is refilled from `_layout_item` on the commit set, never from a sibling shard.
 6. Flush upserts `graph_jobs` after `last_flushed` and still commits if every SurrealDB process is down.
 7. A third search node takes a new copy after one node is stopped past the delay, `replica_count` still 1, `shard_count` still 2.
 8. Each wiki graph has three copies acked on two. Losing one graph copy loses no acked write and does not stop writes. Losing two stops graph writes; reads continue.
@@ -116,7 +116,7 @@ Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endia
 1. Search nodes run `surrealdb/surrealdb:v2.7.0`. Schema is namespace `search` only.
 2. Order: one `layout.write`. The commit set acks per its policy. The layout then applies items to every `in_sync` shard copy in parallel (acked on one). A failed copy is `lagging` and the cluster is yellow. The caller does not see the shard.
 3. One fenced writer per wiki, through `crates/surrealastic`. Copies of one set are in distinct zones. No leader among copies. Copies never connect to each other.
-4. Catch up a graph copy from another copy of **that** set’s `_repl_log`, or by snapshot, when that copy is the reference tip and the fill happens before any new lsn. An entry the majority can ack without stays divergent. Refill a search shard from `_layout_item` and `_layout_commit` on the commit set when it has no copy, its cursor is behind the retained commit log, or it is ahead of the sibling. Not from a sibling shard, not from markdown while a graph copy or backup exists.
+4. Catch up a graph copy from another copy of **that** set’s `_repl_log`, or by snapshot, when that copy is the reference tip and the fill happens before any new lsn. An entry the majority can ack without stays divergent. Refill a search shard from `_layout_item` and `_layout_commit` on the commit set when it has no copy, its cursor is behind the retained commit log, or a copy of it is divergent. A shard copy that is only behind its other copy is caught up from that copy’s `_repl_log`. Not from another shard, not from markdown while a graph copy or backup exists.
 5. Postgres is not on the per-write or per-read path. It is written when a lease is claimed or renewed, or a node or copy changes state.
 6. SurrealDB WebSocket RPC for writes, catch-up, and reads. HTTP `/export`, `/import`, `/health`. No gRPC, no compression, no second port on a SurrealDB node.
 7. Every default in [scale.md — defaults](../scale.md#defaults) is an environment variable of that name. Tests set the timers low; they do not change the rules.
@@ -187,7 +187,7 @@ What each step **adds** to the product (not how to test it — that is under eac
 
 [Steps summary](#steps-summary). Do them in order. A step is not started until its `dependsOn` steps are done. The [M4](../../M4/README.md) person pass does not block step 7. Test scenarios under each step are the accept rules. Encode them as tests where the How line names a command; do not invent extra scenarios.
 
-Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a copy that does not answer), volume removal, and the layer’s `fault` cargo feature (drop one copy’s connection, stop the writer after the k-th copy commits, commit on one copy only). The `fault` feature is off in every non-test build.
+Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a copy that does not answer), volume removal, and the layer’s `fault` cargo feature (drop one copy’s connection, stop the writer after the k-th copy commits, commit on one copy only, fail the body on one copy). The `fault` feature is off in every non-test build.
 
 <a id="1-step-recon"></a>
 
@@ -445,7 +445,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 - Schema ([scale.md — schema](../scale.md#schema)): the hook `schema(set) → statements`. `ensure` applies it to every new copy before the first entry or import. A schema change is one guarded entry of `define` ops; the `define` body op accepts only `DEFINE` and `REMOVE` statements. This extends step 4’s `ensure` and body ops; step 4’s tests keep passing unchanged.
 - `write` returns when the commit set has acked. It then applies each item to shard `key % shard_count`. While `shard_count_next` is set, it also applies the item to `key % shard_count_next`. Every shard gets an entry for that commit, including one with no items, and that entry sets `_layout:cursor`. Packs stay within `REPL_ENTRY_DOCS` and `REPL_ENTRY_BYTES`. A delete item removes its `rids` on the shard and its `_layout_item` row. The commit entry also writes `_layout_commit:{lsn}` so the delete remains after the item row is gone.
 - A shard copy that gaps, times out, or falls behind is `lagging` and is caught up by surrealastic replication. The write result does not name a shard.
-- A shard with no acking copy keeps that commit queued, behind earlier queued commits, in commit order. When a copy is up, the layout applies them. The commit set is not written again. On start, the layout rebuilds the queue from `_layout_commit` after each shard’s cursor. A copy is `in_sync` only once replay has reached the head. Refill refuses a database whose `applied_lsn` is already past 0.
+- A shard with no acking copy keeps that commit queued, behind earlier queued commits, in commit order. When a copy is up, the layout applies them. A new commit for a shard that still has queued commits applies only after them: the write drains that shard’s queue first, under the same lock as the pump, so a copy revived between pump ticks never gets commit n+1 before n. The commit set is not written again. On start, the layout rebuilds the queue from `_layout_commit` after each shard’s cursor. A copy is `in_sync` only once replay has reached the head. Refill refuses a database whose `applied_lsn` is already past 0.
 - A shard with no copy left is refilled ([scale.md — refill](../scale.md#refill)): note commit head `L0`, create empty copies with the schema, range-read `_layout_item` in `REPL_CATCHUP_BATCH` pages, write the items that land on the shard within the entry limits (last entry sets the cursor to `L0`), then apply commits after `L0`. A sibling shard is not a source. The owner hook is not called.
 - The caller is told the write failed only when the commit set cannot ack.
 - Live tests use a scratch commit set on :28730 (ack 1) and shard copies on :28731 and :28732 (ack 1), `shard_count = 2`, and drop the databases at the end.
@@ -471,6 +471,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | Commit returns | Pause both copies of shard 1. A write that touches shard 0 and shard 1 returns after the commit set acks. Shard 0 has its items. Shard 1 is queued. |
 | Queued apply   | Start shard 1’s copies. The queued commit appears there without a second write. The commit set has one entry.                        |
 | Queue order    | Pause shard 1, make three writes that touch it, start it. The three commits apply in commit order; the cursor ends at the third.   |
+| Queue order under revive | Hold the pump. Pause both search nodes, write commit A on key 1, resume, and wait until shard 1’s copies are `in_sync` with A still queued. Write commit B on key 1, release the pump. On both copies the row holds B’s body and the cursor is B. |
 | One copy down  | Pause :28732, then write. The copy on :28731 has the item. The copy on :28732 is `lagging`. The result is one commit.                   |
 | Item table     | After a write, `_layout_item:{key}` on the commit set holds `item`, `tag`, `rids`, `body`, and `commit`. Same transaction: a failed commit entry leaves no item row. |
 | Key collision  | A second item with the same `key` and a different `item` fails the write with `key collision`. Nothing is applied; the commit set has no new entry. |
@@ -484,7 +485,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | No field hash  | The crate source has no `doc_id` and no `sha256`.                                                                                    |
 
 
-- **How:** `cargo test -p surrealastic --test layout` and `cargo test -p surrealastic --test layout_live` with profile `graph` up. Fail if a write result names a shard, if a shard refill reads a sibling shard, or if a refill reads `_repl_log` below `L0`.
+- **How:** `cargo test -p surrealastic --test layout` and `cargo test -p surrealastic --test layout_live --features fault` with profile `graph` up. The `fault` feature holds the pump for Queue order under revive. Fail if a write result names a shard, if a shard refill reads a sibling shard, or if a refill reads `_repl_log` below `L0`.
 
 
 
@@ -752,7 +753,7 @@ Venus search on it:
 
 #### Work
 
-[Recover](./recover.md). Eight steps, in order. Each step’s scenarios are its own tests. `REPL_CATCHUP_BATCH`, `REPL_MAX_BUILDS_PER_NODE`, and `REPL_LOG_RETAIN` keep the [scale.md defaults](../scale.md#defaults).
+[Recover](./recover.md). Eight steps, in order. Each step’s scenarios are its own tests. `REPL_CATCHUP_BATCH`, `REPL_MAX_BUILDS_PER_NODE`, `REPL_LOG_RETAIN`, and `REPL_LOG_RETAIN_SECS` keep the [scale.md defaults](../scale.md#defaults). A guarded write carries the entry’s own fence and the writer’s fence, so a takeover can fill a copy after it stored the new fence ([scale.md — guarded write](../scale.md#guarded-write)).
 
 | # | Step | Adds |
 | --- | --- | --- |
@@ -761,29 +762,31 @@ Venus search on it:
 | 3 | [Occupied lsn](./recover.md#3-occupied-lsn) | A short ack keeps its `lsn`, or the committed copies return to `prev`. |
 | 4 | [Hole](./recover.md#4-hole) | An `lsn` nobody committed, under a newer `lsn`, is an empty row tagged `hole`. |
 | 5 | [Takeover](./recover.md#5-takeover) | Store the new fence, then choose the reference and fill the other copy. |
-| 6 | [Divergence](./recover.md#6-divergence) | Divergent copy is snapshotted from the reference. |
-| 7 | [Shard repair](./recover.md#7-shard-repair) | An ahead or missing shard copy is refilled from the commit set. Queued commits apply in order. |
-| 8 | [Retention](./recover.md#8-retention) | Trim what every copy has applied, and anything past `REPL_LOG_RETAIN`. |
+| 6 | [Divergence](./recover.md#6-divergence) | A divergent copy of a set that is not a shard is snapshotted from the reference. |
+| 7 | [Shard repair](./recover.md#7-shard-repair) | A divergent or missing shard copy is refilled from the commit set. A shard copy that is only behind is caught up. Queued commits apply in order. |
+| 8 | [Retention](./recover.md#8-retention) | Trim what every copy has applied, and anything past `REPL_LOG_RETAIN` or `REPL_LOG_RETAIN_SECS`. |
 
 
 
 #### Do not
 
 - Let one copy connect to another.
-- Refill a search shard from a sibling shard, or catch a divergent shard copy up from that sibling’s `_repl_log`.
+- Refill a search shard from another shard, or catch a divergent shard copy up from its other copy’s `_repl_log`.
+- Refill a shard copy that is only behind its other copy.
 - Pick a lagging copy as the takeover reference while enough others answer.
 - Append a data entry on takeover before the new fence is stored on the read set.
 - Allocate a new lsn while a body that committed on fewer copies than `ack` is still on a copy.
 - Leave an lsn with no `_repl_log` row under an issued successor.
 - Run catch-up and live writes for one set on different queues.
-- Trim entries a reachable copy has not applied, unless they are past `REPL_LOG_RETAIN`.
+- Trim entries a reachable copy has not applied, unless they are past the retain limits.
+- Trim a graph commit set from `venus-graph serve` before step 14 archives it.
 - Move a copy to another node (step 12).
 
 
 
 #### Test scenarios
 
-Each row lives on its step in [recover.md](./recover.md). The step 10 suite is still both commands below. Run a step’s own How line while that step is in progress.
+Each row lives on its step in [recover.md](./recover.md). The step 10 suite is the command below. Run a step’s own How line while that step is in progress. The Venus `lost` and `rebuild` hooks are exercised by steps 13 and 14; here a recording owner on a scratch commit set checks the calls.
 
 | Step | Scenarios |
 | --- | --- |
@@ -796,7 +799,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is s
 | [7 Shard repair](./recover.md#7-shard-repair) | Shard divergent, Rebuild, Queued takeover |
 | [8 Retention](./recover.md#8-retention) | Retention, Retention cap, Refill after trim |
 
-- **How:** `cargo test -p surrealastic --test recover --features fault` and `cargo test -p venus-graph --test hooks`, with profile `graph` up.
+- **How:** `cargo test -p surrealastic --test recover --features fault` with profile `graph` up.
 
 
 

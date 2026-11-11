@@ -151,20 +151,20 @@ Postgres does not hold the log. The writer keeps the head and each copy’s posi
 
 ## Guarded write
 
-Each write names the entry it follows. Each copy checks that against its own `_repl:state` and nothing else:
+Each write names the entry it follows. Each copy checks that against its own `_repl:state` and nothing else. A write carries two fences: `fence` is the entry’s own, stored on the log row and in `applied_fence`; `writer_fence` is the fence of the process sending it, checked against `_repl:state.fence`. For a live write they are equal. For catch-up, propagation, and a replay after a takeover, the entry keeps the fence it was created under while the current writer’s fence passes the guard.
 
 ```text
-write(lsn, prev = lsn - 1, prev_fence, fence, tag, body)
+write(lsn, prev = lsn - 1, prev_fence, fence, writer_fence, tag, body)
 
 BEGIN
-  if state.fence > fence                                     THROW "fenced"
+  if state.fence > writer_fence                              THROW "fenced"
   if state.applied_lsn = lsn and state.applied_fence = fence RETURN "already"   retry of the last write
   if state.applied_lsn < prev                                THROW "gap at {applied_lsn}"
   if state.applied_lsn > prev                                THROW "divergent"
   if state.applied_fence != prev_fence                       THROW "divergent"
   <body>
   UPSERT _repl_log:{lsn} CONTENT { fence, tag, body, at: $at }
-  UPDATE _repl:state SET fence = fence, applied_lsn = lsn, applied_fence = fence
+  UPDATE _repl:state SET fence = writer_fence, applied_lsn = lsn, applied_fence = fence
 COMMIT
 ```
 
@@ -248,7 +248,7 @@ Each shard database holds one row, `_layout:cursor`, with `commit`: the highest 
 
 ### Refill
 
-Used for a shard with no copy, a shard behind the oldest retained commit entry, a split’s new sets, and an epoch rebuild:
+Used for a shard with no copy, a divergent shard copy, a shard behind the oldest retained commit entry, a split’s new sets, and an epoch rebuild. A shard copy that is only behind its other copy is caught up, not refilled:
 
 1. On an in-sync commit-set copy, read `L0 = applied_lsn`.
 2. Each target copy starts from an empty database, also when the shard still had rows (an item deleted before `L0` has no row left to delete it by). `ensure` it, with the schema.
@@ -295,7 +295,7 @@ The caller is given `Ok(lsn)` only when `ack` copies have committed that entry. 
 
 **Nobody committed, and a later lsn is already issued.** The head moves back only when this lsn is still the tip. A newer entry has already taken the next lsn, so a rollback would leave a hole: every copy answers `gap` on the successor, and no `_repl_log` row exists to fill it. The writer commits an empty entry at this same lsn (`prev` unchanged, empty body, tag `hole`) on `ack` copies, then resends the successors already issued. The caller of the failed body still receives that error. `lost` ignores the tag `hole`. An empty entry is used only when no copy committed the original body.
 
-A process that dies while an lsn is occupied leaves the choice to [takeover](#writer-takeover). On a graph set the entry is propagated when it is the tip of the reference just chosen, and that happens before any new lsn. It is discarded, and the job runs again from `lost`, when the majority that can still ack does not contain it. On a shard set the ahead copy is refilled from the commit set.
+A process that dies while an lsn is occupied leaves the choice to [takeover](#writer-takeover). On a graph set the entry is propagated when it is the tip of the reference just chosen, and that happens before any new lsn. It is discarded, and the job runs again from `lost`, when the majority that can still ack does not contain it. On a shard set `ack` is 1, so the copy that committed holds an acked entry, and the other copy is caught up from it.
 
 ### Protocol
 
@@ -331,7 +331,7 @@ sequenceDiagram
   Note over W: B in_sync
 ```
 
-Live writes and catch-up for one set run on that set’s queue in the writer, so a backfill and a new write never race. Each backfilled entry is the same guarded transaction. A repeat is `already`. An out-of-order entry is a `gap`.
+Live writes and catch-up for one set run on that set’s queue in the writer, so a backfill and a new write never race. Each backfilled entry is the same guarded transaction, sent with its own `fence` and the current `writer_fence`. A repeat is `already`. An out-of-order entry is a `gap`.
 
 Catch-up reads at most `REPL_CATCHUP_BATCH` (500) entries per range read.
 
@@ -363,8 +363,8 @@ UPDATE _repl:state SET fence = $fence WHERE applied_lsn = $seen AND fence < $fen
 
    `$seen` is the `applied_lsn` just read. Zero rows means the row moved: read it again. A late commit from the dead process updates this same row, so it either lands before the fence write and shows up in the re-read, or it conflicts with the fence write and aborts. Repeat until every copy in the read set has `fence` equal to the new fence and `applied_lsn` unchanged since that write.
 4. For a graph set, the copy with the highest `(applied_lsn, applied_fence)` in that stable majority is the **reference**. It holds every acked entry, because any majority overlaps any acknowledged pair. Propagate its last entry to the other copies before any new lsn, when that entry is the tip just chosen and no different successor has been written. An entry that this majority does not contain stays off the reference. The copy that has it is divergent. Taking it as the tip would let one copy override the two that `ack` required, and a caller that was never given `Ok` would run the job again on top of that body.
-5. For a search shard, `ack` is 1, so one copy’s commit is the acknowledgement, and the commit set already holds the item. The highest shard copy is not the repair source. An ahead copy is emptied and refilled from `_layout_item` and `_layout_commit`. The writer continues from a copy that can still ack. A sibling `_repl_log` is not copied onto the other copy: that log can be a projection the commit set has already replaced.
-6. Graph copies that are behind the reference are caught up from its `_repl_log`. A shard copy that is behind is brought forward from `_layout_commit` after its cursor.
+5. For a search shard, `ack` is 1, so one copy’s commit is the acknowledgement, and the commit set already holds the item. Every shard entry follows an acked commit, so a copy whose log is a prefix of the other copy’s log is only behind, and it is caught up from that copy’s `_repl_log`. Two copies that hold a different `(lsn, fence)` at the same `lsn` are divergent: the writer continues from the copy that can still ack, and the other copy is emptied and refilled from `_layout_item` and `_layout_commit`. Its `_repl_log` is not copied anywhere: that log can be a projection the commit set has already replaced.
+6. Graph copies that are behind the reference are caught up from its `_repl_log`. A shard copy that is behind the commit head is then brought forward from `_layout_commit` after its cursor.
 7. New entries continue from the reference’s head. Their fence is the one already stored. The old process, if it is still alive, fails the guard with `fenced`.
 
 A `lagging` copy is never chosen as the reference while a quorum of others answers.
@@ -375,11 +375,11 @@ A copy can hold an entry that no one else has: the old writer sent it, that one 
 
 A divergent graph copy is rebuilt by [snapshot](#snapshot) from the reference. Before that rebuild, the writer reads the copy’s entries past the common point and passes their `tag`s to `lost(set, tags)`. The owner re-runs those jobs as a new lsn after the extra tail is outside the reference, so both bodies are not in the log. The tag `hole` is not passed to `lost`.
 
-A divergent shard copy is rebuilt from the commit set, not from its sibling. The layout empties it and refills it from `_layout_item` and `_layout_commit`. The owner is not called. One shard commit was enough to acknowledge the write, and the item is already on the commit set, so the projection comes back from there. Copying the ahead copy’s `_repl_log` onto the sibling would install a projection the commit set may already have replaced.
+A divergent shard copy is rebuilt from the commit set, not from its other copy and not from another shard. The layout empties it and refills it from `_layout_item` and `_layout_commit`. The owner is not called. One shard commit was enough to acknowledge the write, and the item is already on the commit set, so the projection comes back from there. Copying the divergent copy’s `_repl_log` onto the other copy would install a projection the commit set may already have replaced. A shard copy that is only behind is not divergent; it is caught up from the other copy’s `_repl_log`.
 
 ## Log retention
 
-The writer deletes log entries that every copy of the set has applied, and entries past `REPL_LOG_RETAIN` (older than 24 h, or beyond the newest 1M entries), whichever limit is hit first. A copy that is down longer than that returns through a snapshot, not a replay.
+The writer deletes log entries that every copy of the set has applied, and entries past `REPL_LOG_RETAIN` (beyond the newest 1M entries) or `REPL_LOG_RETAIN_SECS` (older than 24 h), whichever limit is hit first. A copy that is down longer than that returns through a snapshot, not a replay.
 
 Graph sets archive each range to object storage before deleting it. Search sets do not archive.
 
@@ -524,9 +524,9 @@ Node state is written by one monitor. Copy state is written by that wiki’s wri
 | Node restarted inside the delay | Its copies report `applied_lsn` from their own disk. Catch-up. Usually seconds. |
 | Node down past the delay | Replacement copy on the next ranked node: snapshot, then catch-up. |
 | Volume wiped | `applied_lsn = 0`. Log from 1 retained: replay. Otherwise snapshot, then catch-up. |
-| Copy divergent | Graph: `lost(tags)`, then snapshot from the reference. The tag `hole` is skipped. Shard: empty the copy and refill it from the commit set. The sibling log is not the source. |
+| Copy divergent | Graph: `lost(tags)`, then snapshot from the reference. The tag `hole` is skipped. Shard: empty the copy and refill it from the commit set. Its other copy’s log is not the source. A shard copy that is only behind is caught up instead. |
 | Writer stalls past its lease | Its writes are `fenced` on every copy. |
-| Writer dies mid-write | Next writer stores the new fence on the read set and re-reads any copy whose `applied_lsn` moved. A graph set takes the highest stable copy of a majority and propagates that tip before any new lsn. A search shard continues from a copy that can still ack, and an ahead shard copy is refilled from the commit set. A late commit is either inside that decision or aborted on `_repl:state`. |
+| Writer dies mid-write | Next writer stores the new fence on the read set and re-reads any copy whose `applied_lsn` moved. A graph set takes the highest stable copy of a majority and propagates that tip before any new lsn. A search shard continues from a copy that can still ack; a shard copy that is only behind is caught up, and a divergent one is refilled from the commit set. A late commit is either inside that decision or aborted on `_repl:state`. |
 | Write committed on fewer copies than `ack`, body can be resent | Same lsn stays occupied. Resend until `ack`. The caller does not submit a second body. |
 | Write committed on fewer copies than `ack`, body cannot be resent | Restore those copies to `prev`, roll the tip back, return the error. The caller’s new body is the only one in the log. |
 | Older lsn failed on every copy after a newer lsn was issued | Empty `_repl_log` row, tag `hole`, at the older lsn. Successors keep their lsns. |
@@ -608,7 +608,7 @@ No row returned: another process holds the lease. A writer that cannot renew sto
 | `REPL_ENTRY_DOCS` / `REPL_ENTRY_BYTES` | 256 / 4 MiB |
 | `REPL_LAG_MAX` | 64 entries or 1 s |
 | `REPL_CATCHUP_BATCH` | 500 entries |
-| `REPL_LOG_RETAIN` | 24 h or 1M entries |
+| `REPL_LOG_RETAIN` / `REPL_LOG_RETAIN_SECS` | 1M entries / 24 h |
 | `REPL_PROBE_MS` | 1 000 |
 | `REPL_DOWN_MS` | 10 000 |
 | `REPL_REALLOCATE_DELAY_MS` | 60 000 (tests set it low) |
@@ -662,7 +662,8 @@ Moved to [semantic graph README — Compared with Elasticsearch](./README.md#com
 - Place two copies of one set in one zone.
 - Use `hash % N` for documents or copies.
 - Move copies when a node is `down` for less than the delay.
-- Rebuild a search shard from a sibling shard, or catch a divergent shard copy up from that sibling’s `_repl_log`.
+- Rebuild a search shard from another shard, or catch a divergent shard copy up from its other copy’s `_repl_log`.
+- Refill a shard copy that is only behind its other copy.
 - Rebuild a graph from markdown while a graph copy or backup exists.
 - Return a per-shard failure from `layout.write`. The caller hears only that the commit set did not ack.
 - Put Postgres on the per-write or per-read path.

@@ -68,6 +68,8 @@ struct Inner {
     probes: tokio::sync::Mutex<HashMap<String, bool>>,
     /// Shard cursor last applied by this process. A missing shard is unknown.
     cursors: tokio::sync::Mutex<HashMap<i32, i64>>,
+    /// Test hook: the pump skips its ticks while this is set.
+    pump_held: AtomicBool,
 }
 
 pub struct Layout {
@@ -186,6 +188,7 @@ impl Layout {
             apply: tokio::sync::Mutex::new(()),
             probes: tokio::sync::Mutex::new(HashMap::new()),
             cursors: tokio::sync::Mutex::new(HashMap::new()),
+            pump_held: AtomicBool::new(false),
         });
         rebuild_queue(&inner).await?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -197,6 +200,9 @@ impl Layout {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     if stop.load(Ordering::Relaxed) {
                         break;
+                    }
+                    if inner.pump_held.load(Ordering::Relaxed) {
+                        continue;
                     }
                     let shards: Vec<i32> = inner.queue.lock().await.keys().copied().collect();
                     for shard in shards {
@@ -315,6 +321,25 @@ impl Layout {
         Ok(())
     }
 
+    /// Test hook: stop the background pump from applying queued commits.
+    /// Writes and explicit catch-up still run.
+    #[cfg(feature = "fault")]
+    pub fn hold_pump(&self, held: bool) {
+        self.inner.pump_held.store(held, Ordering::Relaxed);
+    }
+
+    /// Commits still queued for `shard`, in the order they will apply.
+    #[cfg(feature = "fault")]
+    pub async fn queued(&self, shard: i32) -> Vec<i64> {
+        self.inner
+            .queue
+            .lock()
+            .await
+            .get(&shard)
+            .map(|list| list.iter().map(|p| p.commit).collect())
+            .unwrap_or_default()
+    }
+
     /// Fill an empty shard from the commit set's item table. A sibling shard is not a source.
     pub async fn refill(&self, shard: i32) -> anyhow::Result<()> {
         self.inner.refill(shard).await
@@ -340,7 +365,7 @@ impl Inner {
         for (shard, group) in jobs {
             let inner = Arc::clone(self);
             set.spawn(async move {
-                let result = inner.apply_group(shard, commit, &group).await;
+                let result = inner.apply_in_order(shard, commit, &group).await;
                 (shard, group, result)
             });
         }
@@ -362,49 +387,54 @@ impl Inner {
         }
     }
 
+    /// Pump tick for one shard: apply what is queued, in commit order.
     async fn apply_queued(&self, shard: i32) -> anyhow::Result<()> {
-        let pending = {
-            let queue = self.queue.lock().await;
-            queue.get(&shard).and_then(|v| v.first()).map(|p| Pending {
-                commit: p.commit,
-                items: p.items.clone(),
-            })
-        };
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        let _guard = self.apply.lock().await;
-        // The write path may have applied it while we waited.
-        let still = self
-            .queue
-            .lock()
-            .await
-            .get(&shard)
-            .and_then(|v| v.first())
-            .map(|p| p.commit);
-        if still != Some(pending.commit) {
+        if !self.queue.lock().await.contains_key(&shard) {
             return Ok(());
         }
+        let _guard = self.apply.lock().await;
         let db = self.db.lock().await.clone();
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
         self.note_health(&set_id, false).await;
-        if self
-            .apply_group(shard, pending.commit, &pending.items)
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        let mut queue = self.queue.lock().await;
-        if let Some(list) = queue.get_mut(&shard) {
-            if list.first().map(|p| p.commit) == Some(pending.commit) {
-                list.remove(0);
-            }
-            if list.is_empty() {
-                queue.remove(&shard);
-            }
-        }
+        // A copy that is still down leaves the rest queued for the next tick.
+        let _ = self.drain_queue(shard).await;
         Ok(())
+    }
+
+    /// A new commit goes after every commit already queued for this shard.
+    /// A copy revived between pump ticks must not see commit n+1 before n.
+    /// The caller holds `apply`, so the pump cannot drain in between.
+    async fn apply_in_order(&self, shard: i32, commit: i64, items: &[Item]) -> anyhow::Result<()> {
+        self.drain_queue(shard).await?;
+        self.apply_group(shard, commit, items).await
+    }
+
+    /// Apply this shard's queued commits oldest first, removing each once it
+    /// lands. Stops at the first one that cannot apply. Caller holds `apply`.
+    async fn drain_queue(&self, shard: i32) -> anyhow::Result<()> {
+        loop {
+            let next = {
+                let queue = self.queue.lock().await;
+                queue.get(&shard).and_then(|v| v.first()).map(|p| Pending {
+                    commit: p.commit,
+                    items: p.items.clone(),
+                })
+            };
+            let Some(pending) = next else {
+                return Ok(());
+            };
+            self.apply_group(shard, pending.commit, &pending.items)
+                .await?;
+            let mut queue = self.queue.lock().await;
+            if let Some(list) = queue.get_mut(&shard) {
+                if list.first().map(|p| p.commit) == Some(pending.commit) {
+                    list.remove(0);
+                }
+                if list.is_empty() {
+                    queue.remove(&shard);
+                }
+            }
+        }
     }
 
     async fn apply_group(&self, shard: i32, commit: i64, items: &[Item]) -> anyhow::Result<()> {

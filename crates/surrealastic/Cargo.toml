@@ -44,3 +44,4 @@ path = "tests/layout.rs"
 [[test]]
 name = "layout_live"
 path = "tests/layout_live.rs"
+required-features = ["fault"]

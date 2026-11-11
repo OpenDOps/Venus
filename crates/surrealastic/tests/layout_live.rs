@@ -1,5 +1,5 @@
 //! Step 5 live checks. Profile `graph` and a scratch Postgres.
-//! `cargo test -p surrealastic --test layout_live`
+//! `cargo test -p surrealastic --test layout_live --features fault`
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::path::PathBuf;
@@ -591,6 +591,82 @@ async fn queue_order() {
         "{cursor} third {third}"
     );
     assert_eq!(logs(&cluster, "g8000", &scratch.commit_db).await.len(), 3);
+    finish(&cluster, &scratch).await;
+}
+
+/// A shard copy comes back while commit A is still queued for it. The next
+/// write (commit B) must not reach the shard before A: the cursor ends at B and
+/// the row holds B's body. The pump is held so the revive window stays open.
+#[tokio::test]
+async fn queue_order_under_revive() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let versioned = |n: i64| {
+        let mut item = row_item(1, "rev");
+        item.body = Body::new().upsert("row:1", serde_json::json!({ "n": n }));
+        item
+    };
+    layout.hold_pump(true);
+    let first = {
+        let _paused = pause(&["surreal-search-0", "surreal-search-1"]);
+        layout
+            .write(Body::new(), vec![versioned(100)])
+            .await
+            .expect("commit A")
+    };
+    wait_port(28731);
+    wait_port(28732);
+    assert_eq!(layout.queued(1).await, vec![first], "A is queued");
+    let revived = &scratch.shards[1].set_id;
+    until("shard 1 copies in_sync again", || {
+        let layout = &layout;
+        let cluster = &cluster;
+        async move {
+            let _ = layout.catch_up(revived).await;
+            cluster
+                .copies(revived)
+                .await
+                .map(|copies| copies.iter().all(|copy| copy.state == "in_sync"))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert_eq!(
+        layout.queued(1).await,
+        vec![first],
+        "A still queued after revive"
+    );
+
+    let second = layout
+        .write(Body::new(), vec![versioned(200)])
+        .await
+        .expect("commit B");
+    assert!(second > first);
+    layout.hold_pump(false);
+    until("queue drained", || {
+        let layout = &layout;
+        async move { layout.queued(0).await.is_empty() && layout.queued(1).await.is_empty() }
+    })
+    .await;
+    let database = &scratch.shards[1].database;
+    for node in ["n28731", "n28732"] {
+        let row = q(&cluster, node, database, "SELECT n FROM row:1;").await;
+        assert!(row.contains("200"), "{node} kept the older body: {row}");
+        let cursor = q(&cluster, node, database, "SELECT commit FROM _layout:cursor;").await;
+        assert!(
+            cursor.contains(&second.to_string()),
+            "{node} cursor went back: {cursor} (A {first}, B {second})"
+        );
+    }
+    let lag = layout.lag().await.unwrap();
+    assert!(lag.iter().all(|row| row.behind == 0), "{lag:?}");
     finish(&cluster, &scratch).await;
 }
 
