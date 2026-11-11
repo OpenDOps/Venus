@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use surrealastic::{log_ids, shard_set_id, Cluster, Config, Health};
 use venus_graph::{
     commit_set_id, copy_pairs, db_id, ensure_wiki, graph_database, hkey, lease_name,
-    legacy_table_names, map_snapshot, migrate_allocation, project, serve, set_node_url,
-    shard_database, wiki_layout, Doc, LAYOUT_EPOCH, SURREAL_IMAGE, WORKSPACE_ID,
+    legacy_table_names, map_snapshot, migrate_allocation, project, run_job, serve, set_node_url,
+    shard_database, wiki_layout, Doc, HeadingBlock, LAYOUT_EPOCH, SURREAL_IMAGE, WORKSPACE_ID,
 };
 
 const DOC0: &str = "doca";
@@ -200,6 +200,8 @@ async fn project_live() {
     );
     assert!(!search_gone.contains("Title docb"), "Item {search_gone}");
 
+    shrinking_doc(&world, &cluster, &layout, &ws).await;
+
     entry_limit(&world, &cluster).await;
 
     let graph_before = graph_log(&cluster, &world.graph_url, &ws).await;
@@ -280,7 +282,75 @@ async fn project_live() {
         ),
     );
     assert!(!missed.contains("Title miss"), "Graph not acked {missed}");
+    graph_not_acked_job(&world, &cluster).await;
     let _layout = layout;
+}
+
+/// Graph not acked, through a real `graph_jobs` row: the claimed job fails
+/// while the graph is paused, and the row is released and left `pending` with
+/// the error, not `failed`. Once the graph answers, the next claim runs it and
+/// the row is gone.
+async fn graph_not_acked_job(world: &World, cluster: &Cluster) {
+    let ws = format!("00000000-0000-4000-8000-{:012}", std::process::id());
+    ensure_wiki(&world.pg, &ws, 2, 1).await.expect("job wiki");
+    let layout = venus_graph::open_writer(cluster, &ws, "venus-graph")
+        .await
+        .expect("open")
+        .expect("lease");
+    let pool = cluster_pool(&world.pg).await;
+    sqlx::query(
+        "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
+         VALUES ($1::uuid, 'sha-job', ARRAY['jobdoc']::text[], 'pending')
+         ON CONFLICT (workspace_id) DO UPDATE
+           SET wiki_sha = 'sha-job', state = 'pending', owner = NULL,
+               attempts = 0, last_error = NULL",
+    )
+    .bind(&ws)
+    .execute(&pool)
+    .await
+    .expect("pending row");
+    let docs = [sample("jobdoc", "sha-job")];
+    {
+        let _paused = pause_graph(&world.graph_container);
+        let err = run_job(&layout, &pool, &ws, "venus-graph", &docs).await;
+        assert!(err.is_err(), "Graph not acked: the job must fail");
+    }
+    let (state, owner, attempts, last_error): (String, Option<String>, i32, Option<String>) =
+        sqlx::query_as(
+            "SELECT state, owner, attempts, last_error FROM graph_jobs WHERE workspace_id = $1::uuid",
+        )
+        .bind(&ws)
+        .fetch_one(&pool)
+        .await
+        .expect("row kept");
+    assert_eq!(state, "pending", "Graph not acked: job state");
+    assert!(owner.is_none(), "Graph not acked: claim released");
+    assert_eq!(attempts, 1, "Graph not acked: attempts");
+    assert!(last_error.is_some(), "Graph not acked: error recorded");
+
+    wait_port(world.graph_port);
+    let commit_set = commit_set_id(&ws);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = layout.catch_up(&commit_set).await;
+        let copies = cluster.copies(&commit_set).await.expect("copies");
+        if copies.iter().all(|copy| copy.state == "in_sync") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "graph copy did not come back");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let lsn = run_job(&layout, &pool, &ws, "venus-graph", &docs)
+        .await
+        .expect("Graph not acked: the retry runs");
+    assert!(lsn > 0, "Graph not acked: retry commit");
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM graph_jobs WHERE workspace_id = $1::uuid")
+            .bind(&ws)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(left, 0, "Graph not acked: the retried job is recorded");
 }
 
 async fn schema_hook(world: &World, ws: &str) {
@@ -326,6 +396,11 @@ async fn serve_holds(world: &World, cluster: &Cluster) {
         .await
         .expect("Serve");
     assert!(first.layouts[0].is_some(), "Serve");
+    // New wiki, the way production creates one: `serve` for a workspace with
+    // no layout row gives it one shard and one search set.
+    let created = wiki_layout(&world.pg, &ws).await.expect("New wiki");
+    assert_eq!(created.shard_count, 1, "New wiki through serve");
+    assert_eq!(created.search_sets, 1, "New wiki through serve");
     let pool = cluster_pool(&world.pg).await;
     let holder: String = sqlx::query_scalar("SELECT holder FROM repl_lease WHERE name = $1")
         .bind(lease_name(&ws))
@@ -430,6 +505,84 @@ async fn indexed_sha(world: &World, ws: &str) {
             );
             assert!(text.contains("sha-2"), "Indexed sha :{port} {table} {text}");
         }
+    }
+}
+
+/// Shrinking doc: a doc projected with `h1, h2`, then with `h1` only, loses
+/// `h2` and its edge on the graph and on both shard copies. Removing the doc
+/// afterwards leaves none of its rows anywhere.
+async fn shrinking_doc(
+    world: &World,
+    cluster: &Cluster,
+    layout: &surrealastic::Layout,
+    ws: &str,
+) {
+    const DOC: &str = "shrk";
+    let key = hkey(DOC);
+    let graph_db = graph_database(ws);
+    let shard_db = shard_database(ws, LAYOUT_EPOCH, (key % 2) as i32);
+    let graph = |query: &str| sql(world.graph_port, &format!("USE NS graph DB {graph_db}; {query}"));
+    let shard = |port: u16, query: &str| sql(port, &format!("USE NS search DB {shard_db}; {query}"));
+
+    let mut two = sample(DOC, "sha-two");
+    two.extra_headings = vec![HeadingBlock {
+        block_id: "h2".to_string(),
+        text: "Install".to_string(),
+        body: "installword steps".to_string(),
+    }];
+    project(layout, "job-shrink-1", &[two])
+        .await
+        .expect("Shrinking doc");
+    wait_caught_up(layout, cluster, ws).await;
+    assert!(
+        graph("SELECT id FROM heading:['shrk', 'h2'];").contains("'h2'"),
+        "Shrinking doc: h2 written to the graph"
+    );
+    for port in [28731_u16, 28732] {
+        assert!(
+            shard(port, "SELECT id FROM heading:['shrk', 'h2'];").contains("'h2'"),
+            "Shrinking doc: h2 written to :{port}"
+        );
+    }
+
+    project(layout, "job-shrink-2", &[sample(DOC, "sha-one")])
+        .await
+        .expect("Shrinking doc");
+    wait_caught_up(layout, cluster, ws).await;
+    let left = graph("SELECT id FROM heading:['shrk', 'h2'];");
+    assert!(!left.contains("shrk"), "Shrinking doc: graph kept h2 {left}");
+    let edge = graph("SELECT id FROM contains:shrkh2;");
+    assert!(!edge.contains("shrk"), "Shrinking doc: graph kept the edge {edge}");
+    let kept = graph("SELECT id FROM heading:['shrk', 'h1'];");
+    assert!(kept.contains("'h1'"), "Shrinking doc: graph lost h1 {kept}");
+    for port in [28731_u16, 28732] {
+        let left = shard(port, "SELECT id FROM heading:['shrk', 'h2'];");
+        assert!(!left.contains("shrk"), "Shrinking doc: :{port} kept h2 {left}");
+        let kept = shard(port, "SELECT id FROM heading:['shrk', 'h1'];");
+        assert!(kept.contains("'h1'"), "Shrinking doc: :{port} lost h1 {kept}");
+    }
+
+    let mut gone = sample(DOC, "sha-gone");
+    gone.remove = true;
+    project(layout, "job-shrink-3", &[gone])
+        .await
+        .expect("Shrinking doc");
+    wait_caught_up(layout, cluster, ws).await;
+    for table in ["page", "heading", "mention", "contains", "mentions"] {
+        let rows = graph(&format!(
+            "SELECT id FROM {table} WHERE string::contains(<string> id, 'shrk');"
+        ));
+        assert!(!rows.contains("shrk"), "Shrinking doc: graph {table} {rows}");
+    }
+    let item = graph(&format!("SELECT id FROM _layout_item:{key};"));
+    assert!(!item.contains("_layout_item"), "Shrinking doc: item row {item}");
+    for port in [28731_u16, 28732] {
+        for table in ["page", "heading", "mention"] {
+            let rows = shard(port, &format!("SELECT id FROM {table} WHERE string::contains(<string> id, 'shrk');"));
+            assert!(!rows.contains("shrk"), "Shrinking doc: :{port} {table} {rows}");
+        }
+        let stored = shard(port, &format!("SELECT id FROM _layout_rids:{key};"));
+        assert!(!stored.contains("_layout_rids"), "Shrinking doc: :{port} {stored}");
     }
 }
 
@@ -760,7 +913,6 @@ fn ensure_graph() -> (String, u16, String) {
         "--wait",
         "--wait-timeout",
         "60",
-        "--no-deps",
         "surreal-graph",
     ]);
     if up.status.success() && surreal_on(28730) {
@@ -779,15 +931,13 @@ fn ensure_graph() -> (String, u16, String) {
         &name,
         "-p",
         "127.0.0.1::8000",
-        "-u",
-        "0:0",
         "-e",
         "SURREAL_USER=venus",
         "-e",
         "SURREAL_PASS=venus",
         SURREAL_IMAGE,
         "start",
-        "rocksdb:/data/graph.db",
+        "rocksdb:/tmp/graph.db",
     ]);
     assert!(
         started.status.success(),
@@ -883,7 +1033,6 @@ fn graph_up(services: &[&str]) {
         "--wait",
         "--wait-timeout",
         "300",
-        "--no-deps",
     ];
     args.extend_from_slice(services);
     for attempt in 1..=5 {

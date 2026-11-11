@@ -208,6 +208,8 @@ shard = key % shard_count
 | `body` | Shard statements, under the body rule. |
 | `delete` | The item is gone. The layout deletes its stored `rids` on the shard and removes its row. |
 
+Each shard database also keeps `_layout_rids:{key}`: the `rids` that shard last wrote for that item. A shard entry first deletes the ids in that row that the new version no longer lists, then writes the new body and the new list. A delete removes both lists and the row. This is how an item that shrinks loses its old rows without a field scan, and the lookup is on the shard's own data, so a replay gives the same result.
+
 ### Item table
 
 The commit set’s database holds the **current** item for each key:
@@ -291,7 +293,7 @@ The caller is given `Ok(lsn)` only when `ack` copies have committed that entry. 
 
 **The body can still land.** At least one copy has committed, fewer than `ack` have, and every miss is transport or a copy that is only behind. That lsn stays the head and stays occupied by that body. The writer resends the same entry. A copy that already has it answers `already`. The caller does not submit another body for that job while the lsn is occupied. Catch-up of this entry is what reaches `ack`.
 
-**Ack can never be reached.** At least one copy committed, and every other copy that answered rejected the body itself, so a resend fails the same way. Each copy that committed is restored to `prev` from a copy that does not have the entry, by the same snapshot a divergent copy uses. When this lsn is still the tip, the head returns to `prev`. The caller receives the error and may submit a new body. The rejected body is not in the log. `lost` is not called, because the entry never became history.
+**A copy refuses a body another copy committed.** Every copy checked the same `(prev, prev_fence)`, and a body gives the same result on every copy ([body rule](#guarded-write)). So the entry is sound, and the copy that refused it does not hold the state its log claims. That copy becomes `refused` and is [repaired](#refused-body). The copies that committed are kept and never restored to `prev`. The lsn stays the head and stays occupied by that body. When the copies left cannot meet `ack`, the call waits, as a graph write waits for a second in-sync copy. It returns `Ok(lsn)` once the repaired copy holds the entry. A resource error (disk full, memory, transaction size) is not a refusal: that copy is `lagging` and retried with backoff.
 
 **Nobody committed, and a later lsn is already issued.** The head moves back only when this lsn is still the tip. A newer entry has already taken the next lsn, so a rollback would leave a hole: every copy answers `gap` on the successor, and no `_repl_log` row exists to fill it. The writer commits an empty entry at this same lsn (`prev` unchanged, empty body, tag `hole`) on `ack` copies, then resends the successors already issued. The caller of the failed body still receives that error. `lost` ignores the tag `hole`. An empty entry is used only when no copy committed the original body.
 
@@ -376,6 +378,17 @@ A copy can hold an entry that no one else has: the old writer sent it, that one 
 A divergent graph copy is rebuilt by [snapshot](#snapshot) from the reference. Before that rebuild, the writer reads the copy’s entries past the common point and passes their `tag`s to `lost(set, tags)`. The owner re-runs those jobs as a new lsn after the extra tail is outside the reference, so both bodies are not in the log. The tag `hole` is not passed to `lost`.
 
 A divergent shard copy is rebuilt from the commit set, not from its other copy and not from another shard. The layout empties it and refills it from `_layout_item` and `_layout_commit`. The owner is not called. One shard commit was enough to acknowledge the write, and the item is already on the commit set, so the projection comes back from there. Copying the divergent copy’s `_repl_log` onto the other copy would install a projection the commit set may already have replaced. A shard copy that is only behind is not divergent; it is caught up from the other copy’s `_repl_log`.
+
+### Refused body
+
+A copy is `refused` when its transaction failed on a body that another copy committed from the same `prev`, with an error that is neither a guard reply, a transport error, nor a resource error. Its log matches the other copy’s, but its data or schema does not. The writer does not resend to it, and reads skip it. The writer repairs it, cheapest check first:
+
+1. **Version.** Compare the SurrealDB version with a copy that committed. When they differ, the copy is `failed`, and nothing is rebuilt, because a rebuild would refuse the same body.
+2. **Schema.** Run `ensure` on every copy of the set, then compare normalized `INFO FOR DB` on the refused copy with a copy that committed. When `ensure` changed the refused copy, resend the entry once. If it applies, the copy catches up and is `in_sync`. No rebuild.
+3. **Data.** Otherwise the copy is divergent in its rows. A shard copy is emptied and refilled from the commit set. Any other copy is rebuilt by [snapshot](#snapshot) from a copy that committed. `lost` is not called: the refused copy’s log has no entry the reference lacks.
+4. **Refused again.** A rebuilt copy that refuses the same entry again is `failed`. The cause is the node, not the data. The writer stops sending to it, and the monitor and placement handle it as a lost copy.
+
+Every copy refusing the same body is not a refusal. The body is bad: the caller receives the error, and the head rolls back or the lsn becomes a `hole`.
 
 ## Log retention
 
@@ -463,7 +476,7 @@ Join a node:
 3. Each writer recomputes its homes. Where the new node is now a home, it inserts a `joining` copy, fills it by snapshot and catch-up, and marks it `in_sync`.
 4. Then it removes the copy that dropped out of that set’s homes and drops its database.
 
-Reads ignore `joining` and `lagging`. A copy is removed only after its successor is `in_sync`.
+Reads ignore `joining`, `lagging`, `refused`, and `failed`. A copy is removed only after its successor is `in_sync`.
 
 ## Shards
 
@@ -506,7 +519,7 @@ The monitor holds lease `monitor` (10 s, renewed every 3 s). Any `venus-graph` p
 | `draining` | Set by an operator. Copies move off, then the node is `removed`. |
 | `removed` | Final. Not a member. The row stays so the `node_id` is never reused. |
 | Router errors | Eject the node locally for 5 s. No Postgres write. |
-| Writer errors | `gap` or timeout: that copy `lagging`. `divergent`: that copy is resynced. `fenced`: this process lost the lease and stops. |
+| Writer errors | `gap`, timeout, or a resource error: that copy `lagging`. `divergent`: that copy is resynced. A body another copy committed: that copy `refused`, then [repaired](#refused-body). `fenced`: this process lost the lease and stops. |
 
 Node state is written by one monitor. Copy state is written by that wiki’s writer. Positions (`applied_lsn`) come from write replies, catch-up, and a sweep every 30 s of copies that were not written recently.
 
@@ -528,7 +541,7 @@ Node state is written by one monitor. Copy state is written by that wiki’s wri
 | Writer stalls past its lease | Its writes are `fenced` on every copy. |
 | Writer dies mid-write | Next writer stores the new fence on the read set and re-reads any copy whose `applied_lsn` moved. A graph set takes the highest stable copy of a majority and propagates that tip before any new lsn. A search shard continues from a copy that can still ack; a shard copy that is only behind is caught up, and a divergent one is refilled from the commit set. A late commit is either inside that decision or aborted on `_repl:state`. |
 | Write committed on fewer copies than `ack`, body can be resent | Same lsn stays occupied. Resend until `ack`. The caller does not submit a second body. |
-| Write committed on fewer copies than `ack`, body cannot be resent | Restore those copies to `prev`, roll the tip back, return the error. The caller’s new body is the only one in the log. |
+| A copy refuses a body another copy committed | That copy is `refused`. The copies that committed are kept. Version check, then `ensure` and one resend, then refill (shard) or snapshot from a committed copy. A copy that refuses again is `failed`. The lsn stays occupied, and the call returns `Ok` once `ack` copies hold the entry. |
 | Older lsn failed on every copy after a newer lsn was issued | Empty `_repl_log` row, tag `hole`, at the older lsn. Successors keep their lsns. |
 | Writer dies with shard commits queued | Next writer reads each shard’s `_layout:cursor` and applies `_layout_commit` after it, in order. |
 | Shard cursor behind the retained commit log | Refill from `_layout_item`. |
@@ -571,7 +584,7 @@ repl_set
 repl_copy
   set_id
   node_id
-  state          joining | in_sync | lagging
+  state          joining | in_sync | lagging | refused | failed
   applied_lsn    bigint         last position the writer saw (a cache; _repl:state on the copy is the truth)
   primary key (set_id, node_id)
 
@@ -658,7 +671,9 @@ Moved to [semantic graph README — Compared with Elasticsearch](./README.md#com
 - Give the caller a new lsn while a body that committed on fewer copies than `ack` is still on a copy.
 - Leave an lsn with no `_repl_log` row between a copy’s `applied_lsn` and the head.
 - Append a data entry during takeover before the new fence is stored on the copies the reference was chosen from.
-- Read from a `joining` or `lagging` copy.
+- Read from a `joining`, `lagging`, `refused`, or `failed` copy.
+- Restore a copy that committed a body to `prev` because another copy refused it. Repair the copy that refused.
+- Resend a refused body in a loop. A refused copy gets one resend after `ensure`, then a rebuild.
 - Place two copies of one set in one zone.
 - Use `hash % N` for documents or copies.
 - Move copies when a node is `down` for less than the delay.

@@ -4,7 +4,7 @@
 
 use anyhow::Context;
 use sqlx::PgPool;
-use surrealastic::Cluster;
+use surrealastic::{Cluster, Layout};
 
 use crate::lease_name;
 use crate::project::{open_writer, project, Doc};
@@ -136,6 +136,22 @@ pub async fn write_job(
     let Some(layout) = layout else {
         anyhow::bail!("fenced");
     };
+    run_job(&layout, pool, workspace_id, holder, docs).await
+}
+
+/// Claim the pending row and run it on a layout this holder already has open.
+///
+/// A failure that will repeat (a key collision, an invalid doc id) marks the
+/// row `failed` until the next flush. Any other failure, such as a graph write
+/// that was not acked, releases the claim and leaves the row `pending`, with
+/// `attempts` and `last_error` recorded, so the next claim retries it.
+pub async fn run_job(
+    layout: &Layout,
+    pool: &PgPool,
+    workspace_id: &str,
+    holder: &str,
+    docs: &[Doc],
+) -> anyhow::Result<i64> {
     let Some(job) = claim_job(pool, workspace_id, holder).await? else {
         anyhow::bail!("no pending graph job");
     };
@@ -143,16 +159,51 @@ pub async fn write_job(
         record_sha(pool, &job, holder).await?;
         return Ok(0);
     }
-    match project(&layout, &job.workspace_id, docs).await {
+    match project(layout, &job.workspace_id, docs).await {
         Ok(lsn) => {
             record_sha(pool, &job, holder).await?;
             Ok(lsn)
         }
+        Err(err) if repeats(&err) => {
+            mark_failed(pool, &job, holder, &format!("{err:#}")).await?;
+            Err(err)
+        }
         Err(err) => {
-            mark_failed(pool, &job, holder, &err.to_string()).await?;
+            release_pending(pool, &job, holder, &format!("{err:#}")).await?;
             Err(err)
         }
     }
+}
+
+/// The same docs would fail the same way on a retry.
+fn repeats(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("key collision") || text.contains("doc id must be")
+    })
+}
+
+async fn release_pending(
+    pool: &PgPool,
+    job: &GraphJob,
+    holder: &str,
+    error: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE graph_jobs
+         SET last_error = $3,
+             owner = NULL,
+             claimed_at = NULL,
+             fence = NULL
+         WHERE workspace_id = $1::uuid AND owner = $2",
+    )
+    .bind(&job.workspace_id)
+    .bind(holder)
+    .bind(error)
+    .execute(pool)
+    .await
+    .context("graph_jobs release")?;
+    Ok(())
 }
 
 async fn mark_failed(

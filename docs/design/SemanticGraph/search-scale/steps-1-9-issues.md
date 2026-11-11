@@ -7,16 +7,16 @@ Each Pass row in steps 1–9 has a test that asserts it, and `cargo test -p venu
 | Severity | Issue | Status | Where it shows |
 | --- | --- | --- | --- |
 | High | [1. A live write can overtake queued commits](#1-a-live-write-can-overtake-queued-commits) | Done | A write drains the shard's queue before it applies |
-| High | [2. A doc that loses a heading keeps its old rows](#2-a-doc-that-loses-a-heading-keeps-its-old-rows) | Open | A removed heading stays on the graph and on the shard |
+| High | [2. A doc that loses a heading keeps its old rows](#2-a-doc-that-loses-a-heading-keeps-its-old-rows) | Done | Old headings are deleted on the graph by traversal and on each shard from `_layout_rids` |
 | High | [3. Catch-up sends bypass the copy's lane](#3-catch-up-sends-bypass-the-copys-lane) | Open | Two entries in flight to one copy; catch-up runs off the set's queue |
-| Medium | [4. The write path dials and reconnects](#4-the-write-path-dials-and-reconnects) | Open | Each shard apply may drop the socket and open a new one |
-| Medium | [5. Item and commit tables are read by offset](#5-item-and-commit-tables-are-read-by-offset) | Open | Refill and queue rebuild read whole tables, with rows skipped or read twice |
+| Medium | [4. The write path dials and reconnects](#4-the-write-path-dials-and-reconnects) | Done | The write path reads only memory; recovery runs on the probe |
+| Medium | [5. Item and commit tables are read by offset](#5-item-and-commit-tables-are-read-by-offset) | Done | Both tables are read by key range |
 | Medium | [6. Concurrent writes on one layout interleave](#6-concurrent-writes-on-one-layout-interleave) | Open | Fan-out order can differ from commit order |
-| Medium | [7. A copy that rejected a body is retried forever](#7-a-copy-that-rejected-a-body-is-retried-forever) | Open | The probe replays the same failing entry every tick |
-| Low | [8. `Layout::open` writes DDL before it holds the lease](#8-layoutopen-writes-ddl-before-it-holds-the-lease) | Open | A process that loses the claim has already written schema |
-| Low | [9. `migrate_surreal` writes DDL outside the hook](#9-migrate_surreal-writes-ddl-outside-the-hook) | Open | A stray `⟨WORKSPACE_ID⟩` database on every node |
-| Low | [10. Smaller deviations](#10-smaller-deviations) | Open | Test-only read paths, `exact` scan, root container user |
-| Low | [11. Test coverage gaps](#11-test-coverage-gaps) | Open | Code paths in steps 5 and 6 that no test exercises |
+| Medium | [7. A copy that rejected a body is retried forever](#7-a-copy-that-rejected-a-body-is-retried-forever) | Interim fix | Retries back off; recover.md steps 3, 6, and 7 mark the copy `refused` and repair it |
+| Low | [8. `Layout::open` writes DDL before it holds the lease](#8-layoutopen-writes-ddl-before-it-holds-the-lease) | Done | The lease is claimed before `ensure` |
+| Low | [9. `migrate_surreal` writes DDL outside the hook](#9-migrate_surreal-writes-ddl-outside-the-hook) | Done | Removed; step 3 tests check the databases the layout creates |
+| Low | [10. Smaller deviations](#10-smaller-deviations) | Done | Reads stay in memory, `search` needs no lease, `norm` is indexed, nodes run as 65532 |
+| Low | [11. Test coverage gaps](#11-test-coverage-gaps) | Done | Every listed gap has a test; one fails until issue 3 |
 | Low | [12. Stale plan text](#12-stale-plan-text) | Open | Step 3 and recover.md step 1 describe the code inaccurately |
 
 ## 1. A live write can overtake queued commits
@@ -58,6 +58,13 @@ scale.md says Venus graph writes replace one doc's rows, and the body rule forbi
 
 Add a scenario to step 6: "Shrinking doc: project doc 0 with `h1, h2`, then with `h1` only; `heading:[doc0, 'h2']` is gone on the graph and on both shard copies."
 
+**Status:** Fixed (2026-11-11). The mechanism differs from the proposal above. A live write's fan-out uses the caller's items in memory and never sees what the commit transaction computed, so `prev_rids` stored in `_layout_commit` would have needed a read back from the commit set.
+
+- **Shard.** Each shard keeps `_layout_rids:{key}`, the rids it last wrote for that item. `shard_body` reads that row inside the shard's guarded entry, deletes `old − new` (`old ∪ new` for a delete), then writes the body and the new list. Live apply, queued apply, refill, and replay all go through `shard_body`, and the lookup is keyed on the shard's own data.
+- **Graph.** `project` deletes the page's previous headings, their mentions, and the `contains` and `mentions` edges by traversal from `page:{doc}` before it rewrites the doc. Each delete is one statement, so a commit body split across entries stays valid.
+
+Fixing this exposed a latent bug in `Body::append`. It renamed parameters one key at a time, so when the target already held fewer parameters than the appended body, renames chained (`$p0 → $p1`, then that `$p1 → $p2`) and a statement read `NONE`. `append` and `extract_statement` now rename every `$name` in a single pass (`rename_params`), and the unit test `append_does_not_chain_renames` covers it. Step 6 gained "Shrinking doc" (`shrinking_doc` in `tests/project.rs`). All surrealastic suites and the venus-graph `project`, `query`, `enqueue`, and `schema` suites pass.
+
 ## 3. Catch-up sends bypass the copy's lane
 
 **Severity:** High
@@ -78,6 +85,8 @@ Before every shard apply, `fan_out` and `apply_queued` call `note_health(set, fa
 
 **Fix.** On the write path (`probe == false`), only take `known == Some(false)` into account. Never call `recover_copy` from it. Keep `recover_copy` on the probe timer. When recover.md step 1 lands, drive catch-up from `gap at N` replies and from the probe, not from the write path.
 
+**Status:** Fixed (2026-11-11). The cost was worse than reconnect churn. Locally the slower copy's reply usually lands before the next write, so a healthy pair hid the bug. But when a copy stops answering, it is still `in_sync` with a lower position, and the next write called `recover_copy`, which dialed the paused node inside the write and waited out its 8 s timeout. One slow copy stalled every ack-1 write. `note_health(set, false)` now reads only the writer's memory (`writer.copy_nodes`, no `repl_copy` query): a copy the last probe found down is marked `lagging`, and nothing else happens. The probe path keeps `recover_copy`. Step 5 gained "Write path does not dial" (`write_path_does_not_dial` in `tests/layout_live.rs`), counting WebSocket dials through a `fault`-only `Cluster::dials()`. On the old code it failed with `write 1 waited on the paused copy: 8.01s`; with the fix it passes. All surrealastic suites and the venus-graph `project`, `query`, `enqueue`, and `schema` suites pass.
+
 ## 5. Item and commit tables are read by offset
 
 **Severity:** Medium
@@ -87,6 +96,13 @@ Before every shard apply, `fan_out` and `apply_queued` call `note_health(set, fa
 - Offset paging while commits are being written can skip a row or return it twice.
 
 **Fix.** Page `_layout_item` by key with `_layout_item:$after.. LIMIT $batch`, and take the next `$after` from the last id returned. Read `_layout_commit:$from..=$to` in `REPL_CATCHUP_BATCH` slices. Extend the source check in `tests/layout.rs` so it fails on `START` in `layout.rs`.
+
+**Status:** Fixed (2026-11-11). Implemented as proposed.
+
+- `read_item_table` reads `_layout_item:..` (first page), then `_layout_item:{last + 1}..`, `LIMIT REPL_CATCHUP_BATCH`. Ids are integers, so an inclusive start one past the last key is exact.
+- `read_commits` reads `_layout_commit:{from}..={to}` in slices of `REPL_CATCHUP_BATCH` lsns. It no longer walks the whole table and filters in Rust.
+
+Both were checked on SurrealDB 2.7 first: rows come back in key order, negative keys page correctly, and `EXPLAIN` shows `Iterate Range`. `tests/layout.rs` gained `layout_tables_read_by_key_range`, which fails on `START` or a whole-table `FROM _layout_item` / `FROM _layout_commit` in `layout.rs`. Step 5 gained "Paged reads" (`paged_reads` in `tests/layout_live.rs`), which sets the batch to 2 so both readers cross several page boundaries. All surrealastic suites and the venus-graph `project`, `query`, `enqueue`, and `schema` suites pass.
 
 ## 6. Concurrent writes on one layout interleave
 
@@ -100,9 +116,27 @@ Before every shard apply, `fan_out` and `apply_queued` call `note_health(set, fa
 
 **Severity:** Medium
 
-A hard body error, meaning neither a guard reply nor a transport error, marks the copy `lagging`. On each probe tick, `replay_copy` sends the same entry again, it fails again, `probes` is set to `false` and the socket is dropped, and the next tick dials again. The loop never ends and makes no progress. recover.md step 3 (occupied lsn) is the intended fix. Until then, this is a hot loop that keeps reconnecting.
+A hard body error, meaning neither a guard reply nor a transport error, marks the copy `lagging`. On each probe tick, `replay_copy` sends the same entry again, it fails again, `probes` is set to `false` and the socket is dropped, and the next tick dials again. The loop never ends and makes no progress. Until it is fixed, this is a hot loop that keeps reconnecting.
 
-**Fix.** Implement it as recover.md step 3: restore the copies that committed the entry back to `prev`, roll the head back, and return the error to the caller. Until then, give `replay_copy` a backoff after a non-guard error.
+**Fix.** ~~Implement it as recover.md step 3: restore the copies that committed the entry back to `prev`, roll the head back, and return the error to the caller.~~ Until the real fix lands, give `replay_copy` a backoff after a non-guard error.
+
+**Revised fix (2026-11-11).** Rolling back the copies that committed was the wrong direction. Every copy checks the same `(prev, prev_fence)`, and the body rule makes a body give the same result on every copy. So when copy A commits an entry and copy B refuses it, the entry is sound and B does not hold the state its log claims. Restoring A would punish the copy that matches the log, keep B broken, and fail the caller's write for no reason. The causes are B's schema or data drifting, a different SurrealDB version, or a resource error (which is not a refusal).
+
+- **recover.md step 3.** B becomes `refused`: no resend, no reads, no backoff loop. The copies that committed are kept. The lsn stays occupied, and a call that cannot meet `ack` without B waits. A body every copy refuses is still the caller's error.
+- **recover.md steps 6 and 7.** B is repaired, cheapest check first: a different SurrealDB version makes it `failed` with no rebuild; otherwise `ensure` runs and the entry is resent once; otherwise B is rebuilt (snapshot from a committed copy, or refill from the commit set for a shard). A rebuilt copy that refuses again is `failed`.
+- **scale.md.** "When a write does not reach ack" and "Restore, case by case" describe this, a new section [Refused body](../scale.md#refused-body) holds the repair order, and `repl_copy.state` gains `refused` and `failed`.
+
+No code changes now: the restore was never built. Today's code marks B `lagging` and the backoff limits the retries, which is an acceptable placeholder until steps 3, 6, and 7. After them, the backoff stays only for resource errors.
+
+**Status:** Interim fix (2026-11-11). The backoff is in; the restore stays with recover.md step 3, which needs snapshot (recover.md step 2).
+
+- **Backoff.** Each `(set, node)` has a failure count and a retry time. A recovery that fails while the node still answers its probe waits the probe interval, doubled on each failure in a row, at most 60 s (`RECOVER_BACKOFF_MAX`). This covers a refused body and a replay that stops on a `gap` or `divergent` reply, which looped the same way. Success clears the backoff.
+- **Socket.** A refused body no longer drops the connection; only transport errors do.
+- **Explicit catch-up.** `Layout::catch_up` tries at once, ignoring the backoff. Test helpers and step 11's monitor ("node is up, catch up its copies") need that.
+
+Step 5 gained "Rejected body backs off" (`rejected_body_backs_off` in `tests/layout_live.rs`), with a `fault`-only `Layout::rejected_replays()` counter. On the old code it failed with 8 retries in 3 s at a 200 ms probe; with the fix it passes. A unit test, `recovery_backoff_doubles_and_caps`, pins the delays.
+
+The extra pause in `layout_live` made a harness race in `tests/live.rs` show up in most full runs: `compose up --wait` fails at once on a container still reported `unhealthy` after an unpause. `live.rs` now retries that step (`search_up`), as the venus-graph tests already did. Two full surrealastic runs and the venus-graph `project`, `query` (run twice), `enqueue`, and `schema` suites pass.
 
 ## 8. `Layout::open` writes DDL before it holds the lease
 
@@ -112,6 +146,8 @@ A hard body error, meaning neither a guard reply nor a transport error, marks th
 
 **Fix.** Claim first, then run `ensure_schema`. The step 6 "Serve" test already checks that the losing process writes no log entry. Extend it to check that it ran no DDL, for example with a schema statement that records which holder wrote it.
 
+**Status:** Fixed (2026-11-11). `Layout::open` claims the commit set's lease, then runs `ensure_schema`. The writer reads each copy's position before `ensure`; a database that does not exist yet reads as 0, and all 15 `layout_live` tests (several open brand-new databases) pass. The check is in surrealastic, not step 6's "Serve", because a counting owner there sees the hook calls directly. Step 5 gained "Lease before schema" (`lease_before_schema` in `tests/layout_live.rs`): a second holder's `Layout::open` fails with `lease is held`, its `schema` hook is never called, and no copy gets its table. On the old order the hook ran 3 times (commit set and both shards); now it runs 0 times.
+
 ## 9. `migrate_surreal` writes DDL outside the hook
 
 **Severity:** Low
@@ -119,6 +155,10 @@ A hard body error, meaning neither a guard reply nor a transport error, marks th
 `migrate_surreal` ([migrate.rs](../../../../crates/venus-graph/src/migrate.rs)) is left over from step 3. It connects to each node and defines the graph or search schema in database `⟨WORKSPACE_ID⟩`. That is not a shard database or a commit set database. `serve` no longer calls it, but step 3's tests still do. It leaves a stray database on each node and is the one place Venus writes DDL outside the `schema` hook.
 
 **Fix.** Move step 3's "Graph has no index" and "Search has no graph" tests onto the databases `ensure` creates (`graph_database(ws)`, `shard_database(ws, epoch, shard)`), the same way step 6's "Schema hook" does. Then delete `migrate_surreal`.
+
+**Status:** Fixed (2026-11-11). `crates/venus-graph/src/migrate.rs` and its export are gone. Venus now has no DDL path besides the `schema` hook. In `tests/schema.rs`, "Graph has no index" and "Search has no graph" migrate a scratch Postgres, add a 2-shard wiki, and open it through the layout twice (the second open is the old "second migrate still applies"). They then check the graph database and every shard database on both search nodes, and remove those databases at the end. The scratch Postgres container name now carries a tag, so these tests and "Allocation" no longer remove each other's container when they run in parallel. The step 3 Work, scenarios, and How fail rule in plan.md describe the layout path.
+
+A correction to the description above: on :28730, namespace `graph` database `⟨WORKSPACE_ID⟩` is not stray. `graph_database(ws)` is `ws`, so it is the fixture wiki's commit-set database, and `migrate_surreal` wrote DDL into a live replicated database. On the search nodes, namespace `search` database `⟨77e4a2b1-8b40-5979-a73c-fd4477216d00⟩` is stray (shard databases are `{ws}_{epoch}_{shard}`) and nothing reads it. Earlier runs left it on local :28731 and :28732 volumes; remove it there with `USE NS search; REMOVE DATABASE ⟨77e4a2b1-8b40-5979-a73c-fd4477216d00⟩;`. Do not remove the graph one.
 
 ## 10. Smaller deviations
 
@@ -132,6 +172,19 @@ A hard body error, meaning neither a guard reply nor a transport error, marks th
 | `exact()` filters on `mention.norm` with no index on the graph, so it scans the table. | `query.rs`, `schema.rs` | Add a plain (not `SEARCH`) index on `mention.norm` to the graph schema. |
 | The SurrealDB containers run as `user: "0:0"`, because the image user cannot write to a new named volume. | `docker-compose.yml` | Add an init step that sets the owner of `/data`, then run as 65532. |
 
+**Status (2026-11-11):**
+
+| Item | Status | What changed |
+| --- | --- | --- |
+| `Cluster::read` | Done | Deleted. Nothing called it. |
+| `Layout::read` | Done | Each shard set's copies are loaded once at `Layout::open`, and copy state comes from the writer. A read makes no Postgres query and no TCP probe. An in-sync copy that does not answer within `SEARCH_SHARD_TIMEOUT_MS` fails over and lists `timeout`. A thrown `behind` lists `behind`. A rejected statement is returned as that error. Tests: `layout_read_stays_in_memory` (source check: `read_shard` has no `cluster.copies`, `load_set`, `node_ready`, or `pool()`, and `Cluster::read` is gone) and step 5's "Read timeout" (`read_timeout`). |
+| `Cluster::read` text match on `behind` | Done | Went with the function. |
+| `search()` needs a layout | Done | `search` takes `Option<&Layout>`. `SearchOut.lagging` is `Option<bool>`: `None` without a layout. Step 8 gained "Without lease" (`without_lease` in `tests/query.rs`). |
+| `exact()` scans `mention` | Done | The graph schema defines `mention_norm` on `mention.norm`, a plain index; the graph still has no `SEARCH` index. The `schema` hook applies it to existing graph databases on the next open. store.md lists it. "Graph has no index" now `EXPLAIN`s the exact query and requires `Iterate Index` on `mention_norm`. |
+| Container user | Done (init container, chosen 2026-11-11) | The image has `/data` owned by root, so a new named volume is root-owned. `docker-compose.yml` adds a one-shot `surreal-graph-init`, `surreal-search-0-init`, and `surreal-search-1-init` (busybox 1.36, profile `graph`, root with `CHOWN` only, no network). Each changes the owner of whatever under its node's `/data` is not already 65532, so a second run is a no-op. Each node `depends_on` its init with `service_completed_successfully`, and the `user: "0:0"` override is gone. The tests' 11 `compose up` calls dropped `--no-deps`, so a fresh volume still gets its init step; their only dependency is that init service. The tests' fallback scratch SurrealDB containers no longer run as root: they write `rocksdb:/tmp/graph.db`. Step 2's "Three processes" now checks that each node runs as 65532 and its init exited 0. Existing local volumes were switched in place: before and after, the graph node had 5 databases and :28731 had 9, unchanged, and no file under `/data` is left that is not owned by 65532. |
+
+All surrealastic suites and the venus-graph `recon`, `compose`, `schema`, `project`, `query`, and `enqueue` suites pass.
+
 ## 11. Test coverage gaps
 
 **Severity:** Low
@@ -144,6 +197,21 @@ A hard body error, meaning neither a guard reply nor a transport error, marks th
 | 6 | "Graph not acked" does not check that the job stays pending: the test has no `graph_jobs` row. |
 | 6 | "New wiki" calls `ensure_wiki(…, 1, 1)` directly, so `serve()`'s `shard_count = 1` default is not what the test exercises. |
 | 6 | No scenario re-projects a doc with fewer headings (issue 2). |
+
+**Status (2026-11-11):**
+
+| Step | Gap | Test | Result |
+| --- | --- | --- | --- |
+| 4 | Replay sends not counted | In-flight counters are now per copy (`{set}\|{node}`): lanes of different sets on one node no longer add up. `replay_copy` counts its sends through `writer.enter_send` / `leave_send`. `peak_in_flight` takes the set id. New step 5 scenario "One in flight with catch-up" (`one_in_flight_with_catch_up`). | **Fails as expected**: 2 entries in flight on :28732 in both runs. This is issue 3. It is `#[ignore]`d with that reason, and copies still catch up to the head. Remove the ignore when recover.md step 1 lands. |
+| 5 | Refill's "after `L0`" pass never ran | `fault`-only `hold_refill` / `refill_waiting` pause the refill right after it reads `L0`. New scenario "Refill tail" (`refill_applies_commits_after_l0`) lands a commit there with the pump held. | Passes. With the "after `L0`" branch disabled it fails, so the test covers that branch. |
+| 5 | Write during revive | `queue_order_under_revive` (issue 1) | Passes |
+| 6 | "Graph not acked" did not check the job | `graph_not_acked_job` in `project_live` runs a claimed `graph_jobs` row through a paused graph, then a retry. | Passes, after a fix. `write_job` marked the row `failed` on every error, so a job whose graph write was not acked waited for the next flush. The new `run_job` (which `write_job` calls) leaves it `pending`, releases the claim, and records `attempts` and `last_error`. Only `key collision` or an invalid doc id marks it `failed`. |
+| 6 | "New wiki" bypassed `serve()` | `serve_holds` checks that the workspace `serve` created has `shard_count = 1` and one search set. | Passes |
+| 6 | Shrinking doc | `shrinking_doc` (issue 2) | Passes |
+
+All surrealastic suites (`layout_live` 17 passed, 1 ignored) and the venus-graph `recon`, `compose`, `schema`, `project`, `query`, and `enqueue` suites pass.
+
+Re-checked 2026-11-11 after the issue 7 doc revision: `refill_applies_commits_after_l0`, `queue_order_under_revive`, `empty_shard_refills_from_the_commit_set`, and the venus-graph `project` suite pass. `--ignored one_in_flight_with_catch_up` still fails on issue 3 (`n28732 … had 2 entries in flight at once`).
 
 ## 12. Stale plan text
 
@@ -161,5 +229,5 @@ A hard body error, meaning neither a guard reply nor a transport error, marks th
 5. **Issue 5.** Range reads for `_layout_item` and `_layout_commit`. recover.md steps 7 and 8 (refill after trim, queue rebuild on takeover) build on these readers.
 6. **Step 10 prerequisite: the two-fence guard** ([scale.md — guarded write](../scale.md#guarded-write)). Change `guard.rs` and `link::apply`, and keep the step 4 `live` tests passing.
 7. **Issue 3**, as recover.md step 1. Catch-up moves onto the lane and the set's queue.
-8. **Issue 7**, as recover.md step 3 (occupied lsn).
+8. **Issue 7**, as recover.md step 3 (the `refused` state) and steps 6 and 7 (repair).
 9. **Issues 8, 9, 10, 11, 12.** These are cleanup and can be done in any order alongside step 10. Do issue 12's plan text before recover.md step 1 starts.

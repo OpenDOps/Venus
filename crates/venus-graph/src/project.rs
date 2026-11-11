@@ -150,6 +150,20 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
         let headings = heading_blocks(doc)?;
         let mention = mention_id(&doc.doc_id, "h1", "uuid", 0);
         let mentions = plain_id("mentions", &doc.doc_id, "h1");
+        // Every heading the page had, with its mentions and edges, found by
+        // traversal from the page record. A heading this version dropped goes too.
+        let heads = format!("array::flatten(SELECT VALUE ->contains->heading FROM {page})");
+        body = body
+            .statement(&format!(
+                "DELETE array::flatten(SELECT VALUE ->mentions->mention FROM {heads})"
+            ))?
+            .statement(&format!(
+                "DELETE array::flatten(SELECT VALUE ->mentions FROM {heads})"
+            ))?
+            .statement(&format!("DELETE {heads}"))?
+            .statement(&format!(
+                "DELETE array::flatten(SELECT VALUE ->contains FROM {page})"
+            ))?;
         body = body.delete(&mentions).delete(&mention).delete(&page);
         for block in &headings {
             body = body.delete(&block.contains).delete(&block.id);

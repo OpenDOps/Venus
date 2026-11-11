@@ -118,7 +118,6 @@ fn graph_up(services: &[&str]) {
         "--wait",
         "--wait-timeout",
         "300",
-        "--no-deps",
     ];
     args.extend_from_slice(services);
     for attempt in 1..=5 {
@@ -287,6 +286,30 @@ fn three_processes() {
         assert!(status.contains("healthy"), "{service} status: {status}");
         assert_eq!(memory_bytes(service), ONE_GIB, "{service} mem_limit");
         health_ok(port);
+        let user = docker(&[
+            "inspect",
+            "-f",
+            "{{.Config.User}}",
+            &container_id(service),
+        ]);
+        assert_eq!(
+            String::from_utf8_lossy(&user.stdout).trim(),
+            "65532",
+            "{service} must run as the image user, not root"
+        );
+        let init = compose(&[
+            "--profile",
+            "graph",
+            "ps",
+            "-a",
+            "--format",
+            "{{.Status}}",
+            &format!("{service}-init"),
+        ]);
+        assert!(
+            init.contains("Exited (0)"),
+            "{service}-init must hand /data to 65532 and exit 0: {init}"
+        );
     }
 }
 
@@ -351,7 +374,6 @@ fn independent_disk() {
         "--wait",
         "--wait-timeout",
         "180",
-        "--no-deps",
         "--force-recreate",
         "surreal-search-1",
     ]);

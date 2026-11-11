@@ -23,6 +23,8 @@ struct Inner {
     pool: PgPool,
     config: Config,
     conns: Mutex<HashMap<String, Arc<Conn>>>,
+    /// WebSocket connections opened by this process, all nodes together.
+    dials: std::sync::atomic::AtomicU64,
 }
 
 impl Cluster {
@@ -36,8 +38,15 @@ impl Cluster {
                 pool,
                 config,
                 conns: Mutex::new(HashMap::new()),
+                dials: std::sync::atomic::AtomicU64::new(0),
             }),
         })
+    }
+
+    /// Test hook: WebSocket connections this process has opened so far.
+    #[cfg(feature = "fault")]
+    pub fn dials(&self) -> u64 {
+        self.inner.dials.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn config(&self) -> &Config {
@@ -49,7 +58,14 @@ impl Cluster {
     }
 
     pub async fn conn(&self, node_id: &str, url: &str) -> anyhow::Result<Arc<Conn>> {
-        crate::link::cached(&self.inner.conns, node_id, url, &self.inner.config).await
+        crate::link::cached(
+            &self.inner.conns,
+            node_id,
+            url,
+            &self.inner.config,
+            &self.inner.dials,
+        )
+        .await
     }
 
     pub async fn disconnect(&self, node_id: &str) {
@@ -178,49 +194,6 @@ impl Cluster {
         .await
         .context("expire lease")?;
         Ok(())
-    }
-
-    /// Read from an in-sync copy. `min_lsn` fails that copy over when it is behind.
-    pub async fn read(
-        &self,
-        set_id: &str,
-        query: &str,
-        min_lsn: Option<i64>,
-    ) -> anyhow::Result<String> {
-        let set = store::load_set(self.pool(), set_id).await?;
-        let copies = store::load_copies(self.pool(), set_id).await?;
-        let mut last = None;
-        for copy in copies
-            .iter()
-            .filter(|c| c.state == "in_sync" && c.node_state != "down")
-        {
-            let conn = match self.conn(&copy.node_id, &copy.url).await {
-                Ok(conn) => conn,
-                Err(err) => {
-                    last = Some(err);
-                    continue;
-                }
-            };
-            let guard = match min_lsn {
-                Some(lsn) => format!(
-                    "IF (SELECT VALUE applied_lsn FROM ONLY _repl:state) < {lsn} {{ THROW \"behind\"; }};"
-                ),
-                None => String::new(),
-            };
-            match crate::link::raw(
-                &conn,
-                &set.namespace,
-                &set.database,
-                &format!("{guard} {query}"),
-            )
-            .await
-            {
-                Ok(text) if !text.contains("behind") => return Ok(text),
-                Ok(text) => last = Some(anyhow::anyhow!(text)),
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no in-sync copy")))
     }
 }
 

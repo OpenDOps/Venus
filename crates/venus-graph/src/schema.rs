@@ -102,6 +102,9 @@ fn render_graph() -> String {
             ("indexed_sha", "string"),
         ],
     );
+    // Exact `norm` lookups read the graph by this index, not by a table scan.
+    // A plain index, not a full-text one: the graph has no `SEARCH` index.
+    sql.push_str("DEFINE INDEX IF NOT EXISTS mention_norm ON mention FIELDS norm;\n");
     table(
         &mut sql,
         "term",

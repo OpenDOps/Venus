@@ -4,7 +4,7 @@ Subplan of [step 10](./plan.md#10-step-recover). Eight steps, in order. A step s
 
 The writer is the only process that moves log entries. A copy never reads another copy. Live writes and catch-up for one set share that set's queue.
 
-Fault injection is the plan's: `docker stop`, `docker start`, `docker pause`, volume removal, and the layer's `fault` cargo feature (drop one copy's connection, stop the writer after the k-th copy commits, commit on one copy only, fail the body on one copy). Profile `graph` is up. Dev is one graph node (`:28730`) and two search nodes (`:28731`, `:28732`). Each search node holds a copy of every shard, so pausing or stopping a search node pauses or stops every shard copy on it.
+Fault injection is the plan's: `docker stop`, `docker start`, `docker pause`, volume removal, and the layer's `fault` cargo feature (drop one copy's connection, stop the writer after the k-th copy commits, commit on one copy only, fail the body on one copy once or every time). Profile `graph` is up. Dev is one graph node (`:28730`) and two search nodes (`:28731`, `:28732`). Each search node holds a copy of every shard, so pausing or stopping a search node pauses or stops every shard copy on it.
 
 Terms. A **plain set** is a replica set that is neither a commit set nor a layout shard. The surrealastic tests use plain scratch sets on :28731 and :28732, with the `copies` and `ack` each scenario names. A shard's **other copy** is the second copy of the same shard set. **Another shard** is a different shard of the same database. Two copies are **divergent** when they hold a different `(lsn, fence)` at an `lsn` both hold. A copy whose log is a prefix of another copy's log is only **behind**.
 
@@ -18,11 +18,11 @@ Mark **status** here and on the step together. All eight are pending.
 | --- | --- | --- | --- | --- |
 | [1](#1-catch-up) | `catch-up` | pending | Replay `_repl_log` after a gap, `REPL_CATCHUP_BATCH` entries at a time, on the set's queue. | Catch-up, Batch, Wiped log kept |
 | [2](#2-snapshot) | `snapshot` | pending | Export and import, then catch up from `L0`. At most `REPL_MAX_BUILDS_PER_NODE` snapshots into one node. | Wiped trimmed, Fuzzy export, Build cap |
-| [3](#3-occupied-lsn) | `occupied-lsn` | pending | A body short of `ack` keeps its `lsn` until the resend lands, or the committed copies return to `prev`. | Occupied lsn |
+| [3](#3-occupied-lsn) | `occupied-lsn` | pending | A body short of `ack` keeps its `lsn` until `ack` copies hold it. A copy that refuses a body another copy committed is `refused`; the committed copies are kept. | Occupied lsn, Refused copy |
 | [4](#4-hole) | `hole` | pending | An `lsn` nobody committed, sitting under a newer `lsn`, becomes an empty log row tagged `hole`. | Hole |
 | [5](#5-takeover) | `takeover` | pending | A new writer stores the fence before it chooses a reference or appends, then fills the other copy. | Fence first, Takeover |
-| [6](#6-divergence) | `divergence` | pending | A divergent copy of a set that is not a shard is snapshotted from the reference. | Divergent |
-| [7](#7-shard-repair) | `shard-repair` | pending | A divergent or missing shard copy is refilled from the commit set. A new writer applies the queued commits in order. | Shard divergent, Rebuild, Queued takeover |
+| [6](#6-divergence) | `divergence` | pending | A divergent copy of a set that is not a shard is snapshotted from the reference. A `refused` copy is checked (version, schema) and rebuilt. | Divergent, Rejected body, Schema drift, Rejected after rebuild |
+| [7](#7-shard-repair) | `shard-repair` | pending | A divergent, `refused`, or missing shard copy is refilled from the commit set. A new writer applies the queued commits in order. | Shard divergent, Shard refused, Rebuild, Queued takeover |
 | [8](#8-retention) | `retention` | pending | Trim what every copy has applied, and anything past the retain limits. A shard behind that log is refilled. | Retention, Retention cap, Refill after trim |
 
 ## Steps
@@ -100,25 +100,28 @@ Writes may continue during the export. Replaying after `L0` covers that tail, be
 | --- | --- |
 | **n** | 3 |
 | **id** | `occupied-lsn` |
-| **dependsOn** | `snapshot` |
+| **dependsOn** | `catch-up` |
 | **status** | pending |
 
 #### Adds
 
 `Ok(lsn)` is returned only when `ack` copies have committed that entry. While a body has committed on fewer copies than `ack` and a resend can still succeed, that `lsn` stays occupied and the same entry is resent. A copy that already has it answers `already`. The caller does not submit a second body.
 
-A copy rejected the body when its transaction failed with anything other than a guard reply (`fenced`, `gap`, `divergent`) or a transport error. A transport error can be resent. When the other copies rejected the body itself, each copy that committed is restored to `prev` by the snapshot a divergent copy uses. The head rolls back when this `lsn` is still the tip, and the caller receives the error. `lost` is not called. Tests make one copy reject a body with the `fault` feature's "fail the body on one copy".
+A copy refused the body when its transaction failed with anything other than a guard reply (`fenced`, `gap`, `divergent`), a transport error, or a resource error (disk full, memory, transaction size). A transport or resource error can be resent; that copy is `lagging`. Every copy checked the same `(prev, prev_fence)` and a body gives the same result on every copy, so when another copy committed the entry, the refusing copy does not hold the state its log claims ([scale.md — refused body](../scale.md#refused-body)). It becomes `refused`: no resend, no reads, no backoff loop. The copies that committed are kept, never restored to `prev`. The `lsn` stays occupied, and when the copies left cannot meet `ack` the call waits. Repair is step [6](#6-divergence) (step [7](#7-shard-repair) for a shard copy); until then a `refused` copy stays out and the set is yellow or red. When every copy refused the body, the body is bad: the head rolls back when this `lsn` is still the tip, and the caller receives the error. `lost` is not called. Tests make one copy refuse a body with the `fault` feature's "fail the body on one copy".
 
 #### Do not
 
 - Allocate a new `lsn` while a body that committed on fewer copies than `ack` is still on a copy.
 - Call `lost` for a body that never became history.
+- Restore a copy that committed a body to `prev` because another copy refused it.
+- Resend a refused body on the probe timer.
 
 #### Test scenarios
 
 | Name | Pass |
 | --- | --- |
-| Occupied lsn | Plain set, copies 2, `ack` 2. One copy commits, the other rejects the body. The committed copy is restored to `prev`, the caller receives the error, and a retry is a single new log row. The rejected body is absent. A resendable miss (transport) keeps the same lsn until the second copy answers `already` or `ok`. |
+| Occupied lsn | Plain set, copies 2, `ack` 2. Drop :28732's connection while it applies an entry (transport). The lsn stays occupied, no new lsn is issued, and the call returns `Ok` once :28732 answers `already` or `ok`. |
+| Refused copy | Plain set, copies 2, `ack` 2. :28732 fails the body every time. :28731 commits it and keeps it: its `applied_lsn` does not go back. :28732 is `refused`, and over 3 s at a 200 ms probe it is sent nothing. The call has not returned. When both copies fail the body, the head rolls back and the caller receives the error. |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault`
 
@@ -201,17 +204,24 @@ Propagation and catch-up after the fence write send each entry with its own fenc
 
 The common point is the highest `lsn` where the copy and the reference agree on `(lsn, fence)`. An entry that the read set can ack without stays on its copy, and that copy's next write fails the guard. A divergent copy of a set that is not a layout shard is snapshotted from the reference. On a commit set, the tags past the common point go to `lost(set, tags)` before the snapshot, skipping `hole`. A plain set is its own source of truth, so the owner is not called. The Venus `lost` hook and the three-copy re-run are [step 13](./plan.md#13-step-graph-copies).
 
+A `refused` copy (step [3](#3-occupied-lsn)) is repaired in order ([scale.md — refused body](../scale.md#refused-body)). Version: a SurrealDB version that differs from a copy that committed makes it `failed`, with no rebuild. Schema: run `ensure` on every copy of the set and compare normalized `INFO FOR DB` with a committed copy; when `ensure` changed the refused copy, resend the entry once, and if it applies the copy catches up. Data: otherwise snapshot it from a copy that committed. `lost` is not called, because its log has no entry the reference lacks. A rebuilt copy that refuses the same entry again is `failed`, and the writer stops sending to it. A waiting call returns `Ok` once `ack` copies hold the entry.
+
 #### Do not
 
 - Catch the extra tail up onto the reference.
 - Pass the tag `hole` to `lost`.
 - Call the owner for a set that is not the commit set.
+- Restore the copies that committed a body to repair a `refused` copy.
+- Rebuild a `refused` copy whose SurrealDB version differs from the copies that committed.
 
 #### Test scenarios
 
 | Name | Pass |
 | --- | --- |
 | Divergent | Plain set, copies 2, `ack` 2. Commit an entry on :28732 only, under the old fence (not acked). Pause :28732 and take over (read set and reference :28731). Write one entry; it waits for ack. Resume :28732. Its next write replies `divergent`. :28732 is rebuilt by snapshot from :28731, and the waiting write acks. The owner hook is not called. Repeated on a two-copy scratch commit set with a recording owner, `lost` receives the divergent entry's tag and never `hole`. |
+| Rejected body | Plain set, copies 2, `ack` 2. :28732 fails the body once. :28732 is `refused`, then rebuilt by snapshot from :28731. The waiting call returns `Ok` at the same lsn. :28731's `applied_lsn` never goes back. `lost` is not called. |
+| Schema drift | Redefine on :28732 a field the owner's schema defines with `OVERWRITE`, adding an `ASSERT` the next body breaks. :28732 is `refused`; `ensure` puts back the owner's definition, one resend applies, and :28732 is `in_sync`. No snapshot runs. |
+| Rejected after rebuild | :28732 fails the body every time. After one rebuild it refuses again and is `failed`. Exactly one snapshot runs, and :28732 is sent nothing after that. |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault`
 
@@ -230,6 +240,8 @@ A search shard does not repair from another shard. A divergent shard copy is emp
 
 On takeover, the new writer reads each shard's `_layout:cursor` and applies `_layout_commit` after it, in order. A delete is in that list. Step 5 of the plan already rebuilds the queue this way on start; this step makes it part of takeover. A commit set with no copy left calls `rebuild(set)`. What the Venus hook restores is [step 14](./plan.md#14-step-backup).
 
+A `refused` shard copy is repaired the same way as in step [6](#6-divergence), except that its data step empties it and refills it from `_layout_item` and `_layout_commit`, never from its other copy. Shards ack on 1, so the write already returned; only the copy is repaired.
+
 #### Do not
 
 - Read another shard, or a divergent copy's other copy's `_repl_log`.
@@ -242,6 +254,7 @@ On takeover, the new writer reads each shard's `_layout:cursor` and applies `_la
 | Name | Pass |
 | --- | --- |
 | Shard divergent | One copy of shard 1 commits an entry under the old fence, and the writer stops. Pause that copy's node, take over, write one commit, resume. The resumed copy replies `divergent`. It is emptied and refilled from `_layout_item` and `_layout_commit`, and ends with the same rows and cursor as its other copy. Neither its other copy's `_repl_log` nor shard 0 is read. The owner hook is not called. When both copies are reachable at takeover, the copy that is only behind is caught up from the other copy, and nothing is refilled. |
+| Shard refused | The shard 1 copy on :28732 fails a body once. The write acks on :28731. The :28732 copy is `refused`, then emptied and refilled from the commit set, and ends with the same rows and cursor as :28731. Its other copy's `_repl_log` is not read, and :28731 is never rolled back. |
 | Rebuild | Wipe every copy of a two-copy scratch commit set. A recording owner receives `rebuild(set)` once. No shard is read. |
 | Queued takeover | Pause both search nodes, write two commits, stop the writer. A second process claims the lease. When the nodes resume, it applies both commits to every shard in order from its cursor. |
 

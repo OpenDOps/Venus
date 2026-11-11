@@ -1,11 +1,11 @@
-//! Venus graph worker. Step-recon pins. Step-schema migrates SurrealDB and the
-//! Postgres allocation map. The client speaks WebSocket. It does not embed RocksDB.
+//! Venus graph worker. Step-recon pins. Migrate writes the Postgres layout map;
+//! SurrealDB schema reaches each copy only through the layout's `schema` hook.
+//! The client speaks WebSocket. It does not embed RocksDB.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod allocation;
 mod hkey;
 mod jobs;
-mod migrate;
 mod project;
 mod query;
 mod schema;
@@ -16,8 +16,7 @@ pub use allocation::{
     LAYOUT_EPOCH,
 };
 pub use hkey::hkey;
-pub use jobs::{claim_job, record_sha, write_job, GraphJob, GRAPH_JOBS_DDL};
-pub use migrate::migrate_surreal;
+pub use jobs::{claim_job, record_sha, run_job, write_job, GraphJob, GRAPH_JOBS_DDL};
 pub use project::{open_writer, project, serve, Doc, GraphOwner, HeadingBlock, Served};
 pub use query::{exact, search, ExactHit, Hit, SearchOut};
 pub use schema::{accept_graph_schema, accept_search_schema, graph_surql, search_surql};

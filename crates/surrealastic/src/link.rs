@@ -105,6 +105,7 @@ pub async fn cached(
     node_id: &str,
     url: &str,
     config: &Config,
+    dials: &std::sync::atomic::AtomicU64,
 ) -> anyhow::Result<Arc<Conn>> {
     {
         let guard = map.lock().await;
@@ -114,6 +115,7 @@ pub async fn cached(
             }
         }
     }
+    dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let conn = Arc::new(Conn {
         db: dial(url, config).await?,
         gate: Mutex::new(()),

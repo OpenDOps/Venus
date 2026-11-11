@@ -385,7 +385,6 @@ fn ensure_graph() -> (String, String) {
         "--wait",
         "--wait-timeout",
         "60",
-        "--no-deps",
         "surreal-graph",
     ]);
     if up.status.success() && surreal_on(28730) {
@@ -400,15 +399,13 @@ fn ensure_graph() -> (String, String) {
         &name,
         "-p",
         "127.0.0.1::8000",
-        "-u",
-        "0:0",
         "-e",
         "SURREAL_USER=venus",
         "-e",
         "SURREAL_PASS=venus",
         SURREAL_IMAGE,
         "start",
-        "rocksdb:/data/graph.db",
+        "rocksdb:/tmp/graph.db",
     ]);
     assert!(
         started.status.success(),
@@ -512,7 +509,6 @@ fn graph_up(services: &[&str]) {
         "--wait",
         "--wait-timeout",
         "300",
-        "--no-deps",
     ];
     args.extend_from_slice(services);
     for attempt in 1..=5 {

@@ -79,18 +79,7 @@ fn world() -> &'static World {
                 holders.join("\n")
             );
         }
-        compose(&[
-            "--profile",
-            "graph",
-            "up",
-            "-d",
-            "--wait",
-            "--wait-timeout",
-            "300",
-            "--no-deps",
-            "surreal-search-0",
-            "surreal-search-1",
-        ]);
+        search_up();
         let name = format!("surrealastic-pg-{}", std::process::id());
         let _ = docker(&["rm", "-f", &name]);
         let started = docker(&[
@@ -137,6 +126,38 @@ fn world() -> &'static World {
         }
         panic!("postgres did not become ready");
     })
+}
+
+/// `compose up --wait` fails at once on a container Docker still reports
+/// `unhealthy` after an unpause (another test binary paused it). That clears at
+/// the next healthcheck, every 2 s, so retry instead of failing the suite.
+fn search_up() {
+    let args = [
+        "compose",
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "300",
+        "surreal-search-0",
+        "surreal-search-1",
+    ];
+    for attempt in 1..=10 {
+        let out = docker(&args);
+        if out.status.success() {
+            return;
+        }
+        assert!(
+            attempt < 10,
+            "docker {}\n{}\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 fn sweep_scratch() {
@@ -717,7 +738,7 @@ async fn one_in_flight() {
     while tasks.join_next().await.is_some() {}
     for (node, _, _) in node_pair() {
         assert!(
-            writer.peak_in_flight(node).await <= 1,
+            writer.peak_in_flight(&set_id, node).await <= 1,
             "{node} had two entries in flight"
         );
     }

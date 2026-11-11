@@ -121,6 +121,7 @@ DEFINE FIELD start        ON mention TYPE int;
 DEFINE FIELD end          ON mention TYPE int;
 DEFINE FIELD pass         ON mention TYPE int;
 DEFINE FIELD indexed_sha  ON mention TYPE string;
+DEFINE INDEX mention_norm ON mention FIELDS norm;   -- exact norm lookup; a plain index, not SEARCH
 
 DEFINE TABLE term SCHEMAFULL;
 DEFINE FIELD name         ON term TYPE string;

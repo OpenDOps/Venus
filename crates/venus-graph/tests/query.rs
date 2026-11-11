@@ -32,6 +32,7 @@ struct Env {
 async fn query_live() {
     let env = env().await;
     merged_words(&env).await;
+    without_lease(&env).await;
     heading_keys(&env).await;
     one_doc(&env).await;
     graph_floor(&env).await;
@@ -128,6 +129,20 @@ async fn merged_words(env: &Env) {
     assert!(!info.contains("SEARCH"), "Merged words {info}");
 }
 
+/// Without lease: a router in a process that holds no writer lease (no layout)
+/// still answers `@@`; only the lag flag is unknown.
+async fn without_lease(env: &Env) {
+    let out = search(&env.router, None, &env.ws, SHARED, 10, 0, None, None, None)
+        .await
+        .expect("Without lease");
+    let ids: Vec<_> = out.hits.iter().map(|hit| hit.doc_id.as_str()).collect();
+    assert!(
+        ids.contains(&DOC0) && ids.contains(&DOC1),
+        "Without lease {ids:?}"
+    );
+    assert_eq!(out.lagging, None, "Without lease");
+}
+
 async fn one_doc(env: &Env) {
     let other = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC1));
     let home = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC0));
@@ -136,7 +151,7 @@ async fn one_doc(env: &Env) {
     let before = env.router.dials(&other).await;
     let named = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         "alphaonly",
         10,
@@ -171,7 +186,7 @@ async fn one_doc(env: &Env) {
     let started = Instant::now();
     let open = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -245,7 +260,7 @@ async fn graph_floor(env: &Env) {
     );
     let fresh = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -265,7 +280,7 @@ async fn graph_floor(env: &Env) {
     );
     let ahead = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -352,7 +367,7 @@ async fn failover(env: &Env) {
     let _stopped = stop(&["surreal-search-0"]);
     let out = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -574,7 +589,7 @@ async fn fresh_words(env: &Env) {
         drop(_paused);
         let out = search(
             &env.router,
-            &env.layout,
+            Some(&env.layout),
             &env.ws,
             "alphaonly",
             10,
@@ -606,7 +621,7 @@ async fn fresh_words(env: &Env) {
         let started = Instant::now();
         let out = search(
             &env.router,
-            &env.layout,
+            Some(&env.layout),
             &env.ws,
             "alphaonly",
             10,
@@ -651,7 +666,7 @@ async fn partial(env: &Env) {
     let started = Instant::now();
     let out = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -687,7 +702,7 @@ async fn partial(env: &Env) {
     let started = Instant::now();
     let out = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -723,7 +738,7 @@ async fn pack_lag(env: &Env) {
         let _paused = pause(&["surreal-search-0", "surreal-search-1"]);
         let caught_up = search(
             &env.router,
-            &env.layout,
+            Some(&env.layout),
             &env.ws,
             "alphaonly",
             10,
@@ -734,7 +749,7 @@ async fn pack_lag(env: &Env) {
         )
         .await
         .expect("Pack lag");
-        assert!(!caught_up.lagging, "Pack lag probe {:?}", caught_up.partial);
+        assert_eq!(caught_up.lagging, Some(false), "Pack lag probe {:?}", caught_up.partial);
         let commit = project(
             &env.layout,
             "job-lag",
@@ -744,7 +759,7 @@ async fn pack_lag(env: &Env) {
         .expect("Pack lag");
         let out = search(
             &env.router,
-            &env.layout,
+            Some(&env.layout),
             &env.ws,
             "alphaonly",
             10,
@@ -755,7 +770,7 @@ async fn pack_lag(env: &Env) {
         )
         .await
         .expect("Pack lag");
-        assert!(out.lagging, "Pack lag");
+        assert_eq!(out.lagging, Some(true), "Pack lag");
         commit
     };
     let _ = commit;
@@ -764,7 +779,7 @@ async fn pack_lag(env: &Env) {
     loop {
         let out = search(
             &env.router,
-            &env.layout,
+            Some(&env.layout),
             &env.ws,
             "alphaonly",
             10,
@@ -775,7 +790,7 @@ async fn pack_lag(env: &Env) {
         )
         .await
         .expect("Pack lag");
-        if !out.lagging {
+        if out.lagging == Some(false) {
             break;
         }
         assert!(Instant::now() < deadline, "Pack lag");
@@ -908,7 +923,7 @@ async fn graph_down(env: &Env) {
     let _stopped = stop(&["surreal-graph"]);
     let out = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -982,7 +997,7 @@ async fn heading_keys(env: &Env) {
 
     let empty = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         "bareword",
         10,
@@ -1012,7 +1027,7 @@ async fn heading_keys(env: &Env) {
     );
     let left = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         "pairword",
         10,
@@ -1070,7 +1085,7 @@ async fn dropped_hit(env: &Env) {
     );
     let out = search(
         &env.router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -1099,7 +1114,7 @@ async fn postgres_down(env: &Env) {
     router.close_store().await;
     let out = search(
         &router,
-        &env.layout,
+        Some(&env.layout),
         &env.ws,
         SHARED,
         10,
@@ -1224,7 +1239,7 @@ async fn wait_search(
     loop {
         let out = search(
             &env.router,
-            &env.layout,
+            Some(&env.layout),
             &env.ws,
             words,
             10,
@@ -1464,7 +1479,6 @@ fn graph_up(services: &[&str]) {
         "--wait",
         "--wait-timeout",
         "300",
-        "--no-deps",
     ];
     args.extend_from_slice(services);
     for attempt in 1..=5 {

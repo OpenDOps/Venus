@@ -82,7 +82,7 @@ Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endia
 2. `crates/surrealastic` has no Venus types. Every replicated write is a guarded log entry with `lsn`, `prev`, `prev_fence`, and `fence`, in one transaction with its data. Map in the `repl_*` tables and `layout_db`, no role column. Leases carry a `fence`.
 3. Fixture docs: one `layout.write`. The commit set acks with the items in `_layout_item`, then the layout applies each item by `key` and moves that shard’s `_layout:cursor`. A stale fence is refused. A copy that missed an entry refuses the next one with `gap`. Entries stay within 256 items and 4 MiB. A shard with no acking copy stays queued and is applied when a copy returns, without a second write; a new writer rebuilds that queue from the cursors. Every new copy gets its schema from `ensure`.
 4. `@@` merges every shard and never runs on a graph node. A named doc reads only `key % shard_count`. Two choices, one hedge after p95, failover in the same request, `min_lsn`, `partial` after 2 s, hydrate within 100 ms by record id, `unverified` when the graph does not answer. Two headings of one doc stay two hits. Reads continue while Postgres is down.
-5. A lagging copy catches up from another copy’s `_repl_log` when that log is the history just chosen. A wiped or too-far-behind copy returns by snapshot plus catch-up. A writer takeover stores the new fence before it chooses a reference or appends. On a graph set it propagates the reference tip before any new lsn, and it keeps every acked entry. An entry the majority can ack without is left divergent. A write that committed on fewer copies than `ack` keeps that lsn until it is acked or restored away. An lsn nobody committed, sitting under a newer lsn, is an empty log row. A divergent commit-set copy hands its tags to `lost`. A divergent shard copy is refilled from the commit set, not from its other copy or another shard; a shard copy that is only behind is caught up. The log is trimmed. A search shard with no copy, or with a cursor behind the trimmed commit log, is refilled from `_layout_item` on the commit set, never from a sibling shard.
+5. A lagging copy catches up from another copy’s `_repl_log` when that log is the history just chosen. A wiped or too-far-behind copy returns by snapshot plus catch-up. A writer takeover stores the new fence before it chooses a reference or appends. On a graph set it propagates the reference tip before any new lsn, and it keeps every acked entry. An entry the majority can ack without is left divergent. A write that committed on fewer copies than `ack` keeps that lsn until it is acked. A copy that refuses a body another copy committed is repaired (schema, then rebuild); the copies that committed are never rolled back. An lsn nobody committed, sitting under a newer lsn, is an empty log row. A divergent commit-set copy hands its tags to `lost`. A divergent shard copy is refilled from the commit set, not from its other copy or another shard; a shard copy that is only behind is caught up. The log is trimmed. A search shard with no copy, or with a cursor behind the trimmed commit log, is refilled from `_layout_item` on the commit set, never from a sibling shard.
 6. Flush upserts `graph_jobs` after `last_flushed` and still commits if every SurrealDB process is down.
 7. A third search node takes a new copy after one node is stopped past the delay, `replica_count` still 1, `shard_count` still 2.
 8. Each wiki graph has three copies acked on two. Losing one graph copy loses no acked write and does not stop writes. Losing two stops graph writes; reads continue.
@@ -263,7 +263,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 - `surreal-graph`: `127.0.0.1:28730`, volume `surreal-graph-data`, `rocksdb:/data/graph.db`, `mem_limit` 1g, `SURREAL_ROCKSDB_BLOCK_CACHE_SIZE` 64 MB.
 - `surreal-search-0`: `127.0.0.1:28731`, volume `surreal-search-0-data`, `rocksdb:/data/search.db`, same cap and cache.
 - `surreal-search-1`: `127.0.0.1:28732`, volume `surreal-search-1-data`, same command and cap.
-- User and pass from Compose env. Healthcheck per port. `pids_limit` and dropped capabilities, same posture as `hub`.
+- User and pass from Compose env. Healthcheck per port. `pids_limit` and dropped capabilities, same posture as `hub`. Each node runs as the image user 65532, not root. A one-shot `surreal-*-init` service (busybox, `CHOWN` only, no network) gives that node’s `/data` to 65532 before it starts; files already owned by 65532 are left alone.
 
 
 
@@ -282,7 +282,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | Name             | Pass                                                                    |
 | ---------------- | ----------------------------------------------------------------------- |
 | Profile off      | `docker compose up` without `--profile graph` starts none of the three. |
-| Three processes  | With the profile, :28730, :28731, and :28732 are healthy, 1g each.         |
+| Three processes  | With the profile, :28730, :28731, and :28732 are healthy, 1g each. Each runs as 65532, and its `-init` service exited 0.         |
 | Independent disk | A row on :28731 survives a recreate of :28732.                            |
 
 
@@ -310,8 +310,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 #### Work
 
-- Crate `crates/venus-graph`. Apply [store.md](../store.md#schema) to :28730 only.
-- Apply the [search schema](./README.md#schema) to :28731 and :28732. Idempotent.
+- Crate `crates/venus-graph`. The [store.md](../store.md#schema) graph schema goes to :28730 only, and the [search schema](./README.md#schema) to :28731 and :28732. Idempotent. Since step 6 both reach a copy only through the layout: `ensure` creates the database and the `schema` hook returns the statements. Venus has no other DDL path.
 - Seed `search_cluster` (`shard_count = 2`, `replica_count = 1`) and four `search_allocation` rows: shard 0 primary on node 0, replica on node 1; shard 1 primary on node 1, replica on node 0.
 - `page.search_sha` and `page.search_error` live on the graph `page` table.
 - The graph migrator refuses a `SEARCH` index. Search migrator does not create `links_to`.
@@ -330,12 +329,12 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 | Name                | Pass                                                                      |
 | ------------------- | ------------------------------------------------------------------------- |
-| Graph has no index  | :28730 has `links_to` and no full-text index.                              |
-| Search has no graph | :28731 and :28732 have `heading_text` and `mention_text` and no `links_to`. |
+| Graph has no index  | Open a fixture-shaped wiki through the layout twice. Its graph database on :28730 has `links_to` and no full-text index. |
+| Search has no graph | Each of that wiki’s shard databases on :28731 and :28732 has `heading_text` and `mention_text` and no `links_to`. Neither node has namespace `graph`. |
 | Allocation          | The four rows above. A second migrate does not add a second primary.      |
 
 
-- **How:** `cargo test -p venus-graph --test schema`. Fail if :28730 has a `SEARCH` index, if a search node has `links_to` or namespace `graph`, or if a second migrate adds a primary.
+- **How:** `cargo test -p venus-graph --test schema`. Fail if :28730 has a `SEARCH` index, if a search node has `links_to` or namespace `graph`, if a second migrate adds a primary, or if Venus writes DDL to a copy outside the `schema` hook.
 
 
 
@@ -407,7 +406,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | Ack policy    | Two copies, `ack` 1: with :28732 paused, a write returns after :28731 commits. `ack` 2: the same write is not acked until :28732 resumes.|
 | One copy down | Stop :28732, then write with `ack` 1. :28731 has the entry. The copy on :28732 is `lagging`. Yellow.                                     |
 | Late timeout  | Pause :28732, then write with `ack` 1. The write returns with that copy `in_sync`. When its send times out, it is `lagging`. Yellow. |
-| One in flight | 200 writes in a burst: never two entries in flight to one copy. Every copy applies them in `lsn` order.                              |
+| One in flight | 200 writes in a burst: never two entries in flight to one copy. The count is per copy (one set on one node) and includes catch-up sends. Every copy applies them in `lsn` order.                              |
 | Lag max       | Pause :28732 while writing 100 entries. It becomes `lagging` at `REPL_LAG_MAX`. Writes to :28731 do not wait for it.                    |
 | Quiet map     | 100 writes with every copy in sync change no `repl_copy` row.                                                                         |
 | TLS           | A SurrealDB container started with `--web-crt` / `--web-key` from a test CA: `wss://` with that CA connects; without it, it is refused. |
@@ -441,12 +440,14 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 - A database is one commit set plus its shard sets. Postgres table `layout_db`: `db_id`, `commit_set`, `epoch`, `shard_count`, `shard_count_next`, `replica_count`, `shard_ack`. Shard set id `{db_id}:{epoch}:{shard}`. Idempotent. A change sends `NOTIFY repl_map`.
 - API ([scale.md — the layout](../scale.md#the-layout)): `write(db, commit_body, items) → commit`, `read(db, query, min_commit?) → rows, partial`, `lag(db)`. An item is `key` (i64), `item` (the owner’s stable id), `tag`, `rids` (record ids it writes on a shard), `body`, and `delete`. `commit` is the commit set’s `lsn`. `tag` and `item` are stored and not interpreted.
 - Item table ([scale.md — item table](../scale.md#item-table)): the commit entry carries the `_layout_item` upsert (or delete) of each item, id = `key`, in the same transaction as `commit_body`. A row whose `item` differs throws `key collision` and the whole entry rolls back.
-- Shard cursor ([scale.md — shard cursor](../scale.md#shard-cursor)): every shard entry sets `_layout:cursor.commit` in its own transaction. `lag(db)` is commit head minus cursor per shard. `read` with `min_commit` skips a copy whose cursor is lower and lists the shard in `partial` with reason `behind` when no copy qualifies.
-- Schema ([scale.md — schema](../scale.md#schema)): the hook `schema(set) → statements`. `ensure` applies it to every new copy before the first entry or import. A schema change is one guarded entry of `define` ops; the `define` body op accepts only `DEFINE` and `REMOVE` statements. This extends step 4’s `ensure` and body ops; step 4’s tests keep passing unchanged.
-- `write` returns when the commit set has acked. It then applies each item to shard `key % shard_count`. While `shard_count_next` is set, it also applies the item to `key % shard_count_next`. Every shard gets an entry for that commit, including one with no items, and that entry sets `_layout:cursor`. Packs stay within `REPL_ENTRY_DOCS` and `REPL_ENTRY_BYTES`. A delete item removes its `rids` on the shard and its `_layout_item` row. The commit entry also writes `_layout_commit:{lsn}` so the delete remains after the item row is gone.
+- Shard cursor ([scale.md — shard cursor](../scale.md#shard-cursor)): every shard entry sets `_layout:cursor.commit` in its own transaction. `lag(db)` is commit head minus cursor per shard. `read` with `min_commit` skips a copy whose cursor is lower and lists the shard in `partial` with reason `behind` when no copy qualifies. A read uses memory only: each shard set’s copies are loaded at open and copy state comes from the writer, with no Postgres query and no TCP probe per read. An in-sync copy that does not answer within `SEARCH_SHARD_TIMEOUT_MS` fails over, and the shard is listed with reason `timeout`.
+- Schema ([scale.md — schema](../scale.md#schema)): the hook `schema(set) → statements`. `ensure` applies it to every new copy before the first entry or import. `Layout::open` claims the commit set’s lease first and runs `ensure` only after, so a process without the lease writes nothing, not even idempotent DDL. A schema change is one guarded entry of `define` ops; the `define` body op accepts only `DEFINE` and `REMOVE` statements. This extends step 4’s `ensure` and body ops; step 4’s tests keep passing unchanged.
+- `write` returns when the commit set has acked. It then applies each item to shard `key % shard_count`. While `shard_count_next` is set, it also applies the item to `key % shard_count_next`. Every shard gets an entry for that commit, including one with no items, and that entry sets `_layout:cursor`. Packs stay within `REPL_ENTRY_DOCS` and `REPL_ENTRY_BYTES`. A delete item removes its `rids` on the shard and its `_layout_item` row. Each shard keeps `_layout_rids:{key}`, the record ids it last wrote for that item; a shard entry first deletes the ids the previous version wrote and this one does not, and a delete item removes both lists and that row. The lookup is by key on the shard’s own data inside the guarded entry, so live apply, queued apply, refill, and replay give the same rows. The commit entry also writes `_layout_commit:{lsn}` so the delete remains after the item row is gone.
 - A shard copy that gaps, times out, or falls behind is `lagging` and is caught up by surrealastic replication. The write result does not name a shard.
-- A shard with no acking copy keeps that commit queued, behind earlier queued commits, in commit order. When a copy is up, the layout applies them. A new commit for a shard that still has queued commits applies only after them: the write drains that shard’s queue first, under the same lock as the pump, so a copy revived between pump ticks never gets commit n+1 before n. The commit set is not written again. On start, the layout rebuilds the queue from `_layout_commit` after each shard’s cursor. A copy is `in_sync` only once replay has reached the head. Refill refuses a database whose `applied_lsn` is already past 0.
-- A shard with no copy left is refilled ([scale.md — refill](../scale.md#refill)): note commit head `L0`, create empty copies with the schema, range-read `_layout_item` in `REPL_CATCHUP_BATCH` pages, write the items that land on the shard within the entry limits (last entry sets the cursor to `L0`), then apply commits after `L0`. A sibling shard is not a source. The owner hook is not called.
+- The write path reads only memory: no dial, no reconnect, no Postgres read. A copy the last probe found down leaves the live stream there. A copy that is only behind, or that the probe has not seen recover, is caught up by the probe timer, never by a write. One slow copy does not delay a write that the other copy acks.
+- A copy whose node answers its probe but whose recovery fails (it refuses an entry the other copy took, or replies with a guard error) is retried with backoff: the probe interval, doubled on each failure in a row, at most 60 s. A refused body keeps the socket. Success clears the backoff. An explicit `catch_up` tries at once. This backoff is a placeholder for a refused body: [recover.md step 3](./recover.md#3-occupied-lsn) marks such a copy `refused` and stops resending, and steps [6](./recover.md#6-divergence) and [7](./recover.md#7-shard-repair) repair it. The copy that took the entry is never rolled back. After that, the backoff stays only for resource errors. Until then the copy stays `lagging` and the set is yellow.
+- A shard with no acking copy keeps that commit queued, behind earlier queued commits, in commit order. When a copy is up, the layout applies them. A new commit for a shard that still has queued commits applies only after them: the write drains that shard’s queue first, under the same lock as the pump, so a copy revived between pump ticks never gets commit n+1 before n. The commit set is not written again. On start, the layout rebuilds the queue from `_layout_commit` after each shard’s cursor, read as `_layout_commit:{from}..={to}` key ranges of `REPL_CATCHUP_BATCH` lsns. A copy is `in_sync` only once replay has reached the head. Refill refuses a database whose `applied_lsn` is already past 0.
+- A shard with no copy left is refilled ([scale.md — refill](../scale.md#refill)): note commit head `L0`, create empty copies with the schema, range-read `_layout_item` in `REPL_CATCHUP_BATCH` pages by key (each page starts at the key after the last one read, never by offset), write the items that land on the shard within the entry limits (last entry sets the cursor to `L0`), then apply commits after `L0`. A sibling shard is not a source. The owner hook is not called.
 - The caller is told the write failed only when the commit set cannot ack.
 - Live tests use a scratch commit set on :28730 (ack 1) and shard copies on :28731 and :28732 (ack 1), `shard_count = 2`, and drop the databases at the end.
 
@@ -472,20 +473,27 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | Queued apply   | Start shard 1’s copies. The queued commit appears there without a second write. The commit set has one entry.                        |
 | Queue order    | Pause shard 1, make three writes that touch it, start it. The three commits apply in commit order; the cursor ends at the third.   |
 | Queue order under revive | Hold the pump. Pause both search nodes, write commit A on key 1, resume, and wait until shard 1’s copies are `in_sync` with A still queued. Write commit B on key 1, release the pump. On both copies the row holds B’s body and the cursor is B. |
+| Write path does not dial | With the probe timer off, 50 writes across both shards open no new connection and change no `repl_copy` row. Then pause :28732: 10 more writes each return within 2 s on :28731, and still no connection is opened. |
+| Rejected body backs off | :28732’s shard database asserts a field the next body breaks. The write acks on :28731 and :28732 goes `lagging`. Over 3 s at a 200 ms probe it is retried at most 6 times; an explicit `catch_up` still tries at once; writes keep acking. After the assertion is removed, :28732 is `in_sync` with both entries. |
 | One copy down  | Pause :28732, then write. The copy on :28731 has the item. The copy on :28732 is `lagging`. The result is one commit.                   |
 | Item table     | After a write, `_layout_item:{key}` on the commit set holds `item`, `tag`, `rids`, `body`, and `commit`. Same transaction: a failed commit entry leaves no item row. |
 | Key collision  | A second item with the same `key` and a different `item` fails the write with `key collision`. Nothing is applied; the commit set has no new entry. |
 | Delete item    | A delete item removes its `rids` on the shard and its `_layout_item` row.                                                           |
 | Cursor         | Each shard’s `_layout:cursor.commit` equals the last commit applied there, written in the same transaction as the entry. `lag(db)` is 0 per shard after apply, above 0 while queued. |
 | Fresh read     | With shard 1 paused, `read(min_commit = last)` lists shard 1 in `partial` with reason `behind`; after start, the same read is complete. |
+| Read timeout   | Both search nodes paused while their copies are still `in_sync`: a read lists each shard with reason `timeout` within the shard timeout per copy, not `behind`. Once they answer, the same read is complete. |
 | Schema         | A new copy has the hook’s schema before its first entry. A schema change is one `define` entry and reaches every copy, also one that was down. A `define` with a non-DDL statement is refused. |
+| Lease before schema | A second process opens the same layout while the first holds the lease. It fails with `lease is held`, its `schema` hook is never called, and no copy gets its DDL. |
 | Empty shard    | Wipe both copies of shard 0. The layout refills it from `_layout_item` (keys with `key % 2 = 0`), then applies commits after `L0`. Shard 1 is not read. The owner hook is not called. |
+| Refill tail    | Hold the pump and hold the refill right after it reads `L0`; write a commit that changes a key on shard 0; release. Both copies end with that commit’s body and cursor, which only the refill’s “apply the commits after `L0`” pass can bring. |
+| One in flight with catch-up | Writes run without pause while :28732 is paused, resumes, and is caught up. No copy ever has two entries in flight, lane and catch-up sends counted together. **Known failing** until [issue 3](./steps-1-9-issues.md#3-catch-up-sends-bypass-the-copys-lane) (`#[ignore]`; run with `--ignored`). |
 | Dual           | With `shard_count_next = 4`, an item is applied to `key % 2` and to `key % 4`.                                                       |
 | Entry limit    | 300 items in one shard become two entries of at most 256, each under 4 MiB.                                                          |
+| Paged reads    | With `REPL_CATCHUP_BATCH` = 2: a refill of shard 0 from 9 items has every even key and no odd one, and a layout reopened with 5 queued commits applies all of them, ending at the last commit’s body and cursor. |
 | No field hash  | The crate source has no `doc_id` and no `sha256`.                                                                                    |
 
 
-- **How:** `cargo test -p surrealastic --test layout` and `cargo test -p surrealastic --test layout_live --features fault` with profile `graph` up. The `fault` feature holds the pump for Queue order under revive. Fail if a write result names a shard, if a shard refill reads a sibling shard, or if a refill reads `_repl_log` below `L0`.
+- **How:** `cargo test -p surrealastic --test layout` and `cargo test -p surrealastic --test layout_live --features fault` with profile `graph` up. The `fault` feature holds the pump for Queue order under revive. Fail if a write result names a shard, if a shard refill reads a sibling shard, or if a refill reads `_repl_log` below `L0`, or if `layout.rs` reads `_layout_item` or `_layout_commit` by offset or whole-table scan.
 
 
 
@@ -513,7 +521,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 - Search schema ([README](./README.md#schema)) moves to one database per shard copy, `⟨{workspace_id}_{epoch}_{shard}⟩`. The layout creates each database on its homes. Venus returns the graph and search statements from the `schema(set)` hook; `ensure` applies them. Venus does not run DDL on a copy itself.
 - `hkey(doc_id)` exactly as [scale.md — shards](../scale.md#shards). The item `key` is that `hkey`. Venus does not compute the shard.
 - One job calls `layout.write` once ([scale.md — write path](../scale.md#write-path)):
-  1. `commit_body`: that job’s pages (with `hkey`), headings, mentions, and outbound edges, replacing that doc’s rows.
+  1. `commit_body`: that job’s pages (with `hkey`), headings, mentions, and outbound edges, replacing that doc’s rows. The doc’s previous headings, their mentions, and the edges are deleted first by traversal from `page:{doc}`, so a heading the doc no longer has is removed.
   2. One item per doc: `key = hkey`, `item = doc_id`, `tag` the job id, `rids` the doc’s search record ids, `body` that doc’s search rows (delete on its id range, then upsert), each row carrying the page’s `indexed_sha`. A removed doc is a `delete` item.
   3. The call returns the graph commit. Not acked: the job stays pending, and nothing is applied to a shard. Venus does not set `search_error` and does not stamp `search_sha` from a shard ack.
 - Hooks only on the commit set: `rebuild` and `lost`. Search shards are the layout’s. Step 10 and step 13 call the graph hooks.
@@ -539,10 +547,11 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | Name             | Pass                                                                                                                         |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | Hkey             | Fixed `doc_id`s give fixed `hkey`s (vectors in the test), all non-negative, and `hkey % 2` puts the two fixtures on different shards. |
-| New wiki         | A second workspace gets `shard_count = 1` and one search set.                                                                |
+| New wiki         | A second workspace gets `shard_count = 1` and one search set. `serve` for a workspace with no layout row creates it that way.                                                                |
 | Migrate          | Step 3’s `search_cluster` (`shard_count 2`, `replica_count 1`) becomes the fixture wiki’s `layout_db` row with the same values. The step 3 tables are gone. A second migrate changes nothing. |
 | Schema hook      | A new shard copy has the search schema and the commit set has the graph schema before their first entry, with no DDL from Venus outside the hook. |
 | Item             | `_layout_item:{hkey}` holds `item = doc_id` and the doc’s search `rids`. Removing a doc deletes its search rows and its item row. |
+| Shrinking doc    | Project a doc with headings `h1, h2`, then with `h1` only. `heading:[doc, 'h2']` and its `contains` edge are gone on the graph, and `h2` is gone on both shard copies; `h1` stays. Then remove the doc: no row of it is left on the graph or either copy, and neither `_layout_item` nor `_layout_rids` holds its key. |
 | Indexed sha      | Every search row’s `indexed_sha` equals its graph page’s `indexed_sha`, on every copy, after a second projection of doc 0 with a new sha. |
 | Search lag       | With both search nodes stopped, `lag(db)` is above 0 for both shards; after start and apply it is 0. |
 | Both copies      | Doc 0 and doc 1 are on both search nodes, each in its shard database. Copies of a set have the same `(applied_lsn, applied_fence)`. The shard cursor has reached the commit. Green. |
@@ -550,7 +559,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | All copies down  | Stop both search nodes. The write returns after the graph acks. Graph heading remains. The shard cursor is behind the commit. Red for search. `search_error` is unset. |
 | Retry            | Start the search nodes again. The layout applies the queued commit. The graph log has one job entry, not two.                 |
 | Entry limit      | 300 bulk docs in one shard become two entries of at most 256 docs, each under 4 MiB.                                         |
-| Graph not acked  | Stop :28730, then project. Nothing is sent to search. The job stays pending.                                                  |
+| Graph not acked  | Stop :28730, then project. Nothing is sent to search. The job stays pending. Through a claimed `graph_jobs` row: the failed run releases the claim, keeps `state = pending`, and records `attempts` and `last_error`; once the graph answers, the next claim runs it and the row is gone. A failure that would repeat (`key collision`, an invalid doc id) marks the row `failed` instead.                                                  |
 | Serve            | `venus-graph serve` holds `writer:{ws}`; a second `serve` for the same workspace holds nothing and writes nothing.          |
 
 
@@ -639,14 +648,14 @@ Venus search on it:
 - `@@` that names a `doc_id` passes `key = hkey` and reads only the set `key % shard_count`. The layout names that set; Venus does not compute the shard number. The other sets are not dialed and are not listed in `partial`. During a split, reads stay on the current count, so that is the count used.
 - A search after a job passes that job’s commit as `min_commit`. Packs report word search as lagging when the writer’s commit head is above a shard cursor it has applied. An unknown cursor, including a probe that did not answer, does not mark the pack lagging. The query does not read Postgres for that flag.
 - Hydrate: one batched graph read within `SEARCH_HYDRATE_MS`. A hit whose graph row is gone is dropped. No graph answer: hits from search rows (title, `git_path`, heading text, `block_id`), marked `unverified`.
-- `mention.norm` exact lookup reads the graph set only. Packs read any in-sync graph copy, with `min_lsn` of the job that produced them.
-- Library API only (`venus_graph::search`, `venus_graph::exact`), started inside `venus-graph serve`.
+- `mention.norm` exact lookup reads the graph set only, through the plain index `mention_norm` (no table scan; not a `SEARCH` index). Packs read any in-sync graph copy, with `min_lsn` of the job that produced them.
+- Library API only (`venus_graph::search`, `venus_graph::exact`), started inside `venus-graph serve`. `search` takes the layout as optional: a process without the writer lease still answers `@@`, and the pack’s lag flag is then unknown.
 
 
 
 #### Do not
 
-- Read from a `lagging` or `joining` copy.
+- Read from a `lagging`, `joining`, `refused`, or `failed` copy.
 - Dial a search set that does not hold the doc when the caller passed a `doc_id`.
 - Run `@@` on a graph node.
 - Read Postgres per query.
@@ -672,6 +681,7 @@ Venus search on it:
 | Graph down    | Stop :28730. `@@` returns both headings, marked `unverified`.                                                                   |
 | Dropped hit   | Delete doc 0 on the graph only. Its search hit is not returned.                                                                |
 | Postgres down | Close the router’s Postgres connection after the map loads. Reads keep answering from the cached map.                          |
+| Without lease | `search` with no layout returns both fixture headings; the lag flag is unknown, not false. |
 | Map reload    | Change a `repl_copy` row. The router sees it within 1 s by `NOTIFY`, and within 30 s with `NOTIFY` blocked.                     |
 
 
@@ -759,11 +769,11 @@ Venus search on it:
 | --- | --- | --- |
 | 1 | [Catch-up](./recover.md#1-catch-up) | Replay `_repl_log` after a gap on that set’s queue. |
 | 2 | [Snapshot](./recover.md#2-snapshot) | Export, import, catch up from `L0`. |
-| 3 | [Occupied lsn](./recover.md#3-occupied-lsn) | A short ack keeps its `lsn`, or the committed copies return to `prev`. |
+| 3 | [Occupied lsn](./recover.md#3-occupied-lsn) | A short ack keeps its `lsn` until `ack` copies hold it. A copy that refuses a body another copy committed is `refused`. |
 | 4 | [Hole](./recover.md#4-hole) | An `lsn` nobody committed, under a newer `lsn`, is an empty row tagged `hole`. |
 | 5 | [Takeover](./recover.md#5-takeover) | Store the new fence, then choose the reference and fill the other copy. |
-| 6 | [Divergence](./recover.md#6-divergence) | A divergent copy of a set that is not a shard is snapshotted from the reference. |
-| 7 | [Shard repair](./recover.md#7-shard-repair) | A divergent or missing shard copy is refilled from the commit set. A shard copy that is only behind is caught up. Queued commits apply in order. |
+| 6 | [Divergence](./recover.md#6-divergence) | A divergent copy of a set that is not a shard is snapshotted from the reference. A `refused` copy is checked (version, schema), then rebuilt. |
+| 7 | [Shard repair](./recover.md#7-shard-repair) | A divergent, `refused`, or missing shard copy is refilled from the commit set. A shard copy that is only behind is caught up. Queued commits apply in order. |
 | 8 | [Retention](./recover.md#8-retention) | Trim what every copy has applied, and anything past `REPL_LOG_RETAIN` or `REPL_LOG_RETAIN_SECS`. |
 
 
@@ -776,6 +786,7 @@ Venus search on it:
 - Pick a lagging copy as the takeover reference while enough others answer.
 - Append a data entry on takeover before the new fence is stored on the read set.
 - Allocate a new lsn while a body that committed on fewer copies than `ack` is still on a copy.
+- Restore a copy that committed a body to `prev` because another copy refused it.
 - Leave an lsn with no `_repl_log` row under an issued successor.
 - Run catch-up and live writes for one set on different queues.
 - Trim entries a reachable copy has not applied, unless they are past the retain limits.
@@ -792,11 +803,11 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | --- | --- |
 | [1 Catch-up](./recover.md#1-catch-up) | Catch-up, Batch, Wiped log kept |
 | [2 Snapshot](./recover.md#2-snapshot) | Wiped trimmed, Fuzzy export, Build cap |
-| [3 Occupied lsn](./recover.md#3-occupied-lsn) | Occupied lsn |
+| [3 Occupied lsn](./recover.md#3-occupied-lsn) | Occupied lsn, Refused copy |
 | [4 Hole](./recover.md#4-hole) | Hole |
 | [5 Takeover](./recover.md#5-takeover) | Fence first, Takeover |
-| [6 Divergence](./recover.md#6-divergence) | Divergent |
-| [7 Shard repair](./recover.md#7-shard-repair) | Shard divergent, Rebuild, Queued takeover |
+| [6 Divergence](./recover.md#6-divergence) | Divergent, Rejected body, Schema drift, Rejected after rebuild |
+| [7 Shard repair](./recover.md#7-shard-repair) | Shard divergent, Shard refused, Rebuild, Queued takeover |
 | [8 Retention](./recover.md#8-retention) | Retention, Retention cap, Refill after trim |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault` with profile `graph` up.
@@ -940,7 +951,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 - Services `surreal-graph-1` (`127.0.0.1:28734`) and `surreal-graph-2` (`:28735`): own volumes, same image and cap, graph schema only. `repl_node` 4 and 5 in pool `graph`, zones 4 and 5.
 - Graph set policy ([scale.md — replica sets and policy](../scale.md#replica-sets-and-policy)): `GRAPH_COPIES` (1 by default, 3 on this profile), `ack` a majority. The new copies join by snapshot from :28730 plus catch-up.
 - Takeover reads `_repl:state` from 2 of 3, stores the new fence on those copies, and re-reads any copy whose `applied_lsn` moved, before it appends. Fewer reachable: graph writes wait; reads continue from any in-sync copy.
-- A graph body that committed on one copy and was rejected by another stays on that lsn when a resend can succeed, and is restored away when it cannot. The job is re-run from `lost` only after a divergent tail is outside the reference. Propagate an unacked graph entry only when it is the tip of the majority reference, and do it before any new lsn.
+- A graph body that committed on one copy and was refused by another stays on that lsn. The refusing copy is `refused` and repaired ([scale.md — refused body](../scale.md#refused-body)); the committed copy is never restored to `prev`. The job is re-run from `lost` only after a divergent tail is outside the reference. Propagate an unacked graph entry only when it is the tip of the majority reference, and do it before any new lsn.
 - Graph `lost(set, tags)` hook: re-run the jobs named in the tags (fixture jobs here; `graph_jobs` rows once step 7 is done). Skip the tag `hole`.
 - Packs and hydrate pick any in-sync graph copy through the router, with `min_lsn` when they must see a job.
 
@@ -965,7 +976,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | Majority ack   | Stop :28735. Graph entries ack on :28730 and :28734. Stop :28734 too: graph writes wait, reads still answer from :28730. Yellow, then red. |
 | No lost ack    | Ack an entry on two copies, then wipe one of them. The entry is on the reference after takeover and on the rebuilt copy.     |
 | Divergent      | Commit an entry on :28735 only under the old fence (not acked). Pause :28735, take over on :28730 and :28734, write one entry, resume :28735. It replies `divergent`, its job reaches `lost` and is re-run, and :28735 is rebuilt by snapshot to the reference’s `(applied_lsn, applied_fence)`. The reference log does not also contain that old body. |
-| Short of ack   | `ack` 2. One graph copy commits, another rejects the body, the third is down. The committed copy is restored to `prev`. `lost` is not called. The retry acks on two copies as one new lsn, and the rejected body is absent. |
+| Short of ack   | `ack` 2. One graph copy commits, another refuses the body once, the third is down. The committed copy keeps the entry. The refusing copy is rebuilt by snapshot from it, and the call returns `Ok` at the same lsn with the entry on two copies. `lost` is not called. |
 | Quorum wait    | With only :28730 reachable, a new writer’s takeover waits. When :28734 returns, it picks the higher of the two.                |
 | Fresh read     | A read with `min_lsn` of the last acked entry never returns from a graph copy behind it.                                     |
 

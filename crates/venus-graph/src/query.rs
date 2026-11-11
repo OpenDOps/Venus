@@ -26,12 +26,14 @@ pub struct Hit {
     pub unverified: bool,
 }
 
-/// A word search. `lagging` is true when any shard cursor is behind the commit head.
+/// A word search. `lagging` is `Some(true)` when a shard cursor this process applied
+/// is behind its commit head, and `None` when the caller passed no layout (a
+/// router that does not hold the writer lease cannot know).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOut {
     pub hits: Vec<Hit>,
     pub partial: Vec<PartialShard>,
-    pub lagging: bool,
+    pub lagging: Option<bool>,
 }
 
 /// An exact `mention.norm` match. Read from the graph set only.
@@ -44,7 +46,7 @@ pub struct ExactHit {
 /// `@@` across the wiki, or across the one shard that holds `doc_id`.
 pub async fn search(
     router: &Router,
-    layout: &surrealastic::Layout,
+    layout: Option<&surrealastic::Layout>,
     ws: &str,
     words: &str,
     k: u32,
@@ -77,7 +79,10 @@ pub async fn search(
             })
             .collect(),
     };
-    let lagging = layout.cached_lag().await.iter().any(|row| row.behind > 0);
+    let lagging = match layout {
+        Some(layout) => Some(layout.cached_lag().await.iter().any(|row| row.behind > 0)),
+        None => None,
+    };
     Ok(SearchOut {
         hits,
         partial: read.partial,

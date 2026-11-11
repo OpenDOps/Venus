@@ -51,8 +51,8 @@ x-hub-limits: &hub-limits
 x-surreal: &surreal
   image: surrealdb/surrealdb:v2.7.0
   profiles: ["graph"]
-  # Image user 65532 cannot create a directory in a new named volume (root:root).
-  user: "0:0"
+  # Runs as the image user 65532. A new named volume is root-owned, so each node
+  # waits for its `-init` service to hand /data to 65532 first.
   mem_limit: 1g
   pids_limit: 512
   cap_drop:
@@ -70,6 +70,25 @@ x-surreal: &surreal
     timeout: 5s
     retries: 30
     start_period: 20s
+
+# One-shot, per node: give /data to the SurrealDB image user (65532). Only files
+# not already owned by 65532 are changed, so a second run is a no-op. Root with
+# CHOWN only; no network.
+x-surreal-init: &surreal-init
+  image: busybox:1.36
+  profiles: ["graph"]
+  user: "0:0"
+  command: ["find", "/data", "!", "-user", "65532", "-exec", "chown", "65532:65532", "{}", "+"]
+  network_mode: none
+  restart: "no"
+  mem_limit: 64m
+  pids_limit: 32
+  cap_drop:
+    - ALL
+  cap_add:
+    - CHOWN
+  security_opt:
+    - no-new-privileges:true
 
 services:
   postgres:
@@ -218,24 +237,48 @@ services:
 
   # Graph store and search shards. Not on the default Compose path.
   #   docker compose --profile graph up surreal-graph surreal-search-0 surreal-search-1
+  surreal-graph-init:
+    <<: *surreal-init
+    volumes:
+      - surreal-graph-data:/data
+
   surreal-graph:
     <<: *surreal
+    depends_on:
+      surreal-graph-init:
+        condition: service_completed_successfully
     command: ["start", "rocksdb:/data/graph.db"]
     ports:
       - "127.0.0.1:28730:8000"
     volumes:
       - surreal-graph-data:/data
 
+  surreal-search-0-init:
+    <<: *surreal-init
+    volumes:
+      - surreal-search-0-data:/data
+
   surreal-search-0:
     <<: *surreal
+    depends_on:
+      surreal-search-0-init:
+        condition: service_completed_successfully
     command: ["start", "rocksdb:/data/search.db"]
     ports:
       - "127.0.0.1:28731:8000"
     volumes:
       - surreal-search-0-data:/data
 
+  surreal-search-1-init:
+    <<: *surreal-init
+    volumes:
+      - surreal-search-1-data:/data
+
   surreal-search-1:
     <<: *surreal
+    depends_on:
+      surreal-search-1-init:
+        condition: service_completed_successfully
     command: ["start", "rocksdb:/data/search.db"]
     ports:
       - "127.0.0.1:28732:8000"

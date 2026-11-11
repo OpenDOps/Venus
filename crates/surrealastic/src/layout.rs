@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde_json::{json, Value};
@@ -70,6 +70,29 @@ struct Inner {
     cursors: tokio::sync::Mutex<HashMap<i32, i64>>,
     /// Test hook: the pump skips its ticks while this is set.
     pump_held: AtomicBool,
+    /// Test hooks: a refill waits after reading `L0` while `refill_held` is set,
+    /// and raises `refill_waiting` while it does.
+    #[cfg_attr(not(feature = "fault"), allow(dead_code))]
+    refill_held: AtomicBool,
+    #[cfg_attr(not(feature = "fault"), allow(dead_code))]
+    refill_waiting: AtomicBool,
+    /// Replay sends a copy refused with an error that is not a guard reply.
+    rejected: std::sync::atomic::AtomicU64,
+    /// Per `(set, node)`: recovery failures in a row and when to try again.
+    backoff: tokio::sync::Mutex<HashMap<(String, String), (u32, Instant)>>,
+    /// Each shard set's row and its copies `(node, url)`, loaded at open, so a
+    /// read does not query Postgres. Copies move only from step 12 on.
+    homes: HashMap<String, (store::SetRow, Vec<(String, String)>)>,
+}
+
+/// Longest wait between recovery attempts of one copy that keeps failing.
+const RECOVER_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Wait after the `failures`-th recovery failure in a row: `base`, then
+/// doubled each time, capped at `RECOVER_BACKOFF_MAX`.
+fn backoff_delay(base: Duration, failures: u32) -> Duration {
+    base.saturating_mul(1_u32 << failures.saturating_sub(1).min(16))
+        .min(RECOVER_BACKOFF_MAX)
 }
 
 pub struct Layout {
@@ -155,9 +178,13 @@ DEFINE TABLE IF NOT EXISTS _layout_commit SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS items ON _layout_commit FLEXIBLE TYPE array;
 "#;
 
+/// `_layout_rids:{key}` holds the record ids this shard last wrote for that item,
+/// so the next version can delete the ones it no longer writes.
 const CURSOR_DDL: &str = r#"
 DEFINE TABLE IF NOT EXISTS _layout SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS commit ON _layout TYPE int;
+DEFINE TABLE IF NOT EXISTS _layout_rids SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS rids ON _layout_rids TYPE array<string>;
 "#;
 
 impl Layout {
@@ -169,15 +196,26 @@ impl Layout {
         owner: Option<Arc<dyn Owner>>,
     ) -> anyhow::Result<Self> {
         let row = store::load_layout(cluster.pool(), db_id).await?;
-        ensure_schema(&cluster, &row, owner.as_ref()).await?;
+        // Lease first: a process that does not hold it writes nothing, not
+        // even idempotent DDL. The writer reads each copy's position before
+        // `ensure`; a database that does not exist yet reads as 0.
         let writer = cluster
             .claim(&row.commit_set, holder)
             .await?
             .context("commit set lease is held")?;
+        ensure_schema(&cluster, &row, owner.as_ref()).await?;
+        let mut homes = HashMap::new();
         for shard in 0..span(&row) {
-            writer
-                .attach(&shard_set_id(&row.db_id, row.epoch, shard))
-                .await?;
+            let set_id = shard_set_id(&row.db_id, row.epoch, shard);
+            writer.attach(&set_id).await?;
+            let set = store::load_set(cluster.pool(), &set_id).await?;
+            let copies = cluster
+                .copies(&set_id)
+                .await?
+                .into_iter()
+                .map(|copy| (copy.node_id, copy.url))
+                .collect();
+            homes.insert(set_id, (set, copies));
         }
         let inner = Arc::new(Inner {
             cluster,
@@ -189,6 +227,11 @@ impl Layout {
             probes: tokio::sync::Mutex::new(HashMap::new()),
             cursors: tokio::sync::Mutex::new(HashMap::new()),
             pump_held: AtomicBool::new(false),
+            refill_held: AtomicBool::new(false),
+            refill_waiting: AtomicBool::new(false),
+            rejected: std::sync::atomic::AtomicU64::new(0),
+            backoff: tokio::sync::Mutex::new(HashMap::new()),
+            homes,
         });
         rebuild_queue(&inner).await?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -316,9 +359,23 @@ impl Layout {
 
     /// Replay this process's entries onto copies that missed them.
     /// A copy stays `lagging` until replay reaches the head.
+    /// An explicit request tries now, even for a copy the probe timer is
+    /// backing off from.
     pub async fn catch_up(&self, set_id: &str) -> anyhow::Result<()> {
-        self.inner.note_health(set_id, true).await;
+        self.inner.probe_set(set_id, false).await;
         Ok(())
+    }
+
+    /// Test hook: the next refill stops right after it reads `L0` until released.
+    #[cfg(feature = "fault")]
+    pub fn hold_refill(&self, held: bool) {
+        self.inner.refill_held.store(held, Ordering::Relaxed);
+    }
+
+    /// Test hook: a refill is waiting after reading `L0`.
+    #[cfg(feature = "fault")]
+    pub fn refill_waiting(&self) -> bool {
+        self.inner.refill_waiting.load(Ordering::Relaxed)
     }
 
     /// Test hook: stop the background pump from applying queued commits.
@@ -326,6 +383,18 @@ impl Layout {
     #[cfg(feature = "fault")]
     pub fn hold_pump(&self, held: bool) {
         self.inner.pump_held.store(held, Ordering::Relaxed);
+    }
+
+    /// Most entries ever in flight at once to one copy, lane and catch-up together.
+    #[cfg(feature = "fault")]
+    pub async fn peak_in_flight(&self, set_id: &str, node: &str) -> u32 {
+        self.inner.writer.peak_in_flight(set_id, node).await
+    }
+
+    /// Replay sends refused with an error that is not a guard reply, so far.
+    #[cfg(feature = "fault")]
+    pub fn rejected_replays(&self) -> u64 {
+        self.inner.rejected.load(Ordering::Relaxed)
     }
 
     /// Commits still queued for `shard`, in the order they will apply.
@@ -477,20 +546,35 @@ impl Inner {
     /// A healthy socket stays up. TCP runs only when `probe` is set: the timer
     /// and an explicit catch-up. A write uses the last answer and does not dial.
     async fn note_health(&self, set_id: &str, probe: bool) {
+        if !probe {
+            // Write path: memory only. No dial, no reconnect, no Postgres read.
+            // A copy the last probe found down leaves the live stream here. A
+            // copy that is only behind is caught up by the probe, not by a write.
+            for node in self.writer.copy_nodes(set_id).await {
+                let down = self.probes.lock().await.get(&node).copied() == Some(false);
+                let lagging =
+                    self.writer.copy_state(set_id, &node).await.as_deref() == Some("lagging");
+                if down && !lagging {
+                    self.mark_down(set_id, &node).await;
+                }
+            }
+            return;
+        }
+        self.probe_set(set_id, true).await;
+    }
+
+    /// Probe each copy and recover the ones that answer but are not at the
+    /// head. The timer honours each copy's backoff. An explicit catch-up (a
+    /// caller who knows a node is back) tries now, and a success clears it.
+    async fn probe_set(&self, set_id: &str, honor_backoff: bool) {
         let Ok(copies) = self.cluster.copies(set_id).await else {
             return;
         };
         let head = self.writer.head(set_id).await;
         for copy in copies {
-            let known = self.probes.lock().await.get(&copy.node_id).copied();
-            if probe {
-                let ready = node_ready(&copy.url).await;
-                self.probes.lock().await.insert(copy.node_id.clone(), ready);
-                if !ready {
-                    self.mark_down(set_id, &copy.node_id).await;
-                    continue;
-                }
-            } else if known == Some(false) {
+            let ready = node_ready(&copy.url).await;
+            self.probes.lock().await.insert(copy.node_id.clone(), ready);
+            if !ready {
                 self.mark_down(set_id, &copy.node_id).await;
                 continue;
             }
@@ -503,22 +587,52 @@ impl Inner {
             if state.as_deref() == Some("in_sync") && applied_mem >= head {
                 continue;
             }
-            // A lagging copy waits for the probe. The write path does not dial it.
-            if !probe && state.as_deref() != Some("in_sync") {
-                continue;
-            }
             let node = copy.node_id.clone();
             let url = copy.url.clone();
+            let key = (set_id.to_string(), node.clone());
+            if honor_backoff {
+                if let Some((_, until)) = self.backoff.lock().await.get(&key) {
+                    if Instant::now() < *until {
+                        continue;
+                    }
+                }
+            }
             let recovered = tokio::time::timeout(
                 Duration::from_secs(8),
                 self.recover_copy(set_id, &node, &url, head),
             )
             .await;
-            if !matches!(recovered, Ok(Ok(()))) {
-                self.cluster.disconnect(&node).await;
-                self.probes.lock().await.insert(node, false);
+            match recovered {
+                Ok(Ok(())) => {
+                    self.backoff.lock().await.remove(&key);
+                }
+                // The node answered its probe but the copy did not reach the
+                // head: an entry it refuses, or a guard reply. Retrying on every
+                // tick would replay the same entry forever, so wait longer each
+                // time. A refused body keeps the socket; it is not a link fault.
+                Ok(Err(err)) => {
+                    if crate::writer::transport(&err) {
+                        self.cluster.disconnect(&node).await;
+                        self.probes.lock().await.insert(node, false);
+                    }
+                    self.back_off(key).await;
+                }
+                Err(_) => {
+                    self.cluster.disconnect(&node).await;
+                    self.probes.lock().await.insert(node, false);
+                    self.back_off(key).await;
+                }
             }
         }
+    }
+
+    /// Next retry of this copy's recovery: the probe interval, doubled on each
+    /// failure in a row, capped at `RECOVER_BACKOFF_MAX`.
+    async fn back_off(&self, key: (String, String)) {
+        let base = self.cluster.config().probe;
+        let mut backoff = self.backoff.lock().await;
+        let failures = backoff.get(&key).map(|(n, _)| *n).unwrap_or(0) + 1;
+        backoff.insert(key, (failures, Instant::now() + backoff_delay(base, failures)));
     }
 
     /// Dial once, replay to the head, and mark the copy in sync when it arrives.
@@ -605,7 +719,10 @@ impl Inner {
             if entry.lsn <= applied {
                 continue;
             }
-            match crate::link::apply(&conn, &set.namespace, &set.database, entry).await {
+            self.writer.enter_send(set_id, node).await;
+            let sent = crate::link::apply(&conn, &set.namespace, &set.database, entry).await;
+            self.writer.leave_send(set_id, node).await;
+            match sent {
                 Ok(reply)
                     if matches!(
                         reply.status,
@@ -615,9 +732,14 @@ impl Inner {
                     applied = entry.lsn;
                 }
                 Ok(_) => break,
-                Err(_) => {
+                Err(err) if crate::writer::transport(&err) => {
                     self.cluster.disconnect(node).await;
-                    anyhow::bail!("replay failed");
+                    return Err(err.context("replay failed"));
+                }
+                // The copy refused the body itself. The socket is fine.
+                Err(err) => {
+                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                    return Err(err.context(format!("replay refused at lsn {}", entry.lsn)));
                 }
             }
         }
@@ -676,49 +798,46 @@ impl Inner {
     ) -> Result<String, String> {
         let db = self.db.lock().await.clone();
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
-        let copies = self
-            .cluster
-            .copies(&set_id)
-            .await
-            .map_err(|err| err.to_string())?;
-        let set = store::load_set(self.cluster.pool(), &set_id)
-            .await
-            .map_err(|err| err.to_string())?;
+        // Homes come from memory, loaded at open. A read does not touch Postgres
+        // or open a TCP probe.
+        let Some((set, homes)) = self.homes.get(&set_id) else {
+            return Err(format!("unknown set {set_id}"));
+        };
+        let script = match min_commit {
+            Some(min) => format!(
+                "LET $n = (SELECT VALUE commit FROM ONLY _layout:cursor) ?? 0; IF type::int($n) < {min} {{ THROW \"behind\"; }}; {query}"
+            ),
+            None => query.to_string(),
+        };
+        let wait = self.cluster.config().shard_timeout;
+        // No in-sync copy reads as `behind`; an in-sync copy that does not
+        // answer within the shard timeout reads as `timeout` and fails over.
         let mut why = "behind".to_string();
-        for copy in copies {
-            if !node_ready(&copy.url).await {
+        for (node, url) in homes {
+            if self.writer.copy_state(&set_id, node).await.as_deref() != Some("in_sync") {
                 continue;
             }
-            let script = match min_commit {
-                Some(min) => format!(
-                    "LET $n = (SELECT VALUE commit FROM ONLY _layout:cursor) ?? 0; IF type::int($n) < {min} {{ THROW \"behind\"; }}; {query}"
-                ),
-                None => query.to_string(),
+            let read = async {
+                let conn = self.cluster.conn(node, url).await?;
+                crate::link::query_json(&conn, &set.namespace, &set.database, &script).await
             };
-            for attempt in 0..2 {
-                let conn = match self.cluster.conn(&copy.node_id, &copy.url).await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                match crate::link::query_json(&conn, &set.namespace, &set.database, &script).await {
-                    Ok(value) => {
-                        let text = match value {
-                            Value::String(text) => text,
-                            other => other.to_string(),
-                        };
-                        return Ok(text);
-                    }
-                    Err(err) if err.to_string().contains("behind") => {
-                        why = "behind".to_string();
-                        break;
-                    }
-                    Err(_) if attempt == 0 => {
-                        self.cluster.disconnect(&copy.node_id).await;
-                    }
-                    Err(err) => {
-                        why = err.to_string();
-                        break;
-                    }
+            match tokio::time::timeout(wait, read).await {
+                Ok(Ok(value)) => {
+                    return Ok(match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    });
+                }
+                Ok(Err(err)) if crate::writer::transport(&err) => {
+                    why = "timeout".to_string();
+                }
+                Ok(Err(err)) if err.to_string().contains("behind") => {
+                    why = "behind".to_string();
+                }
+                // The database rejected the statement: every copy would.
+                Ok(Err(err)) => return Err(format!("{err:#}")),
+                Err(_) => {
+                    why = "timeout".to_string();
                 }
             }
         }
@@ -766,6 +885,14 @@ impl Inner {
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
         let commit = store::load_set(self.cluster.pool(), &db.commit_set).await?;
         let l0 = commit_head(&self.cluster, &commit).await?;
+        #[cfg(feature = "fault")]
+        {
+            while self.refill_held.load(Ordering::Relaxed) {
+                self.refill_waiting.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            self.refill_waiting.store(false, Ordering::Relaxed);
+        }
         // The tail, when there is one, starts at L0 + 1. The item table is the source.
         let _tail = log_tail_start(l0);
         ensure_one(&self.cluster, &set_id, false, self.owner.as_ref()).await?;
@@ -995,15 +1122,31 @@ fn entries_from_log(value: &Value, prev_fence: i64) -> Vec<Entry> {
     parsed
 }
 
+/// One shard entry. Each item first removes the record ids its previous version
+/// wrote on this shard and this version does not (`_layout_rids:{key}`), so a
+/// doc that loses a row loses it here too. A delete removes both lists. The
+/// lookup is by key on the shard's own data, so a replay gives the same rows.
 fn shard_body(items: &[Item], commit: i64, cursor: bool) -> anyhow::Result<Body> {
     let mut body = Body::new();
     for item in items {
+        let key = item.key;
+        let rids = body.bind_value(json!(item.rids));
+        body = body.statement(&format!(
+            "LET $layout_prev = (SELECT VALUE rids FROM _layout_rids:{key})[0] ?? []"
+        ))?;
         if item.delete {
-            for rid in &item.rids {
-                body = body.delete(rid);
-            }
+            body = body.statement(&format!(
+                "FOR $layout_rid IN array::union($layout_prev, ${rids}) {{ DELETE type::record($layout_rid); }}"
+            ))?;
+            body = body.statement(&format!("DELETE _layout_rids:{key}"))?;
         } else {
+            body = body.statement(&format!(
+                "FOR $layout_rid IN array::complement($layout_prev, ${rids}) {{ DELETE type::record($layout_rid); }}"
+            ))?;
             body = body.append(&item.body);
+            body = body.statement(&format!(
+                "UPSERT _layout_rids:{key} CONTENT {{ rids: ${rids} }}"
+            ))?;
         }
     }
     if cursor {
@@ -1188,33 +1331,28 @@ async fn read_commits(
         .find(|copy| copy.state == "in_sync")
         .context("commit set has no in-sync copy")?;
     let conn = cluster.conn(&copy.node_id, &copy.url).await?;
-    let mut offset = 0_u32;
-    loop {
-        let sql = format!(
-            "SELECT items, <string> id AS id FROM _layout_commit ORDER BY id LIMIT {batch} START {offset};"
-        );
+    // A key range per slice: the commit lsn is the record id, so this is a
+    // range read in lsn order, never a table scan.
+    let batch = i64::from(batch);
+    let mut next = from;
+    while next <= to {
+        let end = next.saturating_add(batch - 1).min(to);
+        let sql = format!("SELECT items, <string> id AS id FROM _layout_commit:{next}..={end};");
         let value = crate::link::query_json(&conn, &set.namespace, &set.database, &sql).await?;
         let rows = match value {
             Value::Array(rows) => rows,
-            Value::Null => break,
-            Value::String(_) => break,
+            Value::Null | Value::String(_) => Vec::new(),
             other => vec![other],
         };
-        if rows.is_empty() {
-            break;
-        }
-        let count = rows.len();
         for row in rows {
-            let lsn = record_key(row.get("id")).unwrap_or(0);
-            if lsn < from || lsn > to {
-                continue;
+            if let Some(lsn) = record_key(row.get("id")) {
+                out.insert(lsn, items_from(row.get("items")));
             }
-            out.insert(lsn, items_from(row.get("items")));
         }
-        if (count as u32) < batch {
+        if end == i64::MAX {
             break;
         }
-        offset += count as u32;
+        next = end + 1;
     }
     Ok(out)
 }
@@ -1269,11 +1407,17 @@ async fn read_item_table(
         .find(|copy| copy.state == "in_sync")
         .context("commit set has no in-sync copy")?;
     let conn = cluster.conn(&copy.node_id, &copy.url).await?;
-    let mut offset = 0_u32;
+    // Pages by key: each page starts after the last key read, so a row is
+    // read once even while commits are being written. The id is the key.
+    let mut from: Option<i64> = None;
     let mut out = Vec::new();
     loop {
+        let range = match from {
+            None => "_layout_item:..".to_string(),
+            Some(key) => format!("_layout_item:{key}.."),
+        };
         let sql = format!(
-            "SELECT item, tag, rids, body, commit, <string> id AS id FROM _layout_item ORDER BY id LIMIT {batch} START {offset};"
+            "SELECT item, tag, rids, body, commit, <string> id AS id FROM {range} LIMIT {batch};"
         );
         let value = crate::link::query_json(&conn, &set.namespace, &set.database, &sql).await?;
         let rows = match value {
@@ -1319,7 +1463,12 @@ async fn read_item_table(
         if (count as u32) < batch {
             break;
         }
-        offset += count as u32;
+        // Ids are integers: the next page starts at the key after the last one.
+        let last = out.last().map(|item| item.key).context("item page")?;
+        match last.checked_add(1) {
+            Some(next) => from = Some(next),
+            None => break,
+        }
     }
     Ok(out)
 }
@@ -1449,6 +1598,17 @@ mod tests {
         ] {
             assert!(accept_read(sql).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn recovery_backoff_doubles_and_caps() {
+        use std::time::Duration;
+        let base = Duration::from_millis(1000);
+        assert_eq!(super::backoff_delay(base, 1), Duration::from_secs(1));
+        assert_eq!(super::backoff_delay(base, 2), Duration::from_secs(2));
+        assert_eq!(super::backoff_delay(base, 4), Duration::from_secs(8));
+        assert_eq!(super::backoff_delay(base, 7), Duration::from_secs(60));
+        assert_eq!(super::backoff_delay(base, 1000), Duration::from_secs(60));
     }
 
     #[test]

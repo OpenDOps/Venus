@@ -121,14 +121,8 @@ impl Body {
             let bound = self.bind(value.clone());
             map.insert(key.clone(), bound);
         }
-        let mut keys: Vec<_> = map.keys().cloned().collect();
-        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
         for statement in &other.statements {
-            let mut rewritten = statement.clone();
-            for key in &keys {
-                rewritten = replace_param(&rewritten, key, &map[key]);
-            }
-            self.statements.push(rewritten);
+            self.statements.push(rename_params(statement, &map));
         }
         self
     }
@@ -272,11 +266,7 @@ fn extract_statement(source: &Body, statement: &str) -> Body {
         let bound = body.bind(source.params[key].clone());
         map.insert(key.clone(), bound);
     }
-    let mut bound_keys: Vec<_> = map.keys().cloned().collect();
-    bound_keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
-    for key in &bound_keys {
-        rewritten = replace_param(&rewritten, key, &map[key]);
-    }
+    rewritten = rename_params(&rewritten, &map);
     body.statements.push(rewritten);
     body
 }
@@ -295,23 +285,22 @@ fn contains_param(statement: &str, name: &str) -> bool {
     false
 }
 
-/// `$p1` must not match the prefix of `$p10`.
-fn replace_param(sql: &str, from: &str, to: &str) -> String {
-    let needle = format!("${from}");
-    let mut out = String::new();
+/// Rename every `$name` in one pass. Each token is read whole, so `$p1` is not
+/// the prefix of `$p10`, and a new name is never renamed again: renaming one
+/// key at a time would turn `$p0 → $p1` and then that `$p1 → $p2`.
+fn rename_params(sql: &str, map: &std::collections::HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(sql.len());
     let mut rest = sql;
-    while let Some(at) = rest.find(&needle) {
-        let after = at + needle.len();
-        let boundary = rest[after..].chars().next();
-        if boundary.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-            out.push_str(&rest[..=at]);
-            rest = &rest[at + 1..];
-            continue;
-        }
+    while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let len = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len());
+        let name = &tail[..len];
         out.push('$');
-        out.push_str(to);
-        rest = &rest[after..];
+        out.push_str(map.get(name).map(String::as_str).unwrap_or(name));
+        rest = &tail[len..];
     }
     out.push_str(rest);
     out
@@ -383,6 +372,32 @@ fn is_integer(part: &str) -> bool {
 mod tests {
     use super::Body;
     use serde_json::json;
+
+    /// The target already holds fewer parameters than the appended body, so a
+    /// rename to `$p1` must not be renamed again to `$p2`.
+    #[test]
+    fn append_does_not_chain_renames() {
+        let mut target = Body::new();
+        target.bind_value(json!("first"));
+        let other = Body::new()
+            .upsert("row:a", json!({"v": "a"}))
+            .upsert("row:b", json!({"v": "b"}));
+        let joined = target.append(&other);
+        for (row, value) in [("row:a", "a"), ("row:b", "b")] {
+            let statement = joined
+                .statements
+                .iter()
+                .find(|s| s.contains(row))
+                .expect(row);
+            let name = statement
+                .split('$')
+                .nth(1)
+                .unwrap()
+                .trim_end_matches(';')
+                .to_string();
+            assert_eq!(joined.params()[&name], json!({"v": value}), "{statement}");
+        }
+    }
 
     #[test]
     fn an_array_record_id_is_written_as_given() {

@@ -55,7 +55,7 @@ pub struct Writer {
     log: Arc<Mutex<HashMap<String, Vec<Entry>>>>,
 }
 
-fn transport(err: &anyhow::Error) -> bool {
+pub(crate) fn transport(err: &anyhow::Error) -> bool {
     let mut text = String::new();
     for cause in err.chain() {
         text.push_str(&cause.to_string());
@@ -118,6 +118,7 @@ impl Writer {
                 set.database.clone(),
                 copy.node_id.clone(),
                 copy.url.clone(),
+                copy_slot(set_id, &copy.node_id),
                 rx,
                 Arc::clone(&sends),
                 Arc::clone(&inflight),
@@ -201,6 +202,7 @@ impl Writer {
                 set.database.clone(),
                 copy.node_id.clone(),
                 copy.url.clone(),
+                copy_slot(set_id, &copy.node_id),
                 rx,
                 Arc::clone(&self.sends),
                 Arc::clone(&self.inflight),
@@ -261,6 +263,16 @@ impl Writer {
             .await
             .get(set_id)
             .and_then(|set| set.copies.get(node).map(|copy| copy.state.clone()))
+    }
+
+    /// Node ids of this set's copies, from memory.
+    pub(crate) async fn copy_nodes(&self, set_id: &str) -> Vec<String> {
+        self.sets
+            .lock()
+            .await
+            .get(set_id)
+            .map(|set| set.copies.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub(crate) async fn copy_applied(&self, set_id: &str, node: &str) -> Option<i64> {
@@ -351,9 +363,26 @@ impl Writer {
         self.sends.load(Ordering::Relaxed)
     }
 
+    /// Most entries ever in flight at once to this copy of `set_id`, counting
+    /// lane sends and catch-up sends together.
     #[cfg(feature = "fault")]
-    pub async fn peak_in_flight(&self, node_id: &str) -> u32 {
-        self.peak.lock().await.get(node_id).copied().unwrap_or(0)
+    pub async fn peak_in_flight(&self, set_id: &str, node_id: &str) -> u32 {
+        self.peak
+            .lock()
+            .await
+            .get(&copy_slot(set_id, node_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A send to one copy outside its lane (catch-up). It counts toward the
+    /// same one-in-flight total as lane sends.
+    pub(crate) async fn enter_send(&self, set_id: &str, node: &str) {
+        enter(&self.inflight, &self.peak, &copy_slot(set_id, node)).await;
+    }
+
+    pub(crate) async fn leave_send(&self, set_id: &str, node: &str) {
+        leave(&self.inflight, &copy_slot(set_id, node)).await;
     }
 
     #[cfg(feature = "fault")]
@@ -667,12 +696,18 @@ async fn mark_lagging(
     Ok(())
 }
 
+/// In-flight counters are per copy: one set on one node.
+fn copy_slot(set_id: &str, node: &str) -> String {
+    format!("{set_id}|{node}")
+}
+
 fn spawn_lane(
     cluster: Cluster,
     namespace: String,
     database: String,
     node_id: String,
     url: String,
+    slot: String,
     mut rx: mpsc::UnboundedReceiver<Job>,
     sends: Arc<AtomicU64>,
     inflight: Arc<Mutex<HashMap<String, u32>>>,
@@ -680,7 +715,7 @@ fn spawn_lane(
 ) {
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
-            enter(&inflight, &peak, &node_id).await;
+            enter(&inflight, &peak, &slot).await;
             sends.fetch_add(1, Ordering::Relaxed);
             let apply = tokio::spawn({
                 let cluster = cluster.clone();
@@ -704,7 +739,7 @@ fn spawn_lane(
                     Err(anyhow::anyhow!("timed out"))
                 }
             };
-            leave(&inflight, &node_id).await;
+            leave(&inflight, &slot).await;
             let _ = job.reply.send(result);
         }
     });

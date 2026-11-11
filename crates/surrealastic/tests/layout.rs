@@ -86,6 +86,46 @@ fn refill_log_starts_after_l0() {
     );
 }
 
+/// A layout read uses memory for homes and copy state: no Postgres query and no
+/// TCP probe per read.
+#[test]
+fn layout_read_stays_in_memory() {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/layout.rs")).unwrap();
+    let body = source
+        .split("async fn read_shard(")
+        .nth(1)
+        .expect("read_shard")
+        .split("\n    async fn ")
+        .next()
+        .unwrap();
+    for word in ["cluster.copies(", "load_set(", "node_ready(", "pool()"] {
+        assert!(!body.contains(word), "read_shard calls {word}");
+    }
+    let cluster =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cluster.rs")).unwrap();
+    assert!(
+        !cluster.contains("pub async fn read("),
+        "Cluster::read loaded the map from Postgres per call"
+    );
+}
+
+/// Item and commit tables are read by key range, never by offset or by a scan
+/// of the whole table.
+#[test]
+fn layout_tables_read_by_key_range() {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/layout.rs")).unwrap();
+    for word in [" START ", " START {"] {
+        assert!(!source.contains(word), "layout.rs pages by offset: {word}");
+    }
+    for scan in ["FROM _layout_item ", "FROM _layout_commit "] {
+        assert!(!source.contains(scan), "layout.rs scans a table: {scan}");
+    }
+    assert!(source.contains("_layout_item:{key}.."));
+    assert!(source.contains("_layout_commit:{next}..={end}"));
+}
+
 #[test]
 fn no_field_hash() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
