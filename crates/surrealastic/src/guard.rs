@@ -31,6 +31,9 @@ pub enum ApplyStatus {
 }
 
 /// SurrealQL for one guarded write. The body is spliced as its own statements.
+/// Two fences: `$wfence` (the sending writer's) is checked against `_repl:state.fence`;
+/// `$fence` (the entry's own) goes on the log row and into `applied_fence`. A live
+/// write sends them equal. Catch-up after a takeover keeps the entry's fence.
 pub fn script(namespace: &str, database: &str, entry: &Entry) -> String {
     let ns = quote_ident(namespace);
     let db = quote_ident(database);
@@ -43,7 +46,7 @@ LET $row = (SELECT * FROM ONLY _repl:state);
 LET $sf = $row.fence ?? 0;
 LET $sl = $row.applied_lsn ?? 0;
 LET $saf = $row.applied_fence ?? 0;
-IF $sf > $fence {{
+IF $sf > $wfence {{
     THROW "fenced";
 }};
 IF $sl = $lsn AND $saf = $fence {{
@@ -62,7 +65,7 @@ UPSERT type::thing("_repl_log", $lsn) CONTENT {{
     body: $logbody,
     at: <datetime> $at
 }};
-UPDATE _repl:state SET fence = $fence, applied_lsn = $lsn, applied_fence = $fence;
+UPDATE _repl:state SET fence = $wfence, applied_lsn = $lsn, applied_fence = $fence;
 RETURN {{ status: "ok", applied_lsn: $lsn, applied_fence: $fence }};
 COMMIT TRANSACTION;
 "#

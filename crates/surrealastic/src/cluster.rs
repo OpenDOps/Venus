@@ -25,6 +25,63 @@ struct Inner {
     conns: Mutex<HashMap<String, Arc<Conn>>>,
     /// WebSocket connections opened by this process, all nodes together.
     dials: std::sync::atomic::AtomicU64,
+    /// Snapshots into each node, at most `REPL_MAX_BUILDS_PER_NODE` at once,
+    /// across every set this process writes.
+    builds: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    builds_running: std::sync::Mutex<HashMap<String, u32>>,
+    builds_peak: std::sync::Mutex<HashMap<String, u32>>,
+    snapshots: std::sync::atomic::AtomicU64,
+    /// Test hook: snapshots wait right after reading `L0` while this is set.
+    snapshot_hold: std::sync::atomic::AtomicBool,
+    snapshots_waiting: std::sync::atomic::AtomicU64,
+    /// Test hooks: a fault on one copy's sends, and sends per copy.
+    #[cfg(feature = "fault")]
+    faults: std::sync::Mutex<HashMap<String, Fault>>,
+    #[cfg(feature = "fault")]
+    copy_sends: std::sync::Mutex<HashMap<String, u64>>,
+}
+
+/// A fault on one copy (one set on one node). Set only through the `fault`
+/// feature's `Cluster::set_fault`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The copy applies the next entry, and the writer loses its reply.
+    DropReplyOnce,
+    /// Every send fails as a transport error, without reaching the copy.
+    DropConnection,
+    /// The next send fails as a transport error after 300 ms, so a newer lsn
+    /// can be issued while it is in flight. The copy is not reached.
+    DropConnectionSlowOnce,
+    /// The copy rejects the next body (an error that is not a guard reply).
+    RejectBodyOnce,
+    /// The copy rejects every body.
+    RejectBodyAlways,
+    /// The copy rejects the next body after 300 ms, so a newer lsn can be
+    /// issued while it is in flight.
+    RejectBodySlowOnce,
+    /// The next send fails with a resource error (disk full).
+    ResourceOnce,
+}
+
+/// One snapshot into one node. Dropping it frees the build slot.
+pub(crate) struct BuildSlot {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    cluster: Cluster,
+    node: String,
+}
+
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        let mut running = self
+            .cluster
+            .inner
+            .builds_running
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(n) = running.get_mut(&self.node) {
+            *n = n.saturating_sub(1);
+        }
+    }
 }
 
 impl Cluster {
@@ -39,8 +96,203 @@ impl Cluster {
                 config,
                 conns: Mutex::new(HashMap::new()),
                 dials: std::sync::atomic::AtomicU64::new(0),
+                builds: std::sync::Mutex::new(HashMap::new()),
+                builds_running: std::sync::Mutex::new(HashMap::new()),
+                builds_peak: std::sync::Mutex::new(HashMap::new()),
+                snapshots: std::sync::atomic::AtomicU64::new(0),
+                snapshot_hold: std::sync::atomic::AtomicBool::new(false),
+                snapshots_waiting: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "fault")]
+                faults: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                copy_sends: std::sync::Mutex::new(HashMap::new()),
             }),
         })
+    }
+
+    /// Wait for a free snapshot slot on `node`. The rest wait here.
+    pub(crate) async fn build_slot(&self, node: &str) -> BuildSlot {
+        let semaphore = {
+            let mut builds = self
+                .inner
+                .builds
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let permits = self.inner.config.max_builds_per_node.max(1) as usize;
+            Arc::clone(
+                builds
+                    .entry(node.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(permits))),
+            )
+        };
+        let permit = semaphore
+            .acquire_owned()
+            .await
+            .expect("build semaphore is never closed");
+        let now = {
+            let mut running = self
+                .inner
+                .builds_running
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let n = running.entry(node.to_string()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let mut peak = self
+            .inner
+            .builds_peak
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let slot = peak.entry(node.to_string()).or_insert(0);
+        *slot = (*slot).max(now);
+        self.inner
+            .snapshots
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BuildSlot {
+            _permit: permit,
+            cluster: self.clone(),
+            node: node.to_string(),
+        }
+    }
+
+    /// The fault on this copy's next send, if any. A one-shot fault is used up.
+    #[cfg(feature = "fault")]
+    pub(crate) fn take_fault(&self, slot: &str) -> Option<Fault> {
+        let mut faults = self
+            .inner
+            .faults
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let fault = faults.get(slot).copied()?;
+        if matches!(
+            fault,
+            Fault::DropReplyOnce
+                | Fault::DropConnectionSlowOnce
+                | Fault::RejectBodyOnce
+                | Fault::RejectBodySlowOnce
+                | Fault::ResourceOnce
+        ) {
+            faults.remove(slot);
+        }
+        Some(fault)
+    }
+
+    #[cfg(feature = "fault")]
+    pub(crate) fn count_send(&self, slot: &str) {
+        *self
+            .inner
+            .copy_sends
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(slot.to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// Test hook: the next `_repl:state` read on this node throws once.
+    #[cfg(feature = "fault")]
+    pub async fn fail_next_state(&self, node_id: &str, url: &str) -> anyhow::Result<()> {
+        let conn = self.conn(node_id, url).await?;
+        crate::link::fail_next_state(&conn);
+        Ok(())
+    }
+
+    /// Test hook: put a fault on one copy's sends, or clear it with `None`.
+    #[cfg(feature = "fault")]
+    pub fn set_fault(&self, set_id: &str, node: &str, fault: Option<Fault>) {
+        let slot = crate::writer::copy_slot(set_id, node);
+        let mut faults = self
+            .inner
+            .faults
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match fault {
+            Some(fault) => {
+                faults.insert(slot, fault);
+            }
+            None => {
+                faults.remove(&slot);
+            }
+        }
+    }
+
+    /// Test hook: sends to one copy so far, live, resend, and catch-up.
+    #[cfg(feature = "fault")]
+    pub fn sends_to(&self, set_id: &str, node: &str) -> u64 {
+        self.inner
+            .copy_sends
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&crate::writer::copy_slot(set_id, node))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Test hook point: a snapshot that has read `L0` waits while held.
+    pub(crate) async fn snapshot_hold_point(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.inner.snapshot_hold.load(Ordering::Relaxed) {
+            return;
+        }
+        self.inner.snapshots_waiting.fetch_add(1, Ordering::Relaxed);
+        while self.inner.snapshot_hold.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.inner.snapshots_waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Test hook: snapshots stop right after reading `L0` until released.
+    #[cfg(feature = "fault")]
+    pub fn hold_snapshots(&self, held: bool) {
+        self.inner
+            .snapshot_hold
+            .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook: snapshots waiting at the hold point now.
+    #[cfg(feature = "fault")]
+    pub fn snapshots_waiting(&self) -> u64 {
+        self.inner
+            .snapshots_waiting
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook: Postgres round trips through `set_copy_state` in this process.
+    #[cfg(feature = "fault")]
+    pub fn copy_state_writes(&self) -> u64 {
+        store::copy_state_writes()
+    }
+
+    /// Test hook: snapshots this process has started.
+    #[cfg(feature = "fault")]
+    pub fn snapshots(&self) -> u64 {
+        self.inner
+            .snapshots
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook: most snapshots that ran into `node` at once.
+    #[cfg(feature = "fault")]
+    pub fn builds_peak(&self, node: &str) -> u32 {
+        self.inner
+            .builds_peak
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(node)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Test hook: snapshots running into `node` now.
+    #[cfg(feature = "fault")]
+    pub fn builds_running(&self, node: &str) -> u32 {
+        self.inner
+            .builds_running
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(node)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Test hook: WebSocket connections this process has opened so far.

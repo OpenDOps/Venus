@@ -8,16 +8,16 @@ Each Pass row in steps 1–9 has a test that asserts it, and `cargo test -p venu
 | --- | --- | --- | --- |
 | High | [1. A live write can overtake queued commits](#1-a-live-write-can-overtake-queued-commits) | Done | A write drains the shard's queue before it applies |
 | High | [2. A doc that loses a heading keeps its old rows](#2-a-doc-that-loses-a-heading-keeps-its-old-rows) | Done | Old headings are deleted on the graph by traversal and on each shard from `_layout_rids` |
-| High | [3. Catch-up sends bypass the copy's lane](#3-catch-up-sends-bypass-the-copys-lane) | Open | Two entries in flight to one copy; catch-up runs off the set's queue |
+| High | [3. Catch-up sends bypass the copy's lane](#3-catch-up-sends-bypass-the-copys-lane) | Done | Catch-up is a job on the copy's lane (recover.md step 1) |
 | Medium | [4. The write path dials and reconnects](#4-the-write-path-dials-and-reconnects) | Done | The write path reads only memory; recovery runs on the probe |
 | Medium | [5. Item and commit tables are read by offset](#5-item-and-commit-tables-are-read-by-offset) | Done | Both tables are read by key range |
 | Medium | [6. Concurrent writes on one layout interleave](#6-concurrent-writes-on-one-layout-interleave) | Open | Fan-out order can differ from commit order |
-| Medium | [7. A copy that rejected a body is retried forever](#7-a-copy-that-rejected-a-body-is-retried-forever) | Interim fix | Retries back off; recover.md steps 3, 6, and 7 mark the copy `refused` and repair it |
+| Medium | [7. A copy that rejected a body is retried forever](#7-a-copy-that-rejected-a-body-is-retried-forever) | Done | The copy is `refused` and not retried (recover.md step 3); repair is steps 6 and 7 |
 | Low | [8. `Layout::open` writes DDL before it holds the lease](#8-layoutopen-writes-ddl-before-it-holds-the-lease) | Done | The lease is claimed before `ensure` |
 | Low | [9. `migrate_surreal` writes DDL outside the hook](#9-migrate_surreal-writes-ddl-outside-the-hook) | Done | Removed; step 3 tests check the databases the layout creates |
 | Low | [10. Smaller deviations](#10-smaller-deviations) | Done | Reads stay in memory, `search` needs no lease, `norm` is indexed, nodes run as 65532 |
 | Low | [11. Test coverage gaps](#11-test-coverage-gaps) | Done | Every listed gap has a test; one fails until issue 3 |
-| Low | [12. Stale plan text](#12-stale-plan-text) | Open | Step 3 and recover.md step 1 describe the code inaccurately |
+| Low | [12. Stale plan text](#12-stale-plan-text) | Done | Step 3 describes `layout_db` and `repl_copy`; recover.md step 1 starts from the existing probe and `fetch_log` |
 
 ## 1. A live write can overtake queued commits
 
@@ -77,6 +77,8 @@ The bodies are idempotent, so the extra send gets `already` or `gap` and no data
 
 **Fix.** Send replay entries through the writer's lane for that copy. Hold the set's queue while a catch-up batch runs, so a live entry for that copy waits behind it. This is recover.md step 1's work; do it there rather than patching it first.
 
+**Status:** Fixed (2026-11-11) by [recover.md step 1](./recover.md#1-catch-up). Catch-up is a job on the copy's lane, which runs one job at a time, and live entries issued after it queue behind it. `one_in_flight_with_catch_up` (peak in flight per copy, live and catch-up counted together) passes with its `#[ignore]` removed.
+
 ## 4. The write path dials and reconnects
 
 **Severity:** Medium
@@ -128,7 +130,9 @@ A hard body error, meaning neither a guard reply nor a transport error, marks th
 
 No code changes now: the restore was never built. Today's code marks B `lagging` and the backoff limits the retries, which is an acceptable placeholder until steps 3, 6, and 7. After them, the backoff stays only for resource errors.
 
-**Status:** Interim fix (2026-11-11). The backoff is in; the restore stays with recover.md step 3, which needs snapshot (recover.md step 2).
+**Status (2026-11-12):** Done by [recover.md step 3](./recover.md#3-occupied-lsn). A copy that rejects a body another copy committed is `refused`: no resend, no catch-up, no backoff loop. The committed copies keep the entry. Its repair (version, schema, rebuild) is recover.md steps 6 and 7. The test `rejected_body_backs_off` became `refused_shard_copy_is_left_alone`. The interim fix below (2026-11-11) is kept for history.
+
+**Interim fix (2026-11-11).** The backoff is in; the restore stays with recover.md step 3, which needs snapshot (recover.md step 2).
 
 - **Backoff.** Each `(set, node)` has a failure count and a retry time. A recovery that fails while the node still answers its probe waits the probe interval, doubled on each failure in a row, at most 60 s (`RECOVER_BACKOFF_MAX`). This covers a refused body and a replay that stops on a `gap` or `divergent` reply, which looped the same way. Success clears the backoff.
 - **Socket.** A refused body no longer drops the connection; only transport errors do.
@@ -219,6 +223,11 @@ Re-checked 2026-11-11 after the issue 7 doc revision: `refill_applies_commits_af
 
 - [plan.md](./plan.md) step 3, "Allocation", still describes four `search_allocation` rows. The test checks `layout_db` and `repl_copy`, which is correct since step 6. Update the Work and Pass text to match.
 - [recover.md](./recover.md) step 1 says the writer adds a re-check of lagging copies. `Layout` already has one: the probe loop plus `fetch_log`. Reword step 1 to say it moves that work onto the set's queue (issue 3) and removes the in-memory `remembered` log.
+
+**Status:** Fixed (2026-11-11).
+
+- **plan.md step 3.** The Work bullet says what `migrate_allocation` leaves since step 6: one `layout_db` row (`shard_count = 2`, `replica_count = 1`, `shard_ack = 1`), and `repl_copy` rows putting the commit set on node 0 and each shard set on nodes 1 and 2. The step 3 tables are dropped. "Allocation" and the How line check that a second migrate leaves the layout unchanged, which is what the `allocation` test asserts.
+- **recover.md step 1.** It starts from what exists: `probe_set` every `REPL_PROBE_MS`, `recover_copy`, and `replay_copy` with `remembered` plus `fetch_log`. It lists three changes: sends go through the copy's lane and the set's queue (issue 3), `remembered` is removed so catch-up reads only `_repl_log` one slice at a time, and a live `gap at N` starts catch-up without dialing on the write path. Step 1 gained the scenario "One in flight with catch-up": the ignored step 5 test passes with the ignore removed. The summary rows in recover.md and plan.md step 10 match.
 
 ## Fix order
 

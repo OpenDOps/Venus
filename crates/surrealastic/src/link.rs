@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(feature = "fault")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -20,6 +22,92 @@ pub struct Conn {
     db: Surreal<Client>,
     gate: Mutex<()>,
     url: String,
+    /// Next `_repl:state` read throws once, so a claim cannot treat a failed
+    /// statement as an empty copy (recover-5 H1).
+    #[cfg(feature = "fault")]
+    fail_state: AtomicBool,
+}
+
+/// Why a send to a copy failed. Classified from the `surrealdb::Error` variant
+/// while the type is still known, not from the error text.
+#[derive(Debug)]
+pub enum SendError {
+    Transport(anyhow::Error),
+    Resource(anyhow::Error),
+    Body(anyhow::Error),
+}
+
+impl SendError {
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+
+    pub fn is_resource(&self) -> bool {
+        matches!(self, Self::Resource(_))
+    }
+
+    fn from_query(msg: impl std::fmt::Display) -> Self {
+        let msg = msg.to_string();
+        if resource_message(&msg) {
+            Self::Resource(anyhow::anyhow!(msg))
+        } else {
+            Self::Body(anyhow::anyhow!(msg))
+        }
+    }
+
+    fn from_api(api: surrealdb::error::Api) -> Self {
+        use surrealdb::error::Api;
+        match api {
+            Api::Ws(_)
+            | Api::Http(_)
+            | Api::ConnectionUninitialised
+            | Api::InternalError(_)
+            | Api::InvalidUrl(_)
+            | Api::Scheme(_) => Self::Transport(anyhow::anyhow!(api.to_string())),
+            Api::Query(msg) => Self::from_query(msg),
+            Api::RawQuery(msg) => Self::from_query(msg),
+            other => Self::Body(anyhow::anyhow!(other.to_string())),
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) | Self::Resource(err) | Self::Body(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
+impl From<surrealdb::Error> for SendError {
+    fn from(err: surrealdb::Error) -> Self {
+        match err {
+            surrealdb::Error::Api(api) => Self::from_api(api),
+            surrealdb::Error::Db(db) => Self::from_query(db),
+        }
+    }
+}
+
+/// Disk, memory, or transaction size. Only applied to a query/database error.
+fn resource_message(msg: &str) -> bool {
+    let text = msg.to_ascii_lowercase();
+    [
+        "no space left",
+        "disk full",
+        "out of memory",
+        "cannot allocate",
+        "transaction is too large",
+        "transaction too large",
+        "too many open files",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn transport_context(err: impl std::fmt::Display, what: &str) -> anyhow::Error {
+    anyhow::Error::from(SendError::Transport(anyhow::anyhow!("{err:#}"))).context(what.to_string())
 }
 
 pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>> {
@@ -30,7 +118,7 @@ pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>>
         let sd = sd.rustls(tls);
         Surreal::new::<Wss>((addr, sd))
             .await
-            .with_context(|| format!("wss {addr}"))?
+            .map_err(|err| transport_context(err, &format!("wss {addr}")))?
     } else {
         let addr = url
             .trim_start_matches("ws://")
@@ -39,18 +127,18 @@ pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>>
             .trim_end_matches('/');
         Surreal::new::<Ws>((addr, sd))
             .await
-            .with_context(|| format!("ws {addr}"))?
+            .map_err(|err| transport_context(err, &format!("ws {addr}")))?
     };
     db.signin(Root {
         username: &config.surreal_user,
         password: &config.surreal_pass,
     })
     .await
-    .context("signin")?;
+    .map_err(|err| transport_context(err, "signin"))?;
     Ok(db)
 }
 
-fn tls_config(ca_path: &str) -> anyhow::Result<rustls::ClientConfig> {
+pub(crate) fn tls_config(ca_path: &str) -> anyhow::Result<rustls::ClientConfig> {
     let pem = std::fs::read_to_string(ca_path).with_context(|| format!("read CA {ca_path}"))?;
     let mut roots = rustls::RootCertStore::empty();
     let mut reader = std::io::BufReader::new(pem.as_bytes());
@@ -90,13 +178,13 @@ pub async fn dial_wss(
     };
     let db = Surreal::new::<Wss>((addr, sd))
         .await
-        .with_context(|| format!("wss {addr}"))?;
+        .map_err(|err| transport_context(err, &format!("wss {addr}")))?;
     db.signin(Root {
         username: user,
         password: pass,
     })
     .await
-    .context("signin")?;
+    .map_err(|err| transport_context(err, "signin"))?;
     Ok(())
 }
 
@@ -120,6 +208,8 @@ pub async fn cached(
         db: dial(url, config).await?,
         gate: Mutex::new(()),
         url: url.to_string(),
+        #[cfg(feature = "fault")]
+        fail_state: AtomicBool::new(false),
     });
     let mut guard = map.lock().await;
     if let Some(existing) = guard.get(node_id) {
@@ -171,8 +261,9 @@ pub async fn apply(
     namespace: &str,
     database: &str,
     entry: &Entry,
-) -> anyhow::Result<ApplyReply> {
-    accept_sql(&entry.body.sql())?;
+    writer_fence: i64,
+) -> Result<ApplyReply, SendError> {
+    accept_sql(&entry.body.sql()).map_err(SendError::Body)?;
     let sql = script(namespace, database, entry);
     let _gate = conn.gate.lock().await;
     let mut query = conn
@@ -182,6 +273,7 @@ pub async fn apply(
         .bind(("prev", entry.prev))
         .bind(("prev_fence", entry.prev_fence))
         .bind(("fence", entry.fence))
+        .bind(("wfence", writer_fence))
         .bind(("tag", entry.tag.clone()))
         .bind(("at", entry.at.clone()))
         .bind(("logbody", entry.body.logged()));
@@ -196,7 +288,7 @@ pub async fn apply(
                 applied_fence: 0,
                 status,
             }),
-            None => Err(err).context("guarded write"),
+            None => Err(SendError::from(err)),
         },
     }
 }
@@ -208,7 +300,7 @@ fn gap_at(status: &ApplyStatus) -> i64 {
     }
 }
 
-fn parse_reply(response: &mut surrealdb::Response) -> anyhow::Result<ApplyReply> {
+fn parse_reply(response: &mut surrealdb::Response) -> Result<ApplyReply, SendError> {
     let mut fallback = String::new();
     let mut real_err: Option<surrealdb::Error> = None;
     let mut missed = 0_u32;
@@ -251,9 +343,11 @@ fn parse_reply(response: &mut surrealdb::Response) -> anyhow::Result<ApplyReply>
         }
     }
     if let Some(err) = real_err {
-        return Err(err).context(format!("guarded write returned no status: {fallback}"));
+        return Err(SendError::from(err));
     }
-    anyhow::bail!("guarded write returned no status: {fallback}")
+    Err(SendError::Body(anyhow::anyhow!(
+        "guarded write returned no status: {fallback}"
+    )))
 }
 
 fn error_text(err: &impl std::error::Error) -> String {
@@ -330,18 +424,123 @@ pub async fn explain_log(
 }
 
 pub async fn state_of(conn: &Conn, namespace: &str, database: &str) -> anyhow::Result<(i64, i64)> {
+    let row = repl_state(conn, namespace, database).await?;
+    Ok((row.0, row.1))
+}
+
+/// `(applied_lsn, applied_fence, fence)` from `_repl:state`. A database that
+/// does not exist yet, or a state row that was never written, is `(0, 0, 0)`.
+pub async fn repl_state(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+) -> anyhow::Result<(i64, i64, i64)> {
+    Ok(repl_state_row(conn, namespace, database)
+        .await?
+        .unwrap_or((0, 0, 0)))
+}
+
+/// `None` when `_repl:state` has no row, or the namespace/database does not
+/// exist yet. A zero position that was stored is `Some`, so a claim can tell
+/// "nothing here yet" from "applied 0". A statement error is `Err`, not an
+/// empty copy.
+pub async fn repl_state_row(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+) -> anyhow::Result<Option<(i64, i64, i64)>> {
     let sql = format!(
-        "USE NS {} DB {}; SELECT applied_lsn, applied_fence FROM ONLY _repl:state;",
+        "USE NS {} DB {}; SELECT applied_lsn, applied_fence, fence FROM ONLY _repl:state;",
+        quoted(namespace),
+        quoted(database)
+    );
+    #[cfg(feature = "fault")]
+    let sql = if conn.fail_state.swap(false, Ordering::Relaxed) {
+        format!("{sql} THROW \"state-fail\";")
+    } else {
+        sql
+    };
+    let _gate = conn.gate.lock().await;
+    let response = conn.db.query(sql).await.context("read state")?;
+    match response.check() {
+        Ok(mut response) => {
+            let text = response_text(&mut response);
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            Ok(Some((
+                field_i64(&text, "applied_lsn").unwrap_or(0),
+                field_i64(&text, "applied_fence").unwrap_or(0),
+                field_i64_word(&text, "fence").unwrap_or(0),
+            )))
+        }
+        Err(err) => {
+            let err = anyhow::Error::from(err).context("read state failed");
+            if missing_ns_or_db(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// A missing namespace or database is not a failed copy; it has no row yet.
+fn missing_ns_or_db(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("does not exist")
+}
+
+/// The next `_repl:state` read on this connection throws once.
+#[cfg(feature = "fault")]
+pub fn fail_next_state(conn: &Conn) {
+    conn.fail_state.store(true, Ordering::Relaxed);
+}
+
+/// Store `fence` on `_repl:state` without moving `applied_lsn`. A copy whose
+/// position changed does not match the `WHERE`, so the caller re-reads it.
+pub async fn advance_fence(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    fence: i64,
+    seen: i64,
+) -> anyhow::Result<()> {
+    let sql = format!(
+        "USE NS {} DB {}; UPDATE _repl:state SET fence = {fence} WHERE applied_lsn = {seen} AND fence < {fence};",
         quoted(namespace),
         quoted(database)
     );
     let _gate = conn.gate.lock().await;
-    let mut response = conn.db.query(sql).await.context("read state")?;
+    conn.db
+        .query(sql)
+        .await
+        .context("store fence")?
+        .check()
+        .context("store fence failed")?;
+    Ok(())
+}
+
+/// Fence of `_repl_log:{lsn}`, or `None` when that row is gone.
+pub async fn log_fence(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    lsn: i64,
+) -> anyhow::Result<Option<i64>> {
+    let sql = format!(
+        "USE NS {} DB {}; SELECT VALUE fence FROM ONLY _repl_log:{lsn};",
+        quoted(namespace),
+        quoted(database)
+    );
+    let _gate = conn.gate.lock().await;
+    let mut response = conn.db.query(sql).await.context("log fence")?;
     let text = response_text(&mut response);
-    Ok((
-        field_i64(&text, "applied_lsn").unwrap_or(0),
-        field_i64(&text, "applied_fence").unwrap_or(0),
-    ))
+    Ok(field_i64(&text, "fence").or_else(|| {
+        text.trim()
+            .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
+            .parse()
+            .ok()
+    }))
 }
 
 /// Like `query_json`, but a leading `LET` does not hide the `SELECT`.
@@ -361,6 +560,8 @@ pub async fn query_json_last(
         .db
         .query(script)
         .await
+        .map_err(SendError::from)
+        .map_err(anyhow::Error::from)
         .with_context(|| format!("query {sql}"))?;
     let mut last = None;
     let mut failed: Option<String> = None;
@@ -424,6 +625,8 @@ pub async fn query_json(
         .db
         .query(script)
         .await
+        .map_err(SendError::from)
+        .map_err(anyhow::Error::from)
         .with_context(|| format!("query {sql}"))?;
     for index in 0usize..16 {
         let Ok(value) = response.take::<surrealdb::Value>(index) else {
@@ -739,6 +942,26 @@ fn record_ids(text: &str) -> Vec<i64> {
     ids
 }
 
+/// `fence` must not match the suffix of `applied_fence`.
+fn field_i64_word(text: &str, field: &str) -> Option<i64> {
+    let mut rest = text;
+    while let Some(at) = rest.find(field) {
+        let boundary = at == 0
+            || !matches!(rest.as_bytes()[at - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+        rest = &rest[at + field.len()..];
+        if !boundary {
+            continue;
+        }
+        let num: String = rest
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit() && *c != '-')
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        return num.parse().ok();
+    }
+    None
+}
+
 fn field_i64(text: &str, field: &str) -> Option<i64> {
     let rest = text.split(field).nth(1)?;
     let num: String = rest
@@ -751,7 +974,7 @@ fn field_i64(text: &str, field: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::surreal_display_json;
+    use super::{surreal_display_json, SendError};
 
     #[test]
     fn record_ids_become_json_strings() {
@@ -766,5 +989,43 @@ mod tests {
         assert_eq!(parsed["statements"][0], "UPSERT row:1 SET n = $p0;");
         assert_eq!(parsed["params"]["p0"], "a");
         assert_eq!(parsed["at"], "2026-10-08T00:00:00Z");
+    }
+
+    #[test]
+    fn closed_at_assertion_is_body_not_transport() {
+        let err = surrealdb::Error::Api(surrealdb::error::Api::Query(
+            "Found NONE for field closed_at, but expected a datetime".into(),
+        ));
+        assert!(matches!(SendError::from(err), SendError::Body(_)));
+    }
+
+    #[test]
+    fn websocket_error_is_transport() {
+        let err = surrealdb::Error::Api(surrealdb::error::Api::Ws("connection closed".into()));
+        assert!(matches!(SendError::from(err), SendError::Transport(_)));
+    }
+
+    #[test]
+    fn query_disk_full_is_resource() {
+        let err = surrealdb::Error::Api(surrealdb::error::Api::Query(
+            "no space left on device".into(),
+        ));
+        assert!(matches!(SendError::from(err), SendError::Resource(_)));
+    }
+
+    #[test]
+    fn missing_ns_or_db_is_not_a_failed_read() {
+        assert!(super::missing_ns_or_db(&anyhow::anyhow!(
+            "The database 'x' does not exist"
+        )));
+        assert!(super::missing_ns_or_db(&anyhow::anyhow!(
+            "The namespace 'search' does not exist"
+        )));
+        assert!(
+            !super::missing_ns_or_db(&anyhow::anyhow!(
+                "An error occurred: Throw on `THROW \"state-fail\"`"
+            )),
+            "a throw is a failed read, not a missing database"
+        );
     }
 }

@@ -1,8 +1,14 @@
 //! Postgres map: leases, nodes, sets, copies. The log does not live here.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
+#[cfg(feature = "fault")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::Context;
 use sqlx::PgPool;
+
+#[cfg(feature = "fault")]
+static COPY_STATE_WRITES: AtomicU64 = AtomicU64::new(0);
 
 use crate::place::Health;
 
@@ -37,10 +43,14 @@ CREATE TABLE IF NOT EXISTS repl_set (
 CREATE TABLE IF NOT EXISTS repl_copy (
     set_id TEXT NOT NULL REFERENCES repl_set (set_id),
     node_id TEXT NOT NULL REFERENCES repl_node (node_id),
-    state TEXT NOT NULL CHECK (state IN ('joining', 'in_sync', 'lagging')),
+    state TEXT NOT NULL CHECK (state IN ('joining', 'in_sync', 'lagging', 'refused', 'failed')),
     applied_lsn BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (set_id, node_id)
 );
+
+ALTER TABLE repl_copy DROP CONSTRAINT IF EXISTS repl_copy_state_check;
+ALTER TABLE repl_copy ADD CONSTRAINT repl_copy_state_check
+    CHECK (state IN ('joining', 'in_sync', 'lagging', 'refused', 'failed'));
 
 CREATE TABLE IF NOT EXISTS layout_db (
     db_id TEXT PRIMARY KEY,
@@ -226,6 +236,8 @@ pub async fn set_copy_state(
     node_id: &str,
     state: &str,
 ) -> anyhow::Result<bool> {
+    #[cfg(feature = "fault")]
+    COPY_STATE_WRITES.fetch_add(1, Ordering::Relaxed);
     let changed = sqlx::query(
         "UPDATE repl_copy SET state = $3
           WHERE set_id = $1 AND node_id = $2 AND state <> $3",
@@ -238,6 +250,12 @@ pub async fn set_copy_state(
     .context("set copy state")?
     .rows_affected();
     Ok(changed > 0)
+}
+
+/// Test hook: Postgres round trips `set_copy_state` has made in this process.
+#[cfg(feature = "fault")]
+pub fn copy_state_writes() -> u64 {
+    COPY_STATE_WRITES.load(Ordering::Relaxed)
 }
 
 pub async fn copy_fingerprint(pool: &PgPool, set_id: &str) -> anyhow::Result<Vec<String>> {

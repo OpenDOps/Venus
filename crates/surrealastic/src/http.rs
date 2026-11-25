@@ -1,0 +1,473 @@
+//! `GET /export` and `POST /import` on one SurrealDB node. The SDK's WebSocket
+//! engine has neither, and the client stays on `protocol-ws`, so this is a
+//! minimal HTTP/1.0 client: one request per connection. Export writes the
+//! response body to a temporary file as it arrives. Import sends from that
+//! file with `Content-Length` and then deletes it. `https://` and `wss://`
+//! nodes use `rustls` with the configured CA.
+//! SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+
+use crate::config::Config;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+const HEAD_MAX: usize = 64 * 1024;
+
+static DUMP_N: AtomicU64 = AtomicU64::new(1);
+
+/// On-disk SurrealQL dump. Removed when dropped.
+#[derive(Debug)]
+pub(crate) struct Dump {
+    path: PathBuf,
+}
+
+impl Drop for Dump {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The whole database as SurrealQL: definitions, then rows. Streamed to a
+/// temporary file; the dump is not held in memory.
+pub(crate) async fn export(
+    config: &Config,
+    url: &str,
+    namespace: &str,
+    database: &str,
+) -> anyhow::Result<Dump> {
+    let request = Request::new(config, url, "GET", "/export", namespace, database, None)?;
+    tokio::task::spawn_blocking(move || request.recv_dump())
+        .await
+        .context("export task")?
+}
+
+/// Run an export's SurrealQL against `database`. Any statement error fails it.
+/// The dump file is deleted when this returns.
+pub(crate) async fn import(
+    config: &Config,
+    url: &str,
+    namespace: &str,
+    database: &str,
+    dump: Dump,
+) -> anyhow::Result<()> {
+    let len = std::fs::metadata(&dump.path)
+        .with_context(|| format!("dump {}", dump.path.display()))?
+        .len();
+    let request = Request::new(
+        config,
+        url,
+        "POST",
+        "/import",
+        namespace,
+        database,
+        Some((dump.path.clone(), len)),
+    )?;
+    let (status, body) = tokio::task::spawn_blocking(move || {
+        let result = request.send();
+        drop(dump);
+        result
+    })
+    .await
+    .context("import task")??;
+    let text = lossy(&body);
+    if status != 200 || text.contains("\"status\":\"ERR\"") {
+        anyhow::bail!("import {url}: HTTP {status}: {}", clip(&text));
+    }
+    Ok(())
+}
+
+struct Request {
+    host: String,
+    port: u16,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    head: String,
+    send: Option<PathBuf>,
+}
+
+impl Request {
+    fn new(
+        config: &Config,
+        url: &str,
+        method: &str,
+        path: &str,
+        namespace: &str,
+        database: &str,
+        send: Option<(PathBuf, u64)>,
+    ) -> anyhow::Result<Self> {
+        let (secure, rest) = if let Some(rest) = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("wss://"))
+        {
+            (true, rest)
+        } else {
+            let rest = url
+                .strip_prefix("http://")
+                .or_else(|| url.strip_prefix("ws://"))
+                .unwrap_or(url);
+            (false, rest)
+        };
+        let authority = rest.trim_end_matches('/');
+        let (host, port) = authority
+            .rsplit_once(':')
+            .with_context(|| format!("node url without a port: {url}"))?;
+        let port: u16 = port.parse().with_context(|| format!("port in {url}"))?;
+        let tls = if secure {
+            Some(Arc::new(crate::link::tls_config(&config.tls_ca)?))
+        } else {
+            None
+        };
+        let auth = base64(format!("{}:{}", config.surreal_user, config.surreal_pass).as_bytes());
+        let accept = if path == "/export" {
+            "application/octet-stream"
+        } else {
+            "application/json"
+        };
+        let mut head = format!(
+            "{method} {path} HTTP/1.0\r\nHost: {authority}\r\nAuthorization: Basic {auth}\r\n\
+             surreal-ns: {namespace}\r\nsurreal-db: {database}\r\nAccept: {accept}\r\n\
+             Connection: close\r\n"
+        );
+        if let Some((_, len)) = &send {
+            head.push_str(&format!(
+                "Content-Type: text/plain\r\nContent-Length: {len}\r\n"
+            ));
+        }
+        head.push_str("\r\n");
+        Ok(Self {
+            host: host.to_string(),
+            port,
+            tls,
+            head,
+            send: send.map(|(path, _)| path),
+        })
+    }
+
+    fn send(self) -> anyhow::Result<(u16, Vec<u8>)> {
+        let mut body = Vec::new();
+        let status = self.exchange_to(&mut body)?;
+        Ok((status, body))
+    }
+
+    fn recv_dump(self) -> anyhow::Result<Dump> {
+        let where_ = format!("{}:{}", self.host, self.port);
+        let dump = Dump { path: dump_path() };
+        let status = {
+            let mut file = File::create(&dump.path).context("create dump")?;
+            self.exchange_to(&mut file)?
+        };
+        if status != 200 {
+            let preview = lossy(&read_prefix(&dump.path)?);
+            anyhow::bail!("export {where_}: HTTP {status}: {}", clip(&preview));
+        }
+        Ok(dump)
+    }
+
+    fn exchange_to(self, dest: &mut impl Write) -> anyhow::Result<u16> {
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
+            .with_context(|| format!("connect {}:{}", self.host, self.port))?;
+        tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+        tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+        match self.tls.clone() {
+            Some(tls) => {
+                let name = rustls::pki_types::ServerName::try_from(self.host.clone())
+                    .context("tls server name")?;
+                let conn = rustls::ClientConnection::new(tls, name).context("tls")?;
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                self.exchange(&mut stream, dest)
+            }
+            None => {
+                let mut stream = tcp;
+                self.exchange(&mut stream, dest)
+            }
+        }
+    }
+
+    fn exchange(&self, stream: &mut impl ReadWrite, dest: &mut impl Write) -> anyhow::Result<u16> {
+        stream
+            .write_all(self.head.as_bytes())
+            .context("send request")?;
+        if let Some(path) = &self.send {
+            let mut file = File::open(path).context("open dump")?;
+            std::io::copy(&mut file, stream).context("send body")?;
+        }
+        stream.flush().context("flush request")?;
+        let (status, leftover) = read_head(stream)?;
+        dest.write_all(&leftover).context("write body")?;
+        match std::io::copy(stream, dest) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(err) => return Err(err).context("read body"),
+        }
+        Ok(status)
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+fn dump_path() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "surrealastic-{}-{}.surql",
+        std::process::id(),
+        DUMP_N.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn read_head(stream: &mut impl Read) -> anyhow::Result<(u16, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => anyhow::bail!("response has no header end"),
+            Ok(n) => n,
+            Err(err) => return Err(err).context("read response"),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(split) = header_end(&buf) {
+            let status = status_of(&buf[..split])?;
+            return Ok((status, buf[split + 4..].to_vec()));
+        }
+        if buf.len() > HEAD_MAX {
+            anyhow::bail!("response headers too large");
+        }
+    }
+}
+
+fn header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn status_of(head: &[u8]) -> anyhow::Result<u16> {
+    String::from_utf8_lossy(head)
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .context("response status")
+}
+
+#[cfg(test)]
+fn parse(raw: &[u8]) -> anyhow::Result<(u16, Vec<u8>)> {
+    let split = header_end(raw).context("response has no header end")?;
+    let status = status_of(&raw[..split])?;
+    Ok((status, raw[split + 4..].to_vec()))
+}
+
+fn read_prefix(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut file = File::open(path).context("read dump")?;
+    let mut buf = vec![0u8; 400];
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn lossy(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn clip(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .nth(400)
+        .map(|(at, _)| at)
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::{base64, export, header_end, import, parse, Dump};
+    use crate::config::Config;
+
+    #[test]
+    fn basic_auth_encodes() {
+        assert_eq!(base64(b"venus:venus"), "dmVudXM6dmVudXM=");
+        assert_eq!(base64(b"a"), "YQ==");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(base64(b"abc"), "YWJj");
+    }
+
+    #[test]
+    fn response_splits_status_and_body() {
+        let (status, body) = parse(b"HTTP/1.0 200 OK\r\nserver: x\r\n\r\nOPTION IMPORT;").unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"OPTION IMPORT;");
+    }
+
+    #[test]
+    fn header_end_can_span_a_chunk_boundary() {
+        let mut buf = Vec::from(&b"HTTP/1.0 200 OK\r\n\r"[..]);
+        assert!(header_end(&buf).is_none());
+        buf.extend_from_slice(b"\nOPTION");
+        assert_eq!(header_end(&buf), Some(15));
+    }
+
+    #[test]
+    fn dump_file_is_removed_on_drop() {
+        let dump = Dump {
+            path: super::dump_path(),
+        };
+        std::fs::write(&dump.path, b"OPTION IMPORT;").unwrap();
+        let path = dump.path.clone();
+        assert!(path.exists());
+        drop(dump);
+        assert!(!path.exists(), "dump file left behind");
+    }
+
+    /// Export copies a body that arrives in small chunks into a file. Import
+    /// sends that file with Content-Length and deletes it.
+    #[tokio::test]
+    async fn export_streams_to_a_file_and_import_streams_it_back() {
+        let sql = format!("OPTION IMPORT;\n{}", "row\n".repeat(8_000));
+        assert!(sql.len() > 32_000, "body must span several copy buffers");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let posted = std::sync::mpsc::channel();
+        let tx = posted.0;
+        let body = sql.clone();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (head, _) = read_request(&mut stream);
+            assert!(
+                String::from_utf8_lossy(&head).contains("GET /export"),
+                "{}",
+                String::from_utf8_lossy(&head)
+            );
+            let resp = [
+                b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n".as_slice(),
+                body.as_bytes(),
+            ]
+            .concat();
+            for chunk in resp.chunks(17) {
+                stream.write_all(chunk).unwrap();
+                stream.flush().unwrap();
+            }
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (head, got) = read_request(&mut stream);
+            tx.send((head, got)).unwrap();
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"status\":\"OK\"}")
+                .unwrap();
+        });
+
+        let url = format!("http://{addr}");
+        let config = Config::from_env();
+        let dump = export(&config, &url, "search", "db1")
+            .await
+            .expect("export");
+        let path = dump.path.clone();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), sql);
+        import(&config, &url, "search", "db1", dump)
+            .await
+            .expect("import");
+        assert!(!path.exists(), "import left the dump file");
+
+        let (head, got) = posted.1.recv().expect("import request");
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.contains("POST /import"), "{head}");
+        assert!(
+            head.contains(&format!("Content-Length: {}", sql.len())),
+            "{head}"
+        );
+        assert_eq!(got, sql.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn export_http_error_deletes_the_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            let resp = b"HTTP/1.0 500 ERR\r\n\r\nno space";
+            for chunk in resp.chunks(3) {
+                stream.write_all(chunk).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let url = format!("http://{addr}");
+        let err = export(&Config::from_env(), &url, "search", "db1")
+            .await
+            .expect_err("500");
+        let text = format!("{err:#}");
+        assert!(text.contains("500"), "{text}");
+        assert!(text.contains("no space"), "{text}");
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> (Vec<u8>, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "eof before request headers");
+            buf.extend_from_slice(&tmp[..n]);
+            let Some(split) = header_end(&buf) else {
+                continue;
+            };
+            let head = buf[..split].to_vec();
+            let mut body = buf[split + 4..].to_vec();
+            if let Some(len) = content_length(&head) {
+                while body.len() < len {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0, "eof before Content-Length");
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                body.truncate(len);
+            } else {
+                body.clear();
+            }
+            return (head, body);
+        }
+    }
+
+    fn content_length(head: &[u8]) -> Option<usize> {
+        String::from_utf8_lossy(head).lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+    }
+}

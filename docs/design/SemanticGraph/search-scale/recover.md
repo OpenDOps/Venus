@@ -12,15 +12,15 @@ Later steps stay where they are. Step 11 adds node states and the monitor. Step 
 
 ## Summary
 
-Mark **status** here and on the step together. All eight are pending.
+Mark **status** here and on the step together. Steps 1 (2026-11-11), 2, 3, 4 (2026-11-12), and 5 (2026-11-24) are done; the other three are pending.
 
 | # | id | Status | Adds | Scenarios |
 | --- | --- | --- | --- | --- |
-| [1](#1-catch-up) | `catch-up` | pending | Replay `_repl_log` after a gap, `REPL_CATCHUP_BATCH` entries at a time, on the set's queue. | Catch-up, Batch, Wiped log kept |
-| [2](#2-snapshot) | `snapshot` | pending | Export and import, then catch up from `L0`. At most `REPL_MAX_BUILDS_PER_NODE` snapshots into one node. | Wiped trimmed, Fuzzy export, Build cap |
-| [3](#3-occupied-lsn) | `occupied-lsn` | pending | A body short of `ack` keeps its `lsn` until `ack` copies hold it. A copy that refuses a body another copy committed is `refused`; the committed copies are kept. | Occupied lsn, Refused copy |
-| [4](#4-hole) | `hole` | pending | An `lsn` nobody committed, sitting under a newer `lsn`, becomes an empty log row tagged `hole`. | Hole |
-| [5](#5-takeover) | `takeover` | pending | A new writer stores the fence before it chooses a reference or appends, then fills the other copy. | Fence first, Takeover |
+| [1](#1-catch-up) | `catch-up` | done | Move the existing catch-up onto the set's queue and lane, read only `_repl_log`, and start it on `gap at N`. | Catch-up, Batch, Wiped log kept, One in flight with catch-up |
+| [2](#2-snapshot) | `snapshot` | done | Export and import, then catch up from `L0`. At most `REPL_MAX_BUILDS_PER_NODE` snapshots into one node. | Wiped trimmed, Fuzzy export, Build cap |
+| [3](#3-occupied-lsn) | `occupied-lsn` | done | A body short of `ack` keeps its `lsn` until `ack` copies hold it. A copy that refuses a body another copy committed is `refused`; the committed copies are kept. | Occupied lsn, Refused copy |
+| [4](#4-hole) | `hole` | done | An `lsn` nobody committed, sitting under a newer `lsn`, becomes an empty log row tagged `hole`. | Hole |
+| [5](#5-takeover) | `takeover` | done | A new writer stores the fence before it chooses a reference or appends, then fills the other copy. | Fence first, Takeover |
 | [6](#6-divergence) | `divergence` | pending | A divergent copy of a set that is not a shard is snapshotted from the reference. A `refused` copy is checked (version, schema) and rebuilt. | Divergent, Rejected body, Schema drift, Rejected after rebuild |
 | [7](#7-shard-repair) | `shard-repair` | pending | A divergent, `refused`, or missing shard copy is refilled from the commit set. A new writer applies the queued commits in order. | Shard divergent, Shard refused, Rebuild, Queued takeover |
 | [8](#8-retention) | `retention` | pending | Trim what every copy has applied, and anything past the retain limits. A shard behind that log is refilled. | Retention, Retention cap, Refill after trim |
@@ -34,13 +34,38 @@ Mark **status** here and on the step together. All eight are pending.
 | **n** | 1 |
 | **id** | `catch-up` |
 | **dependsOn** | `step-project` |
-| **status** | pending |
+| **status** | done (2026-11-11) |
 
 #### Adds
 
-A copy is caught up when it replies `gap at N`, or when it is `lagging` and answers again. The writer re-reads `_repl:state` of each `lagging` copy every `REPL_PROBE_MS`. A copy that answers is caught up from its `applied_lsn`. Step 11's monitor adds node states on top of this and does not replace it.
+What exists since plan steps 4 and 5: the layout's probe loop (`probe_set`, every `REPL_PROBE_MS`) re-reads `_repl:state` of each `lagging` copy through `recover_copy`, and `replay_copy` brings an answering copy to the head. It sends entries from the writer's in-memory log (`Writer::remembered`) and fills what that log lacks with `fetch_log`, which range-reads `_repl_log:{from}..={to}` from an in-sync copy in `REPL_CATCHUP_BATCH` slices. Step 11's monitor adds node states on top of the probe and does not replace it.
 
-Read `_repl_log` after N from an in-sync copy of that set. Each range read takes at most `REPL_CATCHUP_BATCH` (500) entries. Replay each entry as a guarded write, in `lsn` order, on that set's queue. The entry keeps its own fence, and the current writer's fence is checked ([scale.md — guarded write](../scale.md#guarded-write)). At the head the copy becomes `in_sync` and rejoins the live stream. A wiped volume whose log still starts at 1 is replayed from 1. Catch-up reads only `_repl_log`. It replaces the replay from the writer's in-memory entries.
+This step changes how that catch-up runs, not whether it runs:
+
+- **Onto the set's queue.** Replay sends go through the copy's lane in `writer.rs`, so a copy never has two entries in flight, and a live entry for that copy waits behind the catch-up batch ([issue 3](./steps-1-9-issues.md#3-catch-up-sends-bypass-the-copys-lane)). Today `replay_copy` calls `link::apply` from the probe task.
+- **Only `_repl_log`.** Remove `remembered` and `trim_remembered`. Catch-up reads `_repl_log` after the copy's `applied_lsn` from an in-sync copy of that set, at most `REPL_CATCHUP_BATCH` (500) entries per range read, and sends each slice before reading the next instead of holding the whole range in memory.
+- **Also on `gap at N`.** A live write that gets `gap at N` starts catch-up from N on the set's queue, without waiting for the next probe tick. The write path still does not dial ([issue 4](./steps-1-9-issues.md#4-the-write-path-dials-and-reconnects)): catch-up for a copy that does not answer stays on the probe.
+
+Each entry is replayed as a guarded write, in `lsn` order. It keeps its own fence, and the current writer's fence is checked ([scale.md — guarded write](../scale.md#guarded-write)). At the head the copy becomes `in_sync` and rejoins the live stream. A wiped volume whose log still starts at 1 is replayed from 1.
+
+#### Done
+
+Catch-up moved from the layout into the writer (`crates/surrealastic/src/writer.rs`), so a plain set has it too.
+
+- **Lane.** Each copy's lane takes two kinds of job: a live entry, or a catch-up. A catch-up job reads the copy's position, then `_repl_log:{from}..={to}` from another copy in `REPL_CATCHUP_BATCH` slices, and applies each slice before reading the next. The lane runs one job at a time, so a copy never has two entries in flight, and every live entry issued after the job is queued behind it.
+- **While catching up.** A copy whose catch-up is queued stays `lagging` in `repl_copy`, so routers do not read it, but the writer keeps it as a write target. The lag limit does not apply to it. When the job reaches its head, the copy is `in_sync`: every later entry is already behind it on the lane. The writer now queues each live entry on its lanes under the same lock that issues the `lsn`, so lanes receive entries in `lsn` order.
+- **Triggers.** A `gap` reply on a live write, including one that arrives after the ack, starts the copy's catch-up at once without dialing. The layout's probe catches up `lagging` copies that answer again, with issue 7's backoff. `Writer::catch_up(set)` and `Layout::catch_up(set)` start it on request.
+- **Source.** The source is an in-sync copy first, otherwise the most advanced other copy. An entry the writer issued but the source has not committed yet is waited for (up to 8 s). An entry the source has already applied but whose log row is missing is not waited for: the job fails, because replay cannot help (the log was trimmed or the source wiped; that is a snapshot or a refill).
+- **Copy at 0.** A new or wiped copy gets the replication tables (`ensure`) and replays from 1.
+- **Two fences.** The guard checks the sending writer's fence (`$wfence`) against `_repl:state.fence`. The entry keeps its own fence on the log row and in `applied_fence` ([scale.md — guarded write](../scale.md#guarded-write)). A live write sends both equal.
+- **Removed.** `remembered`, `trim_remembered`, `note_caught_up`, `replay_copy`, `fetch_log`, and `recover_copy`, which dropped the socket before every recovery. A copy's in-memory position only moves forward.
+
+Tests: `tests/recover.rs` (Catch-up, Batch, Wiped log kept) and `one_in_flight_with_catch_up` in `tests/layout_live.rs`, now with no `#[ignore]`. All surrealastic and venus-graph suites pass.
+
+Deviations from the scenarios:
+
+- **Wiped log kept** removes the set's database on :28732, not the node's volume. The volume also holds the dev fixture wiki's shards. For this set the effect is the same: its copy is gone while the log starts at 1. The next write's `gap at 0` alone brings it back; the test does not call `catch_up`.
+- **Catch-up** checks the reads through a `fault`-only `Writer::catch_up_reads(set)`: exactly one read, `(N+1, head)`.
 
 #### Do not
 
@@ -54,6 +79,7 @@ Read `_repl_log` after N from an in-sync copy of that set. Each range read takes
 | --- | --- |
 | Catch-up | Plain set, copies 2, `ack` 1. Stop :28732, write an entry, start :28732. The writer finds :28732 answering at N. Only `_repl_log` entries after N are read from :28731 and replayed. Copy `in_sync`. Green. |
 | Batch | :28732 misses 1 200 entries. Catch-up uses three range reads of at most 500. |
+| One in flight with catch-up | Plan step 5's `one_in_flight_with_catch_up` passes with its `#[ignore]` removed: lane and catch-up sends counted together, never two in flight to one copy. |
 | Wiped log kept | Remove :28732's volume while the log still starts at 1. The copies return by replay from 1, without a snapshot. |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault`
@@ -65,7 +91,7 @@ Read `_repl_log` after N from an in-sync copy of that set. Each range read takes
 | **n** | 2 |
 | **id** | `snapshot` |
 | **dependsOn** | `catch-up` |
-| **status** | pending |
+| **status** | done (2026-11-12) |
 
 #### Adds
 
@@ -78,6 +104,17 @@ Used when a copy is new, empty, or behind the oldest retained entry, and for a d
 5. Catch up from `L0`.
 
 Writes may continue during the export. Replaying after `L0` covers that tail, because each body is safe to apply twice. At most `REPL_MAX_BUILDS_PER_NODE` (2) snapshots run into one node at once. The rest wait.
+
+#### Done
+
+- **Where.** Snapshot is part of the catch-up job on the copy's lane (`LaneCopy::snapshot` in `writer.rs`), so live entries still queue behind it. Catch-up reads the source's `_repl_log`. When the source has already applied the entry the copy needs but its log has no row for it (trimmed, or a new copy and the log no longer starts at 1), the job snapshots and then keeps catching up from `L0`. A copy whose missing entries are still in the log is replayed, never snapshotted. One snapshot per job at most.
+- **Steps.** Take a build slot on the target node; read `L0` and its `applied_fence` on the source; `GET /export` from the source; `REMOVE DATABASE` and `DEFINE DATABASE` on the target (never import over rows); `POST /import`; set `_repl:state` to `applied_lsn = L0`, `applied_fence` from the source, `fence` = the writer's fence.
+- **Never backwards.** The writer's memory of the source can be stale (the source was wiped too). If the source's real `L0` is below the entry the copy needs, the snapshot is refused before the target is touched. Plan step 5's `refill_applies_commits_after_l0` wipes both copies of a shard and caught a first version that did not check this.
+- **HTTP.** `src/http.rs` is a minimal HTTP/1.0 client for these two endpoints: `surreal-ns` / `surreal-db` headers, Basic auth, body read to EOF, `rustls` for `https://` / `wss://` nodes. The SDK's WebSocket engine has no export or import, and enabling its HTTP engine would add `reqwest` and change the client pin step 1 of the plan checks.
+- **Build cap.** `Cluster::build_slot(node)` is a semaphore per node with `REPL_MAX_BUILDS_PER_NODE` permits, shared by every set the process writes. The rest wait for a slot.
+- **Test hooks** (`fault`): `Cluster::hold_snapshots` / `snapshots_waiting` hold snapshots right after they read `L0`; `snapshots`, `builds_running`, `builds_peak` count them.
+
+Tests in `tests/recover.rs`: Wiped trimmed, Fuzzy export, Build cap. The step 1 tests now also assert that no snapshot ran. As in step 1, "Wiped trimmed" removes the set's database on :28732 rather than the node's volume. "Fuzzy export" holds the snapshot after `L0` and lands 20 writes on :28731 before the export runs. "Build cap" holds three sets' snapshots into :28732: two run, the third waits for a slot, and the peak is 2.
 
 #### Do not
 
@@ -101,13 +138,28 @@ Writes may continue during the export. Replaying after `L0` covers that tail, be
 | **n** | 3 |
 | **id** | `occupied-lsn` |
 | **dependsOn** | `catch-up` |
-| **status** | pending |
+| **status** | done (2026-11-12) |
 
 #### Adds
 
 `Ok(lsn)` is returned only when `ack` copies have committed that entry. While a body has committed on fewer copies than `ack` and a resend can still succeed, that `lsn` stays occupied and the same entry is resent. A copy that already has it answers `already`. The caller does not submit a second body.
 
 A copy refused the body when its transaction failed with anything other than a guard reply (`fenced`, `gap`, `divergent`), a transport error, or a resource error (disk full, memory, transaction size). A transport or resource error can be resent; that copy is `lagging`. Every copy checked the same `(prev, prev_fence)` and a body gives the same result on every copy, so when another copy committed the entry, the refusing copy does not hold the state its log claims ([scale.md — refused body](../scale.md#refused-body)). It becomes `refused`: no resend, no reads, no backoff loop. The copies that committed are kept, never restored to `prev`. The `lsn` stays occupied, and when the copies left cannot meet `ack` the call waits. Repair is step [6](#6-divergence) (step [7](#7-shard-repair) for a shard copy); until then a `refused` copy stays out and the set is yellow or red. When every copy refused the body, the body is bad: the head rolls back when this `lsn` is still the tip, and the caller receives the error. `lost` is not called. Tests make one copy refuse a body with the `fault` feature's "fail the body on one copy".
+
+#### Done
+
+In `crates/surrealastic/src/writer.rs`:
+
+- **Replies.** Each copy's answer is classified: committed (`ok`, `already`); resend (transport, resource, or `gap`); refused (any other error); out (`divergent`, repaired in step 6); fenced. Resource errors are `no space left`, `disk full`, `out of memory`, `cannot allocate`, `transaction (is) too large`, `too many open files`.
+- **Occupied lsn.** When at least one copy committed and fewer than `ack` did, the set's `occupied` holds that lsn. `write` waits at that gate before it issues a new lsn. A spawned task settles the entry, so a caller that stops waiting does not leave the set stuck. Each probe interval it resends the same entry to the copies that may still take it, including copies that were already `lagging` (a `gap` on resend starts catch-up from a copy that committed). It returns `Ok(lsn)` once `ack` copies hold it.
+- **Refused.** Once a copy committed, every copy that rejected the body is `refused`, in memory and in `repl_copy`. A rejection that arrives after the ack (a shard, `ack` 1) does the same. A refused copy gets no live entries, no resend, no probe or explicit catch-up, and no reads. The copies that committed are never restored. With too few copies left for `ack`, the task waits for a repaired copy (step 6) to reach the lsn.
+- **Nobody committed.** When no copy committed, the entry never became history: the head rolls back if it is still the tip, and the caller gets the error (the body's rejection, or `acked 0 of N`). Copies missed on transport stay `lagging`; no copy is `refused`; `lost` is not called. This applies both when every copy rejected the body and when every miss was transport. The lsn is not occupied, so a layout shard write with all copies down still fails fast and stays queued. An lsn under an already issued successor is step 4.
+- **Postgres.** `repl_copy.state` also allows `refused` and `failed` (step 6 uses `failed`). The migration drops and re-adds `repl_copy_state_check`.
+- **Fault hooks** (`fault`): `Cluster::set_fault(set, node, Fault)` with `DropReplyOnce` (applies, reply lost), `DropConnection`, `RejectBodyOnce`, `RejectBodyAlways`, `ResourceOnce`; and `Cluster::sends_to(set, node)`, a send count per copy.
+
+This replaces issue 7's interim backoff for a refused body: there is no retry loop. The layout probe skips `refused` and `failed` copies. The backoff stays for other recovery failures (for example a guard reply during catch-up).
+
+Tests in `tests/recover.rs`, beyond the two scenarios, for each case: `occupied_lsn_resend_already` (reply lost, resend answers `already`, same lsn); `occupied_lsn_holds_the_set` (connection down: the call waits, a second write gets no new lsn, both return in order once the copy answers); `resource_error_is_resent`; `refused_copy` (the scenario); `all_copies_refuse` (head rolls back, the next write takes the same lsn); `nobody_committed_rolls_back`; `late_refusal_after_ack`. Plan step 5's `rejected_body_backs_off` became `refused_shard_copy_is_left_alone`. The step 2 helper now waits for :28731 to hold every entry before it trims, because `ack` 1 returns on the fastest copy.
 
 #### Do not
 
@@ -132,11 +184,26 @@ A copy refused the body when its transaction failed with anything other than a g
 | **n** | 4 |
 | **id** | `hole` |
 | **dependsOn** | `occupied-lsn` |
-| **status** | pending |
+| **status** | done (2026-11-12) |
 
 #### Adds
 
 When every copy rejected an entry and a newer `lsn` is already issued, commit an empty `_repl_log` row at the failed `lsn` with tag `hole`, then resend the successors. The head rolls back only when that `lsn` is still the tip and nobody committed it. `lost` ignores `hole`.
+
+#### Done
+
+In `crates/surrealastic/src/writer.rs`:
+
+- **Hole.** When every copy the entry went to rejected the body and the lsn is no longer the tip, the writer commits an empty entry at the same lsn: same `prev` and `prev_fence`, the writer's fence, tag `HOLE_TAG` (`"hole"`, exported for owners whose `lost` must skip it), empty body. It goes to every copy that is not `refused` or `failed`, through the lanes, and is resent each probe interval until `ack` copies hold it. Then the failed write returns its error. The rejected body is never written. At the tip, the head rolls back as in step 3.
+- **Successors wait.** Each set tracks its `unsettled` lsns (issued, not yet resolved); a guard clears an lsn however its write ends, including a caller that stops waiting. A successor whose copies all answer `gap` while an earlier lsn is unsettled is short, not failed. It occupies its lsn and resends its own entry each probe interval; once the hole lands, the resend applies. With no unsettled lsn below it, and every copy still behind, it gives up with an error instead of looping.
+- **No catch-up into a hole.** A `gap` does not start catch-up while an earlier lsn is unsettled: no copy has that row yet, and its write fills it.
+- **Occupied** became a set of lsns, since several successors can be short at once.
+- **Replay.** A hole is a normal log row, so catch-up replays it like any entry.
+- **Fault hook:** `Fault::RejectBodySlowOnce` rejects the next body after 300 ms, so a newer lsn is issued while it is in flight.
+
+Tests in `tests/recover.rs`: `hole` (the scenario), `hole_under_two_successors` (5 and 6 both wait and land in order), `hole_replays_in_catch_up` (`ack` 1 with :28732 down: the hole lands on :28731, and :28732 replays it later). The tip case is step 3's `all_copies_refuse`. With the hole branch switched off, `hole` fails.
+
+Limit: the hole is used only when every copy **rejected** the body. When nobody answered `ok` because of transport errors, a copy may still have committed after its timeout, and a hole at the same lsn and fence would be taken as `already` while hiding a different body. That entry rolls back only at the tip; under an issued successor the successors give up, and the head is re-derived from the copies at the next takeover ([step 5](#5-takeover)).
 
 #### Do not
 
@@ -158,7 +225,7 @@ When every copy rejected an entry and a newer `lsn` is already issued, commit an
 | **n** | 5 |
 | **id** | `takeover` |
 | **dependsOn** | `catch-up`, `occupied-lsn` |
-| **status** | pending |
+| **status** | done (2026-11-24) |
 
 #### Adds
 
@@ -175,6 +242,18 @@ On a set that is not a layout shard, the highest `(applied_lsn, applied_fence)` 
 On a layout shard, a copy that is only behind another copy is caught up from that copy's `_repl_log`. Every shard entry follows an acked commit, so the higher copy's history is valid. Divergent shard copies are step [7](#7-shard-repair).
 
 Propagation and catch-up after the fence write send each entry with its own fence and check the new writer fence, so a copy that already stores the new fence accepts the entry.
+
+#### Done
+
+Claim runs this inside `load_set` (`writer.rs`), so the fence is stored and any copy behind the reference is filled before the claim returns and before a new lsn can be issued. A set with no copies (the lease test) returns at once.
+
+- **Read set.** `ack > 1` waits until `copies − ack + 1` copies answer. `ack` 1 reads every reachable copy (a live write may have committed on only one); a copy that misses one pass is retried, and is left out only after two failures once another copy has answered. A down copy does not block the claim. A database that does not exist yet reads as position 0 and has no row to fence; `Layout::open` still claims before `ensure` creates `_repl:state`. Live writes still return on one commit.
+- **Fence first.** Each answered copy gets `UPDATE _repl:state SET fence = $fence WHERE applied_lsn = $seen AND fence < $fence` (`link::advance_fence`). Zero rows, or a re-read whose `applied_lsn` or `fence` does not match, reads that copy again. A fence already higher than this writer's stops the claim. The reference is chosen only from that stable read.
+- **Reference.** Highest `(applied_lsn, applied_fence)`. A `lagging` copy is left out while enough copies that are not `lagging`, `refused`, or `failed` answered. `refused` and `failed` never win.
+- **Fill.** Each read-set copy behind that head is caught up from the reference's `_repl_log` before `load_set` returns. Catch-up already sends the entry's own fence and checks the new writer fence.
+- **Shard.** `layout::is_shard_set` matches the set id against `layout_db`. A shard copy is filled only when it is a prefix: its tip is 0, or the reference's `_repl_log` row at that lsn carries the same fence. A different fence is divergence and is left for step 7.
+
+Tests in `tests/recover.rs`: `fence_first`, `takeover`, `ack_1_claim_reads_every_reachable_copy`. `read_set_is_a_quorum_and_skips_a_lagging_reference` covers the read-set size and the lagging reference. `cargo test -p surrealastic --test recover --features fault` is 32 passed, including both scenarios.
 
 #### Do not
 

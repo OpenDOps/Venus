@@ -7,6 +7,7 @@ mod cluster;
 mod config;
 mod guard;
 mod hooks;
+mod http;
 mod layout;
 mod link;
 mod place;
@@ -15,7 +16,7 @@ mod store;
 mod writer;
 
 pub use body::{accept_sql, Body};
-pub use cluster::{migrate, Cluster};
+pub use cluster::{migrate, Cluster, Fault};
 pub use config::{Config, Speculative};
 pub use guard::{ApplyReply, ApplyStatus, Entry};
 pub use hooks::{BoxFut, Owner};
@@ -27,7 +28,7 @@ pub use link::dial_wss;
 pub use place::{homes, set_health, Health, Member, NodeState};
 pub use router::Router;
 pub use store::{LayoutRow, SetRow};
-pub use writer::Writer;
+pub use writer::{Writer, HOLE_TAG};
 
 /// Guarded write against one copy. The writer fans this out. Tests use it for
 /// the replies a single copy gives: `already`, `gap`, `divergent`.
@@ -40,7 +41,22 @@ pub async fn apply(
     entry: &Entry,
 ) -> anyhow::Result<ApplyReply> {
     let conn = cluster.conn(node_id, url).await?;
-    link::apply(&conn, namespace, database, entry).await
+    link::apply(&conn, namespace, database, entry, entry.fence)
+        .await
+        .map_err(Into::into)
+}
+
+/// `_repl:state` on one copy. Tests use it to prove a failed read is not
+/// applied 0 (recover-5 H1).
+pub async fn repl_state_row(
+    cluster: &Cluster,
+    node_id: &str,
+    url: &str,
+    namespace: &str,
+    database: &str,
+) -> anyhow::Result<Option<(i64, i64, i64)>> {
+    let conn = cluster.conn(node_id, url).await?;
+    link::repl_state_row(&conn, namespace, database).await
 }
 
 pub async fn log_ids(

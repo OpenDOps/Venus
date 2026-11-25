@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use surrealastic::{
@@ -751,6 +752,59 @@ async fn one_in_flight() {
             (1..=200).collect::<Vec<_>>(),
             "{node} applied out of order: {ids:?}"
         );
+    }
+}
+
+/// 200 writes, two copies. The old reply path spawned one task per copy per
+/// write (400 hand-offs) on top of the 200 writers. Alive tasks during the
+/// burst must stay near the writers, not the writers plus a task per copy.
+#[tokio::test]
+async fn burst_does_not_spawn_a_task_per_copy() {
+    let _guard = lock();
+    wait_port(28731);
+    wait_port(28732);
+    let mut config = config_long();
+    config.lag_entries = 10_000;
+    let cluster = cluster_with(config).await;
+    let (set_id, database) = scratch(&cluster, 2, 2).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "a").await.unwrap().unwrap());
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
+    let peak = Arc::new(AtomicUsize::new(before));
+    let watch = {
+        let peak = Arc::clone(&peak);
+        tokio::spawn(async move {
+            loop {
+                let now = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+                peak.fetch_max(now, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    let writes = 200_usize;
+    let copies = 2_usize;
+    let mut tasks = JoinSet::new();
+    for n in 1_i64..=writes as i64 {
+        let writer = std::sync::Arc::clone(&writer);
+        let set_id = set_id.clone();
+        tasks.spawn(async move { writer.write(&set_id, doc(n), "t").await.unwrap() });
+    }
+    while tasks.join_next().await.is_some() {}
+    watch.abort();
+    let grew = peak.load(Ordering::Relaxed).saturating_sub(before);
+    let handoff = writes * copies;
+    eprintln!(
+        "burst: {writes} writes × {copies} copies, alive tasks grew by {grew} (a task per copy would add {handoff} on top of the {writes} writers)"
+    );
+    assert!(
+        grew < writes + handoff / 4,
+        "burst spawned a task per copy: alive tasks grew by {grew}, and {writes} writers plus {handoff} hand-offs is the old cost"
+    );
+    for (node, url, _) in node_pair() {
+        let ids = log_ids(&cluster, node, url, "search", &database, 1, writes as i64)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), writes, "{node} missing entries: {ids:?}");
     }
 }
 

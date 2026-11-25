@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use serde_json::{json, Value};
@@ -63,7 +63,9 @@ struct Inner {
     db: tokio::sync::Mutex<LayoutRow>,
     owner: Option<Arc<dyn Owner>>,
     queue: tokio::sync::Mutex<BTreeMap<i32, Vec<Pending>>>,
-    apply: tokio::sync::Mutex<()>,
+    /// One apply lock per shard index. Live apply and the pump serialize on
+    /// that shard only, so a write waiting on shard 1 does not hold shard 0.
+    apply: std::sync::Mutex<Vec<Arc<tokio::sync::Mutex<()>>>>,
     /// Last TCP probe. The write path trusts this and does not dial.
     probes: tokio::sync::Mutex<HashMap<String, bool>>,
     /// Shard cursor last applied by this process. A missing shard is unknown.
@@ -76,10 +78,9 @@ struct Inner {
     refill_held: AtomicBool,
     #[cfg_attr(not(feature = "fault"), allow(dead_code))]
     refill_waiting: AtomicBool,
-    /// Replay sends a copy refused with an error that is not a guard reply.
-    rejected: std::sync::atomic::AtomicU64,
-    /// Per `(set, node)`: recovery failures in a row and when to try again.
-    backoff: tokio::sync::Mutex<HashMap<(String, String), (u32, Instant)>>,
+    /// TCP probes this process has issued, keyed by node. Fault builds only.
+    #[cfg(feature = "fault")]
+    tcp_probes: tokio::sync::Mutex<HashMap<String, u64>>,
     /// Each shard set's row and its copies `(node, url)`, loaded at open, so a
     /// read does not query Postgres. Copies move only from step 12 on.
     homes: HashMap<String, (store::SetRow, Vec<(String, String)>)>,
@@ -90,7 +91,7 @@ const RECOVER_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// Wait after the `failures`-th recovery failure in a row: `base`, then
 /// doubled each time, capped at `RECOVER_BACKOFF_MAX`.
-fn backoff_delay(base: Duration, failures: u32) -> Duration {
+pub(crate) fn backoff_delay(base: Duration, failures: u32) -> Duration {
     base.saturating_mul(1_u32 << failures.saturating_sub(1).min(16))
         .min(RECOVER_BACKOFF_MAX)
 }
@@ -129,6 +130,20 @@ pub fn shards_for(key: i64, shard_count: i32, shard_count_next: Option<i32>) -> 
 
 pub fn shard_set_id(db_id: &str, epoch: i32, shard: i32) -> String {
     format!("{db_id}:{epoch}:{shard}")
+}
+
+/// True when `set_id` is a layout shard of some database, not its commit set.
+pub async fn is_shard_set(pool: &sqlx::PgPool, set_id: &str) -> anyhow::Result<bool> {
+    let rows = sqlx::query_as::<_, (String, i32, i32, Option<i32>)>(
+        "SELECT db_id, epoch, shard_count, shard_count_next FROM layout_db",
+    )
+    .fetch_all(pool)
+    .await
+    .context("layout shards")?;
+    Ok(rows.into_iter().any(|(db, epoch, count, next)| {
+        (0..count).any(|shard| shard_set_id(&db, epoch, shard) == set_id)
+            || next.is_some_and(|n| (0..n).any(|shard| shard_set_id(&db, epoch, shard) == set_id))
+    }))
 }
 
 /// First commit lsn a refill may read from the log. Never `L0` or below.
@@ -187,6 +202,41 @@ DEFINE TABLE IF NOT EXISTS _layout_rids SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS rids ON _layout_rids TYPE array<string>;
 "#;
 
+/// Layout DDL for a commit set (`true`) or a shard (`false`).
+pub(crate) fn layout_ddl(commit_set: bool) -> &'static str {
+    if commit_set {
+        ITEM_DDL
+    } else {
+        CURSOR_DDL
+    }
+}
+
+/// Layout DDL plus the owner's `schema(set)` statements. `ensure_one` and a
+/// catch-up that replays a wiped copy from 1 both apply this.
+pub(crate) async fn schema_for(
+    set_id: &str,
+    commit_set: bool,
+    owner: Option<&Arc<dyn Owner>>,
+) -> anyhow::Result<Vec<String>> {
+    let mut statements = vec![layout_ddl(commit_set).trim().to_string()];
+    if let Some(owner) = owner {
+        statements.extend(owner.schema(set_id).await?);
+    }
+    Ok(statements)
+}
+
+pub(crate) fn join_schema(statements: &[String]) -> String {
+    let mut extra = String::new();
+    for statement in statements {
+        extra.push_str(statement);
+        if !statement.trim_end().ends_with(';') {
+            extra.push(';');
+        }
+        extra.push('\n');
+    }
+    extra
+}
+
 impl Layout {
     /// Claim the commit set, attach its shard sets, and apply each copy's schema.
     pub async fn open(
@@ -199,11 +249,14 @@ impl Layout {
         // Lease first: a process that does not hold it writes nothing, not
         // even idempotent DDL. The writer reads each copy's position before
         // `ensure`; a database that does not exist yet reads as 0.
-        let writer = cluster
+        let mut writer = cluster
             .claim(&row.commit_set, holder)
             .await?
             .context("commit set lease is held")?;
-        ensure_schema(&cluster, &row, owner.as_ref()).await?;
+        if let Some(owner) = owner.as_ref() {
+            writer.set_owner(Arc::clone(owner));
+        }
+        let schemas = ensure_schema(&cluster, &row, owner.as_ref()).await?;
         let mut homes = HashMap::new();
         for shard in 0..span(&row) {
             let set_id = shard_set_id(&row.db_id, row.epoch, shard);
@@ -217,20 +270,28 @@ impl Layout {
                 .collect();
             homes.insert(set_id, (set, copies));
         }
+        for (set_id, schema) in schemas {
+            writer.set_schema(&set_id, schema).await;
+        }
+        let apply_slots = span(&row).max(1) as usize;
         let inner = Arc::new(Inner {
             cluster,
             writer,
             db: tokio::sync::Mutex::new(row),
             owner,
             queue: tokio::sync::Mutex::new(BTreeMap::new()),
-            apply: tokio::sync::Mutex::new(()),
+            apply: std::sync::Mutex::new(
+                (0..apply_slots)
+                    .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+                    .collect(),
+            ),
             probes: tokio::sync::Mutex::new(HashMap::new()),
             cursors: tokio::sync::Mutex::new(HashMap::new()),
             pump_held: AtomicBool::new(false),
             refill_held: AtomicBool::new(false),
             refill_waiting: AtomicBool::new(false),
-            rejected: std::sync::atomic::AtomicU64::new(0),
-            backoff: tokio::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "fault")]
+            tcp_probes: tokio::sync::Mutex::new(HashMap::new()),
             homes,
         });
         rebuild_queue(&inner).await?;
@@ -293,7 +354,6 @@ impl Layout {
             };
         }
         let inner = Arc::clone(&self.inner);
-        let _guard = inner.apply.lock().await;
         inner.fan_out(last, &items).await;
         Ok(last)
     }
@@ -352,7 +412,15 @@ impl Layout {
         for statement in statements {
             body = body.define(statement)?;
         }
-        let _guard = self.inner.apply.lock().await;
+        let shard = {
+            let db = self.inner.db.lock().await.clone();
+            (0..span(&db)).find(|&shard| shard_set_id(&db.db_id, db.epoch, shard) == set_id)
+        };
+        let apply = shard.map(|shard| self.inner.shard_apply(shard));
+        let _guard = match apply.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         self.inner.ready(set_id).await?;
         self.inner.writer.write(set_id, body, "define").await
     }
@@ -360,10 +428,32 @@ impl Layout {
     /// Replay this process's entries onto copies that missed them.
     /// A copy stays `lagging` until replay reaches the head.
     /// An explicit request tries now, even for a copy the probe timer is
-    /// backing off from.
+    /// backing off from, and waits for those jobs.
     pub async fn catch_up(&self, set_id: &str) -> anyhow::Result<()> {
-        self.inner.probe_set(set_id, false).await;
-        Ok(())
+        self.inner.refresh_probes_for(set_id).await;
+        let nodes = self.inner.writer.copy_nodes(set_id).await;
+        let mut first = None;
+        for node in nodes {
+            let ready = self.inner.probes.lock().await.get(&node).copied() != Some(false);
+            if !ready {
+                self.inner.mark_down(set_id, &node).await;
+                continue;
+            }
+            let state = self.inner.writer.copy_state(set_id, &node).await;
+            if state.as_deref() == Some("in_sync") {
+                continue;
+            }
+            if matches!(state.as_deref(), Some("refused") | Some("failed")) {
+                continue;
+            }
+            if let Err(err) = self.inner.writer.catch_up_copy(set_id, &node).await {
+                first.get_or_insert(err);
+            }
+        }
+        match first {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Test hook: the next refill stops right after it reads `L0` until released.
@@ -391,10 +481,57 @@ impl Layout {
         self.inner.writer.peak_in_flight(set_id, node).await
     }
 
+    /// Whether holding shard `a`'s apply lock also blocks shard `b`.
+    /// Distinct shards must not share a mutex.
+    #[cfg(feature = "fault")]
+    pub async fn apply_lock_blocks(&self, a: i32, b: i32) -> bool {
+        let left = self.inner.shard_apply(a);
+        let right = self.inner.shard_apply(b);
+        let _held = left.lock().await;
+        let blocked = right.try_lock().is_err();
+        blocked
+    }
+
+    /// Test hook: hold this shard's apply lock until the guard is dropped.
+    #[cfg(feature = "fault")]
+    pub async fn lock_apply(&self, shard: i32) -> tokio::sync::OwnedMutexGuard<()> {
+        self.inner.shard_apply(shard).lock_owned().await
+    }
+
+    /// Test hook: run one probe tick now (nodes concurrently, then each set).
+    #[cfg(feature = "fault")]
+    pub async fn probe_now(&self) {
+        self.inner.probe_all().await;
+    }
+
+    /// Test hook: TCP probes issued per node id.
+    #[cfg(feature = "fault")]
+    pub async fn tcp_probes(&self) -> HashMap<String, u64> {
+        self.inner.tcp_probes.lock().await.clone()
+    }
+
+    /// Test hook: a catch-up job is on this copy's lane.
+    #[cfg(feature = "fault")]
+    pub async fn is_catching(&self, set_id: &str, node: &str) -> bool {
+        self.inner.writer.is_catching(set_id, node).await
+    }
+
+    /// Test hook: the probe is skipping this copy after a failed catch-up.
+    #[cfg(feature = "fault")]
+    pub async fn in_backoff(&self, set_id: &str, node: &str) -> bool {
+        self.inner.writer.in_backoff(set_id, node).await
+    }
+
     /// Replay sends refused with an error that is not a guard reply, so far.
     #[cfg(feature = "fault")]
     pub fn rejected_replays(&self) -> u64 {
-        self.inner.rejected.load(Ordering::Relaxed)
+        self.inner.writer.rejected_replays()
+    }
+
+    /// `(from, to)` of each `_repl_log` range read the last catch-up job made for `set_id`.
+    #[cfg(feature = "fault")]
+    pub async fn catch_up_reads(&self, set_id: &str) -> Vec<(i64, i64)> {
+        self.inner.writer.catch_up_reads(set_id).await
     }
 
     /// Commits still queued for `shard`, in the order they will apply.
@@ -420,6 +557,15 @@ impl Layout {
 }
 
 impl Inner {
+    fn shard_apply(&self, shard: i32) -> Arc<tokio::sync::Mutex<()>> {
+        let mut slots = self.apply.lock().unwrap_or_else(|err| err.into_inner());
+        let idx = shard as usize;
+        while slots.len() <= idx {
+            slots.push(Arc::new(tokio::sync::Mutex::new(())));
+        }
+        Arc::clone(&slots[idx])
+    }
+
     async fn fan_out(self: &Arc<Self>, commit: i64, items: &[Item]) {
         let db = self.db.lock().await.clone();
         let grouped = group_items(items, db.shard_count, db.shard_count_next);
@@ -433,35 +579,22 @@ impl Inner {
         let mut set = JoinSet::new();
         for (shard, group) in jobs {
             let inner = Arc::clone(self);
-            set.spawn(async move {
-                let result = inner.apply_in_order(shard, commit, &group).await;
-                (shard, group, result)
-            });
+            set.spawn(async move { inner.apply_in_order(shard, commit, &group).await });
         }
-        while let Some(joined) = set.join_next().await {
-            let Ok((shard, group, result)) = joined else {
-                continue;
-            };
-            if result.is_err() {
-                self.queue
-                    .lock()
-                    .await
-                    .entry(shard)
-                    .or_default()
-                    .push(Pending {
-                        commit,
-                        items: group,
-                    });
-            }
-        }
+        while set.join_next().await.is_some() {}
     }
 
     /// Pump tick for one shard: apply what is queued, in commit order.
+    /// `try_lock` so a write waiting on this shard does not stall the pump
+    /// for every other shard.
     async fn apply_queued(&self, shard: i32) -> anyhow::Result<()> {
         if !self.queue.lock().await.contains_key(&shard) {
             return Ok(());
         }
-        let _guard = self.apply.lock().await;
+        let lock = self.shard_apply(shard);
+        let Ok(_guard) = lock.try_lock() else {
+            return Ok(());
+        };
         let db = self.db.lock().await.clone();
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
         self.note_health(&set_id, false).await;
@@ -472,14 +605,32 @@ impl Inner {
 
     /// A new commit goes after every commit already queued for this shard.
     /// A copy revived between pump ticks must not see commit n+1 before n.
-    /// The caller holds `apply`, so the pump cannot drain in between.
+    /// This shard's apply lock is held so the pump cannot drain in between.
     async fn apply_in_order(&self, shard: i32, commit: i64, items: &[Item]) -> anyhow::Result<()> {
-        self.drain_queue(shard).await?;
-        self.apply_group(shard, commit, items).await
+        let lock = self.shard_apply(shard);
+        let _guard = lock.lock().await;
+        let result = async {
+            self.drain_queue(shard).await?;
+            self.apply_group(shard, commit, items).await
+        }
+        .await;
+        if result.is_err() {
+            self.queue
+                .lock()
+                .await
+                .entry(shard)
+                .or_default()
+                .push(Pending {
+                    commit,
+                    items: items.to_vec(),
+                });
+        }
+        result
     }
 
     /// Apply this shard's queued commits oldest first, removing each once it
-    /// lands. Stops at the first one that cannot apply. Caller holds `apply`.
+    /// lands. Stops at the first one that cannot apply. Caller holds this
+    /// shard's apply lock.
     async fn drain_queue(&self, shard: i32) -> anyhow::Result<()> {
         loop {
             let next = {
@@ -543,121 +694,102 @@ impl Inner {
         Ok(self.writer.has_in_sync(set_id).await)
     }
 
-    /// A healthy socket stays up. TCP runs only when `probe` is set: the timer
-    /// and an explicit catch-up. A write uses the last answer and does not dial.
+    /// A healthy socket stays up. TCP runs only on the probe timer and an
+    /// explicit catch-up. A write uses the last answer and does not dial.
     async fn note_health(&self, set_id: &str, probe: bool) {
-        if !probe {
-            // Write path: memory only. No dial, no reconnect, no Postgres read.
-            // A copy the last probe found down leaves the live stream here. A
-            // copy that is only behind is caught up by the probe, not by a write.
-            for node in self.writer.copy_nodes(set_id).await {
-                let down = self.probes.lock().await.get(&node).copied() == Some(false);
-                let lagging =
-                    self.writer.copy_state(set_id, &node).await.as_deref() == Some("lagging");
-                if down && !lagging {
-                    self.mark_down(set_id, &node).await;
-                }
-            }
+        if probe {
             return;
         }
-        self.probe_set(set_id, true).await;
+        // Write path: memory only. No dial, no reconnect, no Postgres read.
+        // A copy the last probe found down leaves the live stream here. A
+        // copy that is only behind is caught up by the probe, not by a write.
+        for node in self.writer.copy_nodes(set_id).await {
+            let down = self.probes.lock().await.get(&node).copied() == Some(false);
+            let lagging = self.writer.copy_state(set_id, &node).await.as_deref() == Some("lagging");
+            if down && !lagging {
+                self.mark_down(set_id, &node).await;
+            }
+        }
     }
 
-    /// Probe each copy and recover the ones that answer but are not at the
-    /// head. The timer honours each copy's backoff. An explicit catch-up (a
-    /// caller who knows a node is back) tries now, and a success clears it.
-    async fn probe_set(&self, set_id: &str, honor_backoff: bool) {
-        let Ok(copies) = self.cluster.copies(set_id).await else {
-            return;
-        };
-        let head = self.writer.head(set_id).await;
-        for copy in copies {
-            let ready = node_ready(&copy.url).await;
-            self.probes.lock().await.insert(copy.node_id.clone(), ready);
+    /// TCP-probe each node in `urls` concurrently and store the result.
+    async fn probe_urls(&self, urls: HashMap<String, String>) {
+        #[cfg(feature = "fault")]
+        {
+            let mut counts = self.tcp_probes.lock().await;
+            for node in urls.keys() {
+                *counts.entry(node.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut set = JoinSet::new();
+        for (node, url) in urls {
+            set.spawn(async move { (node, node_ready(&url).await) });
+        }
+        while let Some(joined) = set.join_next().await {
+            let Ok((node, ready)) = joined else {
+                continue;
+            };
+            self.probes.lock().await.insert(node, ready);
+        }
+    }
+
+    async fn all_copy_urls(&self) -> HashMap<String, String> {
+        let db = self.db.lock().await.clone();
+        let mut urls = HashMap::new();
+        let mut sets = vec![db.commit_set.clone()];
+        for shard in 0..span(&db) {
+            sets.push(shard_set_id(&db.db_id, db.epoch, shard));
+        }
+        for set_id in sets {
+            for (node, url) in self.writer.copy_urls(&set_id).await {
+                urls.entry(node).or_insert(url);
+            }
+        }
+        urls
+    }
+
+    async fn refresh_probes_for(&self, set_id: &str) {
+        let urls: HashMap<_, _> = self.writer.copy_urls(set_id).await.into_iter().collect();
+        self.probe_urls(urls).await;
+    }
+
+    /// Recover copies of `set_id` that the last node probe found up and that
+    /// are not at the head. No TCP, no Postgres. Catch-up is queued on the
+    /// lane and not awaited; `finish` records backoff.
+    async fn probe_set(&self, set_id: &str) {
+        let copies = self.writer.copy_urls(set_id).await;
+        for (node, _) in copies {
+            let ready = self.probes.lock().await.get(&node).copied() == Some(true);
             if !ready {
-                self.mark_down(set_id, &copy.node_id).await;
+                self.mark_down(set_id, &node).await;
                 continue;
             }
-            let state = self.writer.copy_state(set_id, &copy.node_id).await;
-            let applied_mem = self
-                .writer
-                .copy_applied(set_id, &copy.node_id)
-                .await
-                .unwrap_or(0);
-            if state.as_deref() == Some("in_sync") && applied_mem >= head {
+            // An in-sync copy that is behind answers the next live entry with
+            // `gap`, which starts its catch-up. The probe brings back the copies
+            // that left the live stream.
+            let state = self.writer.copy_state(set_id, &node).await;
+            if state.as_deref() == Some("in_sync") {
                 continue;
             }
-            let node = copy.node_id.clone();
-            let url = copy.url.clone();
-            let key = (set_id.to_string(), node.clone());
-            if honor_backoff {
-                if let Some((_, until)) = self.backoff.lock().await.get(&key) {
-                    if Instant::now() < *until {
-                        continue;
-                    }
-                }
+            // A copy that rejected a body another copy committed is repaired
+            // (recover.md steps 6 and 7), not retried on the timer.
+            if matches!(state.as_deref(), Some("refused") | Some("failed")) {
+                continue;
             }
-            let recovered = tokio::time::timeout(
-                Duration::from_secs(8),
-                self.recover_copy(set_id, &node, &url, head),
-            )
-            .await;
-            match recovered {
-                Ok(Ok(())) => {
-                    self.backoff.lock().await.remove(&key);
-                }
-                // The node answered its probe but the copy did not reach the
-                // head: an entry it refuses, or a guard reply. Retrying on every
-                // tick would replay the same entry forever, so wait longer each
-                // time. A refused body keeps the socket; it is not a link fault.
-                Ok(Err(err)) => {
-                    if crate::writer::transport(&err) {
-                        self.cluster.disconnect(&node).await;
-                        self.probes.lock().await.insert(node, false);
-                    }
-                    self.back_off(key).await;
-                }
-                Err(_) => {
-                    self.cluster.disconnect(&node).await;
-                    self.probes.lock().await.insert(node, false);
-                    self.back_off(key).await;
-                }
+            if self.writer.is_catching(set_id, &node).await {
+                continue;
             }
+            if self.writer.in_backoff(set_id, &node).await {
+                continue;
+            }
+            // Starting every lagging copy at once would leave the later ones
+            // with no source (`start` skips catching copies). The next tick
+            // starts them once this job is no longer catching.
+            if !self.writer.has_catch_up_source(set_id, &node).await {
+                continue;
+            }
+            let _ = self.writer.start_catch_up(set_id, &node).await;
         }
-    }
-
-    /// Next retry of this copy's recovery: the probe interval, doubled on each
-    /// failure in a row, capped at `RECOVER_BACKOFF_MAX`.
-    async fn back_off(&self, key: (String, String)) {
-        let base = self.cluster.config().probe;
-        let mut backoff = self.backoff.lock().await;
-        let failures = backoff.get(&key).map(|(n, _)| *n).unwrap_or(0) + 1;
-        backoff.insert(key, (failures, Instant::now() + backoff_delay(base, failures)));
-    }
-
-    /// Dial once, replay to the head, and mark the copy in sync when it arrives.
-    async fn recover_copy(
-        &self,
-        set_id: &str,
-        node: &str,
-        url: &str,
-        head: i64,
-    ) -> anyhow::Result<()> {
-        self.cluster.disconnect(node).await;
-        let set = store::load_set(self.cluster.pool(), set_id).await?;
-        let conn = self.cluster.conn(node, url).await?;
-        let applied = crate::link::state_of(&conn, &set.namespace, &set.database)
-            .await
-            .map(|state| state.0)
-            .unwrap_or(0);
-        if applied < head {
-            let reached = self.replay_copy(set_id, node, url).await?;
-            if reached < head {
-                anyhow::bail!("still behind");
-            }
-        }
-        self.writer.revive(set_id, node).await?;
-        Ok(())
     }
 
     async fn mark_down(&self, set_id: &str, node: &str) {
@@ -667,127 +799,16 @@ impl Inner {
         }
     }
 
+    /// One tick: probe each node once, concurrently, then recover each set
+    /// from that result with no further network work.
     async fn probe_all(&self) {
+        self.probe_urls(self.all_copy_urls().await).await;
         let db = self.db.lock().await.clone();
-        self.note_health(&db.commit_set, true).await;
+        self.probe_set(&db.commit_set).await;
         for shard in 0..span(&db) {
             let set_id = shard_set_id(&db.db_id, db.epoch, shard);
-            self.note_health(&set_id, true).await;
+            self.probe_set(&set_id).await;
         }
-    }
-
-    /// Replay until the copy reaches the head. Missing entries come from an
-    /// in-sync copy's `_repl_log` when this process no longer holds them.
-    async fn replay_copy(&self, set_id: &str, node: &str, url: &str) -> anyhow::Result<i64> {
-        let set = store::load_set(self.cluster.pool(), set_id).await?;
-        let conn = match self.cluster.conn(node, url).await {
-            Ok(conn) => conn,
-            Err(err) => {
-                self.cluster.disconnect(node).await;
-                return Err(err);
-            }
-        };
-        let (mut applied, prev_fence) =
-            match crate::link::state_of(&conn, &set.namespace, &set.database).await {
-                Ok(state) => state,
-                Err(err) => {
-                    self.cluster.disconnect(node).await;
-                    return Err(err);
-                }
-            };
-        let head = self.writer.head(set_id).await;
-        let mut entries = self.writer.remembered(set_id).await;
-        let covered = entries
-            .iter()
-            .map(|entry| entry.lsn)
-            .max()
-            .unwrap_or(applied);
-        if covered < head {
-            if let Ok(more) = self
-                .fetch_log(set_id, node, applied + 1, head, prev_fence)
-                .await
-            {
-                for entry in more {
-                    if !entries.iter().any(|have| have.lsn == entry.lsn) {
-                        entries.push(entry);
-                    }
-                }
-                entries.sort_by_key(|entry| entry.lsn);
-            }
-        }
-        for entry in &entries {
-            if entry.lsn <= applied {
-                continue;
-            }
-            self.writer.enter_send(set_id, node).await;
-            let sent = crate::link::apply(&conn, &set.namespace, &set.database, entry).await;
-            self.writer.leave_send(set_id, node).await;
-            match sent {
-                Ok(reply)
-                    if matches!(
-                        reply.status,
-                        crate::guard::ApplyStatus::Ok | crate::guard::ApplyStatus::Already
-                    ) =>
-                {
-                    applied = entry.lsn;
-                }
-                Ok(_) => break,
-                Err(err) if crate::writer::transport(&err) => {
-                    self.cluster.disconnect(node).await;
-                    return Err(err.context("replay failed"));
-                }
-                // The copy refused the body itself. The socket is fine.
-                Err(err) => {
-                    self.rejected.fetch_add(1, Ordering::Relaxed);
-                    return Err(err.context(format!("replay refused at lsn {}", entry.lsn)));
-                }
-            }
-        }
-        self.writer.note_caught_up(set_id, node, applied).await;
-        self.writer.trim_remembered(set_id).await;
-        Ok(applied)
-    }
-
-    /// Read `_repl_log` from another in-sync copy of this same set.
-    async fn fetch_log(
-        &self,
-        set_id: &str,
-        skip: &str,
-        from: i64,
-        to: i64,
-        mut prev_fence: i64,
-    ) -> anyhow::Result<Vec<Entry>> {
-        if from > to {
-            return Ok(Vec::new());
-        }
-        let copies = self.cluster.copies(set_id).await?;
-        let Some(source) = copies
-            .iter()
-            .find(|copy| copy.node_id != skip && copy.state == "in_sync")
-        else {
-            return Ok(Vec::new());
-        };
-        let set = store::load_set(self.cluster.pool(), set_id).await?;
-        let conn = self.cluster.conn(&source.node_id, &source.url).await?;
-        let batch = self.cluster.config().catchup_batch.max(1) as i64;
-        let mut out = Vec::new();
-        let mut next = from;
-        while next <= to {
-            let end = (next + batch - 1).min(to);
-            let sql = format!("SELECT * FROM _repl_log:{next}..={end};");
-            let value = crate::link::query_json(&conn, &set.namespace, &set.database, &sql).await?;
-            let rows = entries_from_log(&value, prev_fence);
-            let Some(last) = rows.last() else {
-                break;
-            };
-            if last.lsn < next {
-                break;
-            }
-            prev_fence = last.fence;
-            next = last.lsn + 1;
-            out.extend(rows);
-        }
-        Ok(out)
     }
 
     async fn read_shard(
@@ -1076,7 +1097,7 @@ fn finish_chunk(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
     push_manifest(body, items)
 }
 
-fn entries_from_log(value: &Value, prev_fence: i64) -> Vec<Entry> {
+pub(crate) fn entries_from_log(value: &Value, prev_fence: i64) -> Vec<Entry> {
     let rows = match value {
         Value::Array(rows) => rows.clone(),
         Value::Object(_) => vec![value.clone()],
@@ -1201,18 +1222,20 @@ async fn ensure_schema(
     cluster: &Cluster,
     row: &LayoutRow,
     owner: Option<&Arc<dyn Owner>>,
-) -> anyhow::Result<()> {
-    ensure_one(cluster, &row.commit_set, true, owner).await?;
+) -> anyhow::Result<Vec<(String, Vec<String>)>> {
+    let mut schemas = Vec::new();
+    schemas.push((
+        row.commit_set.clone(),
+        ensure_one(cluster, &row.commit_set, true, owner).await?,
+    ));
     for shard in 0..span(row) {
-        ensure_one(
-            cluster,
-            &shard_set_id(&row.db_id, row.epoch, shard),
-            false,
-            owner,
-        )
-        .await?;
+        let set_id = shard_set_id(&row.db_id, row.epoch, shard);
+        schemas.push((
+            set_id.clone(),
+            ensure_one(cluster, &set_id, false, owner).await?,
+        ));
     }
-    Ok(())
+    Ok(schemas)
 }
 
 async fn ensure_one(
@@ -1220,27 +1243,19 @@ async fn ensure_one(
     set_id: &str,
     commit_set: bool,
     owner: Option<&Arc<dyn Owner>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     cluster.ensure(set_id).await?;
     let set = store::load_set(cluster.pool(), set_id).await?;
     let copies = cluster.copies(set_id).await?;
-    let mut extra = if commit_set { ITEM_DDL } else { CURSOR_DDL }.to_string();
-    if let Some(owner) = owner {
-        for statement in owner.schema(set_id).await? {
-            extra.push_str(&statement);
-            if !statement.trim_end().ends_with(';') {
-                extra.push(';');
-            }
-            extra.push('\n');
-        }
-    }
+    let statements = schema_for(set_id, commit_set, owner).await?;
+    let extra = join_schema(&statements);
     for copy in copies {
         let conn = cluster.conn(&copy.node_id, &copy.url).await?;
         crate::link::raw(&conn, &set.namespace, &set.database, &extra)
             .await
             .with_context(|| format!("schema {set_id}"))?;
     }
-    Ok(())
+    Ok(statements)
 }
 
 async fn rebuild_queue(inner: &Inner) -> anyhow::Result<()> {
@@ -1665,5 +1680,45 @@ mod tests {
             body: super::Body::new().upsert(&format!("row:{n}"), serde_json::json!({"n": n})),
             delete: false,
         }
+    }
+
+    struct SchemaOwner;
+
+    impl crate::hooks::Owner for SchemaOwner {
+        fn schema<'a>(
+            &'a self,
+            _set: &'a str,
+        ) -> crate::hooks::BoxFut<'a, anyhow::Result<Vec<String>>> {
+            Box::pin(async { Ok(vec!["DEFINE TABLE IF NOT EXISTS owner_probe;".into()]) })
+        }
+        fn rebuild<'a>(&'a self, _set: &'a str) -> crate::hooks::BoxFut<'a, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn lost<'a>(
+            &'a self,
+            _set: &'a str,
+            _tags: &'a [String],
+        ) -> crate::hooks::BoxFut<'a, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_for_commit_vs_shard() {
+        let owner: std::sync::Arc<dyn crate::hooks::Owner> = std::sync::Arc::new(SchemaOwner);
+        let commit = super::schema_for("graph:ws", true, Some(&owner))
+            .await
+            .unwrap();
+        let joined = super::join_schema(&commit);
+        assert!(joined.contains("_layout_item"), "{joined}");
+        assert!(joined.contains("owner_probe"), "{joined}");
+        assert!(!joined.contains("_layout_rids"), "{joined}");
+        let shard = super::schema_for("search:ws:1:0", false, Some(&owner))
+            .await
+            .unwrap();
+        let joined = super::join_schema(&shard);
+        assert!(joined.contains("_layout_rids"), "{joined}");
+        assert!(!joined.contains("_layout_item"), "{joined}");
+        assert!(joined.contains("owner_probe"), "{joined}");
     }
 }
