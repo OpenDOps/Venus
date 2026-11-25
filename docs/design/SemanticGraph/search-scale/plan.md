@@ -773,7 +773,7 @@ Venus search on it:
 | 4 | [Hole](./recover.md#4-hole) | An `lsn` nobody committed, under a newer `lsn`, is an empty row tagged `hole`. |
 | 5 | [Takeover](./recover.md#5-takeover) | Store the new fence, then choose the reference and fill the other copy. |
 | 6 | [Divergence](./recover.md#6-divergence) | A divergent copy of a set that is not a shard is snapshotted from the reference. A `refused` copy is checked (version, schema), then rebuilt. |
-| 7 | [Shard repair](./recover.md#7-shard-repair) | A divergent, `refused`, or missing shard copy is refilled from the commit set. A shard copy that is only behind is caught up. Queued commits apply in order. |
+| 7 | [Shard repair](./recover.md#7-shard-repair) | A divergent, `refused`, or missing shard copy is refilled from the commit set. A shard copy that is only behind is caught up. Queued commits apply in order. An acked shard entry whose only copy is gone is replayed from the commit set; `applied_lsn` is not rolled back. |
 | 8 | [Retention](./recover.md#8-retention) | Trim what every copy has applied, and anything past `REPL_LOG_RETAIN` or `REPL_LOG_RETAIN_SECS`. |
 
 
@@ -783,7 +783,8 @@ Venus search on it:
 - Let one copy connect to another.
 - Refill a search shard from another shard, or catch a divergent shard copy up from its other copy’s `_repl_log`.
 - Refill a shard copy that is only behind its other copy.
-- Pick a lagging copy as the takeover reference while enough others answer.
+- Pick a lagging copy as the takeover reference while enough others answer, except on a search shard, where the highest applied tip in the read set is the reference even if Postgres still calls that copy `lagging`.
+- Write a lower `applied_lsn` onto a copy that still holds a higher tip, or catch a remaining copy up from a copy that did not answer.
 - Append a data entry on takeover before the new fence is stored on the read set.
 - Allocate a new lsn while a body that committed on fewer copies than `ack` is still on a copy.
 - Restore a copy that committed a body to `prev` because another copy refused it.
@@ -807,7 +808,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | [4 Hole](./recover.md#4-hole) | Hole |
 | [5 Takeover](./recover.md#5-takeover) | Fence first, Takeover |
 | [6 Divergence](./recover.md#6-divergence) | Divergent, Rejected body, Schema drift, Rejected after rebuild |
-| [7 Shard repair](./recover.md#7-shard-repair) | Shard divergent, Shard refused, Rebuild, Queued takeover |
+| [7 Shard repair](./recover.md#7-shard-repair) | Shard divergent, Shard refused, Rebuild, Queued takeover, Acked copy gone, No catch-up source |
 | [8 Retention](./recover.md#8-retention) | Retention, Retention cap, Refill after trim |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault` with profile `graph` up.

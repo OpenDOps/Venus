@@ -8,21 +8,25 @@ Code is referenced by function name, because line numbers move.
 | --- | --- | --- | --- | --- |
 | [H1](#h1-a-failed-state-read-counts-as-an-empty-copy) | High | A failed state read counts as an empty copy | Correctness | Done |
 | [H2](#h2-an-ack-1-claim-stops-at-the-first-copy-that-answers) | High | An `ack` 1 claim stops at the first copy that answers | Correctness | Done |
-| [H3](#h3-a-lagging-shard-copy-that-is-ahead-is-not-the-reference) | High | A `lagging` shard copy that is ahead is not the reference | Correctness | Open |
-| [H4](#h4-a-copy-at-the-head-stays-lagging-after-the-claim) | High | A copy at the head stays `lagging` after the claim | Correctness | Open |
+| [H3](#h3-a-lagging-shard-copy-that-is-ahead-is-not-the-reference) | High | A `lagging` shard copy that is ahead is not the reference | Correctness | Done |
+| [H4](#h4-a-copy-at-the-head-stays-lagging-after-the-claim) | High | A copy at the head stays `lagging` after the claim | Correctness | Done |
+| [N1](#n1-a-failed-shard-fill-downgraded-the-head-while-the-reference-still-answered) | High | A failed shard fill downgraded the head while the reference still answered | Correctness | Done |
 | [M1](#m1-a-shard-is-caught-up-when-only-its-tip-fence-matches) | Medium | A shard is caught up when only its tip fence matches | Correctness | Open |
 | [M2](#m2-the-fill-reads-a-copy-other-than-the-reference) | Medium | The fill reads a copy other than the reference | Correctness | Open |
 | [M3](#m3-the-claim-can-wait-forever-on-a-node-postgres-already-calls-down) | Medium | The claim can wait forever on a node Postgres already calls down | Correctness | Open |
 | [M4](#m4-the-fill-is-not-rechecked-before-the-claim-returns) | Medium | The fill is not rechecked before the claim returns | Correctness | Open |
+| [N2](#n2-an-abandoned-tip-flapped-between-lagging-and-in_sync) | Medium | An abandoned tip flapped between `lagging` and `in_sync` | Correctness | Done |
+| [N3](#n3-a-copy-at-the-head-lsn-with-a-different-fence-was-promoted) | Medium | A copy at the head lsn with a different fence was promoted | Correctness | Done |
 | [L1](#l1-the-claim-fences-copies-one-at-a-time) | Low | The claim fences copies one at a time | Latency | Open |
 | [L2](#l2-every-claim-scans-every-layout) | Low | Every claim scans every layout | Latency | Open |
 | [L3](#l3-takeover-does-not-race-the-old-process) | Low | `takeover` does not race the old process | Coverage | Open |
+| [N4](#n4-a-reference-read-error-in-prefix_of-was-not-a-prefix) | Low | A reference read error in `prefix_of` was "not a prefix" | Correctness | Done |
 
 ## Fix order
 
 1. **H1.** A statement error must not be a position. This is the read every later decision uses.
-2. **H2** with **H3.** The read set is every reachable copy when `ack` is 1, and a shard's reference is its highest valid tip, including a copy Postgres still calls `lagging`.
-3. **H4.** A copy the fence just confirmed at the head is a live target again.
+2. **H2** with **H3.** The read set is every reachable copy when `ack` is 1, and a shard's reference is its highest valid tip, including a copy Postgres still calls `lagging`. A copy that never answers is [step 7](./recover.md#7-shard-repair), not a reason to skip H3.
+3. **H4.** A copy the fence just confirmed at the head is a live target again. Without it, H3's lagging-ahead reference is skipped on the next write.
 4. **M1** then **M2.** Decide "only behind" from the whole shorter log, and fill from the reference that decision named.
 5. **M3** then **M4.** Do not wait on a node the table already calls down, and do not return with a copy still below the chosen head.
 6. **L1** and **L2.** Overlap the reads and the fence writes, and stop scanning `layout_db` once per set.
@@ -95,11 +99,13 @@ sequenceDiagram
 
 `fence_first` stays the both-up case. Add a case where :28731's first state read fails and the second succeeds, with :28731 ahead of :28732: the claim fences both, and the head is :28731's tip.
 
+**Actual:** `read_set_need(1, n)` is `n` (every copy). `fence_read_set` retries a copy that misses a pass. After two failures, and only once another copy has answered, that copy is unreachable and is left out so a down node does not block. Live `write` is unchanged: `ack` 1 still returns on one commit. Tests: `read_set_is_a_quorum_and_skips_a_lagging_reference`; recover `ack_1_claim_reads_every_reachable_copy` (`ack` 1, :28731 at 4, :28732 at 3, one-shot throw on :28731: both fenced, head 4, next write is 5).
+
 ---
 
 ## H3. A `lagging` shard copy that is ahead is not the reference
 
-**Severity:** High. **Status:** Open. [Back to summary](#recover-step-5-review)
+**Severity:** High. **Status:** Done. [Back to summary](#recover-step-5-review)
 
 **Where:** `reference_of`. The `lagging` bit is `repl_copy.state` from Postgres, copied onto `Seen.pg_state` in `fence_read_set`. The position is the `_repl:state` just read.
 
@@ -118,17 +124,21 @@ sequenceDiagram
     Note over W: head 4. B is ahead, so no catch-up
 ```
 
-On a set that is not a shard, a `lagging` copy stays out of the reference while enough others answer. That part matches the rule: an entry the read set can ack without is left divergent. On a shard, `ack` is 1 and every entry follows an acked commit, so the higher copy is the valid history and the lower one is only behind. `reference_of` applies the same filter to both.
+On a set that is not a shard, a `lagging` copy stays out of the reference while enough others answer. That part matches the rule: an entry the read set can ack without is left divergent. On a shard, `ack` is 1 and every entry follows an acked commit, so the higher copy is the valid history and the lower one is only behind. `reference_of` applies the same filter to both. `lagging` is not "lower lsn": a lagging copy that is actually behind still loses `max(applied_lsn)`.
 
-**Fix.** Choose the shard reference from `(applied_lsn, applied_fence)` of the copies that answered, including a copy Postgres calls `lagging`. Keep the `lagging` exclusion for a set that is not a shard. `refused` and `failed` still never win. The fill then catches the lower copy up, which is the shard case step 5 describes.
+A copy that **does not answer** is not this issue. H2 leaves it out of the read set; the remaining copy is the reference. Repairing the missing acked shard entry from the commit set is [step 7](./recover.md#7-shard-repair) (Acked copy gone). Do not roll `applied_lsn` back.
 
-Test on a layout shard, `ack` 1: commit one entry on :28732 only, leave `repl_copy.state = lagging` there, :28731 one behind and `in_sync`. The claim's head is :28732's tip, and :28731 receives that entry. :28732 is not left for a refill.
+**Fix.** Choose the shard reference from `(applied_lsn, applied_fence)` of the copies that answered, including a copy Postgres calls `lagging`. Keep the `lagging` exclusion for a set that is not a shard. `refused` and `failed` still never win. The fill then catches the lower copy up, which is the shard case step 5 describes. If that fill fails (the reference stops answering), do not keep the higher head: continue from the remaining copy and leave replay from `_layout_commit` to step 7.
+
+Test on a layout shard, `ack` 1: commit one entry on :28732 only, leave `repl_copy.state = lagging` there, :28731 one behind and `in_sync`. The claim's head is :28732's tip, and :28731 receives that entry. :28732 is not left for a refill. A vanished :28732 belongs in step 7, not here.
+
+**Actual:** `reference_of` takes whether the set is a shard. On a shard the highest `(applied_lsn, applied_fence)` wins, including a copy Postgres calls `lagging`. A lagging copy that is actually behind still loses. On any other set the old exclusion stays. `refused` and `failed` never win. `load_set` marks every read-set copy at that head `in_sync` before the fill, so the catch-up reads the reference rather than a lower `in_sync` copy. If that shard fill fails, the head moves to the highest remaining copy and the abandoned tip goes back to the Postgres state it had; replay from `_layout_commit` stays step 7. Test: layout_live `lagging_ahead_shard_is_the_reference` (one entry only on :28732, that copy `lagging`, :28731 one behind and `in_sync`: the claim fills :28731 to :28732's tip, :28732 is `in_sync`, and the next write reaches :28732).
 
 ---
 
 ## H4. A copy at the head stays `lagging` after the claim
 
-**Severity:** High. **Status:** Open. [Back to summary](#recover-step-5-review)
+**Severity:** High. **Status:** Done. [Back to summary](#recover-step-5-review)
 
 **Where:** `Writer::load_set` copies `repl_copy.state` onto each `CopyRt` and never resets it. `Writer::write` sends only to a copy whose in-memory state is `in_sync`.
 
@@ -147,9 +157,29 @@ sequenceDiagram
 
 The Postgres `lagging` bit is about the previous writer's live stream. After the fence confirms this copy at the chosen head, it is a live target again. `load_set` already uses that position for `head`. It then leaves the copy out of `write` until a later catch-up `finish` or `revive` sets `in_sync`, and neither of those runs for a copy that is not behind.
 
+H4 still stands after H3. On a shard, H3 may choose a lagging-ahead copy as the reference. Without H4 the next write skips it; if the other copy is still behind, that write hits `gap` or "no in-sync copy". The behind copy stays `lagging` until its fill finishes. If H3's fill fails and the claim falls back (step 7), H4 applies to whoever is actually the head.
+
 **Fix.** After the reference is chosen, a copy in the read set whose `applied_lsn` equals the head and that is not `refused` or `failed` is `in_sync` in memory and in `repl_copy`. A copy that is behind stays `lagging` until its fill finishes, as today.
 
-Test `ack` 2: both copies at the same lsn, :28732 `lagging` in Postgres, :28731 paused. The claim returns, and the next write commits on :28732.
+Test `ack` 2: both copies at the same lsn, :28732 `lagging` in Postgres, :28731 paused. The claim returns, and the next write commits on :28732. The H3 shard test also fails without this: after :28732 is the reference at 5, the next write must be sent to :28732.
+
+**Actual:** After the reference is chosen, `promote_at_head` sets every read-set copy whose `applied_lsn` equals the head, and that is not `refused` or `failed`, to `in_sync` in memory and in `repl_copy`. A copy behind the head stays `lagging` until its fill finishes. Test: recover `copy_at_the_head_is_a_live_target` (`ack` 2, both at lsn 3, :28732 `lagging` in Postgres: the claim returns with :28732 `in_sync`, :28731 drops the next write, and that write still commits on :28732). The H3 shard test checks the same promotion on the lagging-ahead reference.
+
+---
+
+## N1. A failed shard fill downgraded the head while the reference still answered
+
+**Severity:** High. **Status:** Done. [Back to summary](#recover-step-5-review)
+
+**Where:** the fill loop in `Writer::load_set`. Found on the H3/H4 revalidation: the H3 fallback fired on any `catch_up_copy` error, not only on a dead reference.
+
+**Example.** Shard, `ack` 1. :28732 is the reference at 5 (Postgres `lagging`), :28731 is at 4 and `in_sync`. :28731 dies during its fill. The error is the target's, but the claim downgraded the head to 4, promoted the dead :28731 `in_sync`, and put the healthy :28732 back to `lagging`. The first write failed (`acked 0 of 1`), then :28732 flapped: the probe revived it through a no-op catch-up (`applied 5 >= to 4` returns `Ok`), the next write at lsn 5 got `divergent` from the guard (`$sl > $prev`) → `lagging` → repeat. A permanent write outage, with the acked tip reachable the whole time.
+
+**Data flow.** `catch_up_copy(:28731)` → transport Err → `fill_failed` → head 4 → `promote_at_head` marks the dead target `in_sync` → `restore_abandoned` demotes the live reference.
+
+**Fix.** On a shard fill error, re-read the reference (`answers`). If it still answers, the copy being filled is the problem: keep the head, leave that copy `lagging`, and let the probe retry the fill. Fall back to the remaining copies only when the reference stopped answering.
+
+**Actual:** `answers` runs one state read on the reference after a failed shard fill. A fill error with an answering reference keeps the tip; the claim returns with the behind copy `lagging`. Test: layout_live `a_failed_fill_keeps_an_answering_reference` (:28731 drops the fill, :28732 answers: the head stays 2, :28732 is `in_sync` and takes the next write at lsn 3, :28731 is filled by `catch_up` once the fault clears).
 
 ---
 
@@ -225,6 +255,38 @@ The step is: store the fence, choose the reference, then fill every other copy i
 
 ---
 
+## N2. An abandoned tip flapped between `lagging` and `in_sync`
+
+**Severity:** Medium. **Status:** Done. [Back to summary](#recover-step-5-review)
+
+**Where:** `LaneCopy::catch_up` returns `Ok` at once when the copy's `applied` is already at or past the job's `to`, and `finish` then marks the copy `in_sync`. Found on the H3/H4 revalidation: after a shard fallback, the copy that held the abandoned tip was left `lagging` with `applied` above the head.
+
+**Example.** The reference dies mid-fill; the head falls back to 4 while the abandoned copy holds lsn 5 under the old fence. The probe starts its catch-up to `to = 4`; `applied 5 >= 4` is an instant success, so the copy is `in_sync` again. The next write at lsn 5 gets `divergent` from the guard (`$sl > $prev`, or `$saf != $prev_fence`) — `Reply::Out` marks it `lagging`, and the probe revives it on the next tick. A permanent flap, one Postgres churn per write, and between revival and the next write the routers read a tip the new history rewrote. The same flap already existed for any ahead copy; the H3 fallback opened a new path into it.
+
+**Data flow.** probe → `start_catch_up` → `applied >= to` → `Ok` → `finish` `in_sync` → live write → guard `divergent` → `mark_lagging` → probe.
+
+**Fix.** After a fallback, a copy that still holds the abandoned tip — `applied` above the new head, or at the head lsn with a different fence — is `failed`, in memory and in `repl_copy`. The probe skips `failed` (repaired, not caught up), readers skip it, and it cannot be a catch-up source. A dead reference that merely ties the new head is `lagging`, not a write target. Replay from `_layout_commit` (step 7) repairs it.
+
+**Actual:** `restore_abandoned` quarantines those copies as `failed`. Test: layout_live `a_gone_reference_abandons_the_tip` (:28732 is killed once the claim chose its tip: the claim returns with head 1 on :28731, :28732 is `failed`, the next write is :28731's lsn 2 under the new fence, nothing is sent to :28732, and its log still holds the abandoned entry after a restart).
+
+---
+
+## N3. A copy at the head lsn with a different fence was promoted
+
+**Severity:** Medium. **Status:** Done. [Back to summary](#recover-step-5-review)
+
+**Where:** `promote_at_head` compared `applied_lsn` only. Found on the H3/H4 revalidation.
+
+**Example.** Both copies report lsn 4. :28731 holds it under fence 2 (rewritten by the previous takeover), :28732 under fence 1. The reference is :28731 (the higher fence). `promote_at_head` put :28732 `in_sync` too: it became a write target and, worse, a catch-up source candidate — `Mover::start` ties `(in_sync, applied)` between the two, and HashMap order decides. A behind copy could have been filled with the divergent entry, spreading the divergence before any guard saw it.
+
+**Data flow.** `reference_of` (fence tie broken) → `promote_at_head` (fence ignored) → `Mover::start` source `max_by_key(in_sync, applied)`.
+
+**Fix.** Promote only when `(applied_lsn, applied_fence)` equals the head. A copy at the head lsn with a different fence is divergent: `quarantine_divergent_tips` marks it `failed` before the fill, so it is neither a target nor a source. Step 6 (step 7 for a shard) repairs it.
+
+**Actual:** `promote_at_head` takes `head_fence`; `quarantine_divergent_tips` runs on the claim path before the fill. Tests: recover `a_divergent_tip_is_quarantined` (:28732's tip rewritten at the same lsn: the claim marks it `failed`, the next write lands only on :28731); the `reference_of` unit test gains the fence-tie case.
+
+---
+
 ## L1. The claim fences copies one at a time
 
 **Severity:** Low. **Status:** Open. [Back to summary](#recover-step-5-review)
@@ -277,3 +339,19 @@ No new scenario. Existing layout opens and `is_shard_set` unit coverage still de
 The fence exists so a late commit from the dead process either lands before the fence write (and shows up in the re-read) or conflicts with it. The test never leaves that send in flight.
 
 **Fix.** Keep the documented `takeover` checks (new fence on both copies, `applied_lsn` of the reference unchanged, :28732 filled with the old-fence entry). Drive the stop from an in-flight send, not after `lagging` is stored: for example leave the old writer alive with write 4 still queued to :28732, expire the lease, claim, and assert that :28732 either took 4 under the old fence before the new fence, or refused it `fenced` and then received it from the fill. Do not add a third scenario; this is the same Takeover case with the race the step names.
+
+---
+
+## N4. A reference read error in `prefix_of` was "not a prefix"
+
+**Severity:** Low. **Status:** Done. [Back to summary](#recover-step-5-review)
+
+**Where:** `Writer::load_set` calls `prefix_of` on the shard reference for every commit entry after `head`. Found on the H3/H4 revalidation: `prefix_of` returned `Ok(false)` on any error, including a dead connection.
+
+**Example.** The reference dies between the fill loop and the prefix check. `prefix_of`'s state read failed, the claim treated the log as diverged, skipped the fill entirely, kept the dead node as head, and left the behind copy `lagging` for the probe. `log_fence` errors likewise failed the whole claim even when they just meant the reference was gone.
+
+**Data flow.** `prefix_of(reference, commit_lsn)` → conn Err → `Ok(false)` → skip fill, return with the dead reference as head.
+
+**Fix.** `prefix_of` returns a three-way `Prefix`: `Yes`, `Divergent`, `ReferenceGone`. `ReferenceGone` moves the claim to the same fallback as a failed fill: the head moves to the highest remaining copy, and its `lagging` copies are filled. `log_fence` errors map to `ReferenceGone` instead of failing the claim.
+
+**Actual:** covered by `a_gone_reference_abandons_the_tip` — the kill can land before the prefix check or during the fill; both take the same fallback.

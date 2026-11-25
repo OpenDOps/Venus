@@ -76,9 +76,20 @@ struct Seen {
     row: bool,
 }
 
-/// Highest `(applied_lsn, applied_fence)` in the read set. A `lagging` copy is
-/// left out while enough other copies still answer.
-fn reference_of(ack: i32, copies: usize, read: &[Seen]) -> Option<&Seen> {
+/// Whether a shard copy is a prefix of the reference's log.
+enum Prefix {
+    Yes,
+    /// Tip fence differs: step 7 repairs the copy, not the claim.
+    Divergent,
+    /// The reference could not be read at all.
+    ReferenceGone,
+}
+
+/// Highest `(applied_lsn, applied_fence)` in the read set. On a set that is
+/// not a shard, a `lagging` copy is left out while enough others answer.
+/// On a shard the higher tip is valid history even when Postgres still says
+/// `lagging` (recover-5 H3). `refused` and `failed` never win.
+fn reference_of(ack: i32, copies: usize, read: &[Seen], shard: bool) -> Option<&Seen> {
     let need = read_set_need(ack, copies);
     let others = read
         .iter()
@@ -94,7 +105,7 @@ fn reference_of(ack: i32, copies: usize, read: &[Seen]) -> Option<&Seen> {
             if refused_or_failed(&row.pg_state) {
                 return false;
             }
-            !enough || row.pg_state != "lagging"
+            shard || !enough || row.pg_state != "lagging"
         })
         .max_by_key(|row| (row.applied, row.applied_fence))
 }
@@ -345,8 +356,9 @@ impl Writer {
         } else {
             self.fence_read_set(&set, &copies).await?
         };
-        let reference = reference_of(set.ack, copies.len(), &read);
-        let (head, head_fence) = reference
+        let shard = crate::layout::is_shard_set(self.cluster.pool(), &set_id).await?;
+        let reference = reference_of(set.ack, copies.len(), &read, shard);
+        let (mut head, mut head_fence) = reference
             .map(|row| (row.applied, row.applied_fence))
             .unwrap_or((0, 0));
         let read_applied: HashMap<String, (i64, i64)> = read
@@ -400,18 +412,183 @@ impl Writer {
                 schema: Vec::new(),
             },
         );
-        let shard = crate::layout::is_shard_set(self.cluster.pool(), &set_id).await?;
+        // A copy at the chosen head is a live target again, even if the
+        // previous writer left it `lagging` after a lost reply (H4). Done
+        // before the fill so catch-up reads that copy, not a lower `in_sync`.
+        self.promote_at_head(&set_id, &read, head, head_fence).await;
+        self.quarantine_divergent_tips(&set_id, &read, head, head_fence)
+            .await;
+        let mut fill_failed = false;
         for row in &read {
             if row.applied >= head || refused_or_failed(&row.pg_state) {
                 continue;
             }
-            if shard && !self.prefix_of(&set, reference, row).await? {
-                // Divergent shard copies are repaired from the commit set (step 7).
-                continue;
+            if shard {
+                match self.prefix_of(&set, reference, row).await {
+                    // Repaired from the commit set (step 7), not from the log.
+                    Prefix::Divergent => continue,
+                    Prefix::ReferenceGone => {
+                        fill_failed = true;
+                        break;
+                    }
+                    Prefix::Yes => {}
+                }
             }
-            self.catch_up_copy(&set_id, &row.node).await?;
+            if let Err(err) = self.catch_up_copy(&set_id, &row.node).await {
+                if !shard {
+                    return Err(err);
+                }
+                // Whose failure is it? A live reference keeps its tip: the
+                // copy being filled is left `lagging` and the probe retries
+                // (N1). Only a reference that stopped answering abandons the
+                // tip: continue from the remaining copies and leave replay
+                // from `_layout_commit` to step 7.
+                let gone = match reference {
+                    Some(seen) => !self.answers(&set, seen).await,
+                    None => true,
+                };
+                if gone {
+                    fill_failed = true;
+                    break;
+                }
+            }
+        }
+        if fill_failed {
+            let chosen = reference.map(|row| row.node.as_str());
+            let fallback = read
+                .iter()
+                .filter(|row| {
+                    chosen != Some(row.node.as_str()) && !refused_or_failed(&row.pg_state)
+                })
+                .max_by_key(|row| (row.applied, row.applied_fence));
+            (head, head_fence) = fallback
+                .map(|row| (row.applied, row.applied_fence))
+                .unwrap_or((0, 0));
+            {
+                let mut sets = self.sets.lock().await;
+                if let Some(rt) = sets.get_mut(&set_id) {
+                    rt.head = head;
+                    rt.head_fence = head_fence;
+                }
+            }
+            if let Some(abandoned) = chosen {
+                self.restore_abandoned(&set_id, &read, head, head_fence, abandoned)
+                    .await;
+            }
+            self.promote_at_head(&set_id, &read, head, head_fence).await;
         }
         Ok(())
+    }
+
+    /// Copies in the read set that hold `(head, head_fence)` are `in_sync`
+    /// again. The fence must match: a copy at the head lsn with a different
+    /// fence holds a divergent tip and is quarantined instead (N3).
+    async fn promote_at_head(&self, set_id: &str, read: &[Seen], head: i64, head_fence: i64) {
+        let mut nodes = Vec::new();
+        {
+            let mut sets = self.sets.lock().await;
+            let Some(rt) = sets.get_mut(set_id) else {
+                return;
+            };
+            for row in read {
+                if (row.applied, row.applied_fence) != (head, head_fence)
+                    || refused_or_failed(&row.pg_state)
+                {
+                    continue;
+                }
+                let Some(copy) = rt.copies.get_mut(&row.node) else {
+                    continue;
+                };
+                if copy.state == "in_sync" {
+                    continue;
+                }
+                copy.state = "in_sync".to_string();
+                copy.behind_since = None;
+                nodes.push(row.node.clone());
+            }
+        }
+        for node in nodes {
+            let _ = store::set_copy_state(self.cluster.pool(), set_id, &node, "in_sync").await;
+        }
+    }
+
+    /// A read-set copy at the head lsn but under a different fence holds a
+    /// divergent tip. It is not a target and not a catch-up source: `failed`,
+    /// until step 6 (step 7 for a shard) repairs it (N3).
+    async fn quarantine_divergent_tips(&self, set_id: &str, read: &[Seen], head: i64, head_fence: i64) {
+        let mut nodes = Vec::new();
+        {
+            let mut sets = self.sets.lock().await;
+            let Some(rt) = sets.get_mut(set_id) else {
+                return;
+            };
+            for row in read {
+                if row.applied != head
+                    || row.applied_fence == head_fence
+                    || refused_or_failed(&row.pg_state)
+                {
+                    continue;
+                }
+                let Some(copy) = rt.copies.get_mut(&row.node) else {
+                    continue;
+                };
+                if copy.state == "failed" {
+                    continue;
+                }
+                copy.state = "failed".to_string();
+                nodes.push(row.node.clone());
+            }
+        }
+        for node in nodes {
+            let _ = store::set_copy_state(self.cluster.pool(), set_id, &node, "failed").await;
+        }
+    }
+
+    /// After a shard fallback, a copy that still holds the abandoned tip is
+    /// divergent with the history the new writer is about to write: `failed`,
+    /// so the probe and the readers leave it for step 7 instead of flapping
+    /// it `in_sync` on a no-op catch-up (N2). The dead reference that merely
+    /// ties the new head is `lagging`, not a write target.
+    async fn restore_abandoned(
+        &self,
+        set_id: &str,
+        read: &[Seen],
+        head: i64,
+        head_fence: i64,
+        abandoned: &str,
+    ) {
+        let mut nodes = Vec::new();
+        {
+            let mut sets = self.sets.lock().await;
+            let Some(rt) = sets.get_mut(set_id) else {
+                return;
+            };
+            for row in read {
+                if refused_or_failed(&row.pg_state) {
+                    continue;
+                }
+                let divergent = row.applied > head
+                    || (row.applied == head && row.applied_fence != head_fence);
+                let state = if divergent {
+                    "failed"
+                } else if row.node == abandoned && row.applied == head {
+                    "lagging"
+                } else {
+                    continue;
+                };
+                let Some(copy) = rt.copies.get_mut(&row.node) else {
+                    continue;
+                };
+                if copy.state == state {
+                    continue;
+                }
+                copy.state = state.to_string();
+                nodes.push((row.node.clone(), state));
+            }
+        }
+        for (node, state) in nodes {
+            let _ = store::set_copy_state(self.cluster.pool(), set_id, &node, state).await;
+        }
     }
 
     /// Answers, then the fence write, then a re-read. A copy whose `applied_lsn`
@@ -539,25 +716,35 @@ impl Writer {
     }
 
     /// A shard copy is only behind when the reference's log at its tip carries
-    /// the same fence. A different fence there is divergence (step 7).
-    async fn prefix_of(
-        &self,
-        set: &SetRow,
-        reference: Option<&Seen>,
-        behind: &Seen,
-    ) -> anyhow::Result<bool> {
+    /// the same fence. A different fence there is divergence (step 7). A
+    /// reference that cannot be read is not "not a prefix": the claim falls
+    /// back instead of keeping a head it cannot serve (recover-5 N4).
+    async fn prefix_of(&self, set: &SetRow, reference: Option<&Seen>, behind: &Seen) -> Prefix {
         if behind.applied == 0 {
-            return Ok(true);
+            return Prefix::Yes;
         }
         let Some(reference) = reference else {
-            return Ok(false);
+            return Prefix::ReferenceGone;
         };
         let Ok(conn) = self.cluster.conn(&reference.node, &reference.url).await else {
-            return Ok(false);
+            return Prefix::ReferenceGone;
         };
-        let fence =
-            crate::link::log_fence(&conn, &set.namespace, &set.database, behind.applied).await?;
-        Ok(fence == Some(behind.applied_fence))
+        match crate::link::log_fence(&conn, &set.namespace, &set.database, behind.applied).await {
+            Ok(fence) if fence == Some(behind.applied_fence) => Prefix::Yes,
+            Ok(_) => Prefix::Divergent,
+            Err(_) => Prefix::ReferenceGone,
+        }
+    }
+
+    /// One state read on the reference after a failed shard fill. The
+    /// reference going quiet is what abandons its tip; when it still answers,
+    /// the copy being filled was the problem and the head stays (recover-5 N1).
+    async fn answers(&self, set: &SetRow, row: &Seen) -> bool {
+        let Ok(conn) = self.cluster.conn(&row.node, &row.url).await else {
+            return false;
+        };
+        state_answer(crate::link::repl_state_row(&conn, &set.namespace, &set.database).await)
+            .is_some()
     }
 
     pub(crate) async fn head(&self, set_id: &str) -> i64 {
@@ -2518,8 +2705,50 @@ mod tests {
                 row: true,
             },
         ];
-        assert_eq!(reference_of(1, 2, &read).unwrap().node, "a");
-        assert_eq!(reference_of(2, 2, &read).unwrap().node, "a");
+        assert_eq!(reference_of(1, 2, &read, false).unwrap().node, "a");
+        assert_eq!(reference_of(2, 2, &read, false).unwrap().node, "a");
+        assert_eq!(
+            reference_of(1, 2, &read, true).unwrap().node,
+            "b",
+            "a shard keeps the higher tip even when Postgres says lagging"
+        );
+        let behind = vec![
+            read[0].clone(),
+            Seen {
+                applied: 3,
+                ..read[1].clone()
+            },
+        ];
+        assert_eq!(
+            reference_of(1, 2, &behind, true).unwrap().node,
+            "a",
+            "a lagging copy that is actually behind still loses"
+        );
+        let refused = vec![
+            read[0].clone(),
+            Seen {
+                pg_state: "refused".into(),
+                ..read[1].clone()
+            },
+        ];
+        assert_eq!(reference_of(1, 2, &refused, true).unwrap().node, "a");
+        let tie = vec![
+            Seen {
+                applied: 9,
+                applied_fence: 1,
+                ..read[0].clone()
+            },
+            Seen {
+                applied: 9,
+                applied_fence: 2,
+                ..read[1].clone()
+            },
+        ];
+        assert_eq!(
+            reference_of(1, 2, &tie, true).unwrap().node,
+            "b",
+            "at the same lsn the higher fence wins"
+        );
     }
 
     #[test]

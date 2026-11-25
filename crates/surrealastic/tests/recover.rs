@@ -152,7 +152,11 @@ struct Stopped(String);
 
 impl Stopped {
     fn search_1() -> Self {
-        let id = service_id("surreal-search-1");
+        Self::stop("surreal-search-1")
+    }
+
+    fn stop(service: &str) -> Self {
+        let id = service_id(service);
         let out = docker(&["stop", "-t", "1", &id]);
         assert!(
             out.status.success(),
@@ -1822,5 +1826,98 @@ async fn takeover() {
     assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
     assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4]);
     assert_eq!(next.write(&set_id, doc(5), "t").await.unwrap(), 5);
+    drop_set(&cluster, &database).await;
+}
+
+/// `ack` 2. Both copies hold the same tip, but Postgres still calls :28732
+/// `lagging`. The claim puts :28732 back in the live stream. :28731 then
+/// drops the next write, and that write still commits on :28732 (H4).
+#[tokio::test]
+async fn copy_at_the_head_is_a_live_target() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    assert_eq!(applied(&cluster, A, &database).await, 3);
+    assert_eq!(applied(&cluster, B, &database).await, 3);
+    cluster
+        .upsert_copy(&set_id, B.0, "lagging")
+        .await
+        .unwrap();
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    let next = std::sync::Arc::new(cluster.claim(&set_id, "w2").await.unwrap().unwrap());
+    assert_eq!(
+        state(&cluster, &set_id, B.0).await,
+        "in_sync",
+        "a copy at the head stayed lagging"
+    );
+    assert_eq!(applied(&cluster, B, &database).await, 3);
+    cluster.set_fault(&set_id, A.0, Some(Fault::DropConnection));
+    let write = spawn_write(&next, &set_id, 4);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !log_of(&cluster, B, &database).await.contains(&4) {
+        assert!(
+            Instant::now() < deadline,
+            "the write was not sent to :28732 (state {})",
+            state(&cluster, &set_id, B.0).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cluster.set_fault(&set_id, A.0, None);
+    assert_eq!(write.await.unwrap().unwrap(), 4);
+    drop_set(&cluster, &database).await;
+}
+
+/// Same lsn, different fence: :28732 holds a divergent tip. The claim must
+/// not promote it or use it as a catch-up source — it is `failed` until
+/// repair (N3). The next write goes only to the copy with the valid tip.
+#[tokio::test]
+async fn a_divergent_tip_is_quarantined() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 4).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    // Rewrite history at the tip of :28732: same lsn 4, a lower fence.
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:4 SET fence = 0; UPDATE _repl:state SET applied_fence = 0;",
+    )
+    .await
+    .unwrap();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    assert_eq!(
+        state(&cluster, &set_id, B.0).await,
+        "failed",
+        "a divergent tip was not quarantined"
+    );
+    assert_eq!(
+        state(&cluster, &set_id, A.0).await,
+        "in_sync",
+        ":28731 holds the valid tip"
+    );
+    assert_eq!(next.write(&set_id, doc(5), "t").await.unwrap(), 5);
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        log_of(&cluster, B, &database).await,
+        vec![1, 2, 3, 4],
+        ":28732 received an entry while quarantined"
+    );
     drop_set(&cluster, &database).await;
 }

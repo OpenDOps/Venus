@@ -233,6 +233,37 @@ fn pause(services: &[&str]) -> Paused {
     Paused(ids)
 }
 
+/// `docker kill` for the life of the value, `docker start` on drop or on ask.
+struct Killed(String);
+
+impl Killed {
+    fn search_1() -> Self {
+        let id = service_id("surreal-search-1");
+        let out = docker(&["kill", &id]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Self(id)
+    }
+
+    fn start(&self) {
+        let out = docker(&["start", &self.0]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = docker(&["start", &self.0]);
+    }
+}
+
 fn wait_port(port: u16) {
     for _ in 0..60 {
         let out = Command::new("curl")
@@ -963,6 +994,343 @@ async fn catch_up_failure_backs_off() {
     assert!(
         !layout.in_backoff(&set, "n28732").await,
         "success did not clear backoff"
+    );
+    finish(&cluster, &scratch).await;
+}
+
+/// Shard, `ack` 1. :28732 holds one entry :28731 does not, and Postgres calls
+/// :28732 `lagging` while :28731 is `in_sync`. The claim's head is :28732's
+/// tip, :28731 receives that entry, and the next write is sent to :28732 (H3, H4).
+#[tokio::test]
+async fn lagging_ahead_shard_is_the_reference() {
+    let _guard = gate().await;
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, slow)
+        .await
+        .expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .expect("both copies");
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    until("both copies hold the first entry", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let a = logs(&cluster, "n28731", &database).await;
+            !a.is_empty() && a == logs(&cluster, "n28732", &database).await
+        }
+    })
+    .await;
+    let behind = logs(&cluster, "n28731", &database).await;
+    cluster.set_fault(&set, "n28731", Some(Fault::DropConnection));
+    layout
+        .write(Body::new(), vec![row_item(1, "b")])
+        .await
+        .expect("ack on :28732");
+    until(":28732 is ahead and :28731 is lagging", || {
+        let cluster = &cluster;
+        let set = set.clone();
+        let database = database.clone();
+        let behind = behind.clone();
+        async move {
+            let a = logs(&cluster, "n28731", &database).await;
+            let b = logs(&cluster, "n28732", &database).await;
+            let lagging = cluster.copies(&set).await.map(|copies| {
+                copies
+                    .iter()
+                    .any(|copy| copy.node_id == "n28731" && copy.state == "lagging")
+            });
+            lagging.unwrap_or(false) && a == behind && b.len() > behind.len()
+        }
+    })
+    .await;
+    let ahead = logs(&cluster, "n28732", &database).await;
+    cluster.set_fault(&set, "n28731", None);
+    cluster
+        .upsert_copy(&set, "n28732", "lagging")
+        .await
+        .unwrap();
+    cluster
+        .upsert_copy(&set, "n28731", "in_sync")
+        .await
+        .unwrap();
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("claim");
+    assert_eq!(
+        logs(&cluster, "n28731", &database).await,
+        ahead,
+        ":28731 did not receive :28732's tip"
+    );
+    assert_eq!(logs(&cluster, "n28732", &database).await, ahead);
+    let copies = cluster.copies(&set).await.unwrap();
+    let ahead_copy = copies
+        .iter()
+        .find(|copy| copy.node_id == "n28732")
+        .unwrap();
+    assert_eq!(
+        ahead_copy.state, "in_sync",
+        ":28732 was left lagging after it was the reference"
+    );
+    layout
+        .write(Body::new(), vec![row_item(2, "c")])
+        .await
+        .expect("next write");
+    until("the next write reaches :28732", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        let ahead = ahead.clone();
+        async move { logs(&cluster, "n28732", &database).await.len() > ahead.len() }
+    })
+    .await;
+    finish(&cluster, &scratch).await;
+}
+
+/// One shard entry only on :28732, which Postgres then calls `lagging`;
+/// :28731 is one behind and `in_sync`. Returns the layout (still holding the
+/// lease), the shard set id, its database, and :28732's log.
+async fn lagging_ahead_shard(
+    cluster: &Cluster,
+) -> (Layout, Scratch, String, String, Vec<i64>) {
+    let (layout, scratch) = scratch(cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .expect("both copies");
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    until("both copies hold the first entry", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let a = logs(cluster, "n28731", &database).await;
+            !a.is_empty() && a == logs(cluster, "n28732", &database).await
+        }
+    })
+    .await;
+    let behind = logs(&cluster, "n28731", &database).await;
+    cluster.set_fault(&set, "n28731", Some(Fault::DropConnection));
+    layout
+        .write(Body::new(), vec![row_item(1, "b")])
+        .await
+        .expect("ack on :28732");
+    until(":28732 is ahead and :28731 is lagging", || {
+        let cluster = &cluster;
+        let set = set.clone();
+        let database = database.clone();
+        let behind = behind.clone();
+        async move {
+            let a = logs(cluster, "n28731", &database).await;
+            let b = logs(cluster, "n28732", &database).await;
+            let lagging = cluster.copies(&set).await.map(|copies| {
+                copies
+                    .iter()
+                    .any(|copy| copy.node_id == "n28731" && copy.state == "lagging")
+            });
+            lagging.unwrap_or(false) && a == behind && b.len() > behind.len()
+        }
+    })
+    .await;
+    let ahead = logs(&cluster, "n28732", &database).await;
+    cluster.set_fault(&set, "n28731", None);
+    cluster
+        .upsert_copy(&set, "n28732", "lagging")
+        .await
+        .unwrap();
+    cluster
+        .upsert_copy(&set, "n28731", "in_sync")
+        .await
+        .unwrap();
+    (layout, scratch, set, database, ahead)
+}
+
+/// The behind copy drops the fill, but the lagging-ahead reference still
+/// answers. The claim keeps its tip: no downgrade, :28732 stays the live
+/// target, and :28731 is filled once it answers again (N1).
+#[tokio::test]
+async fn a_failed_fill_keeps_an_answering_reference() {
+    let _guard = gate().await;
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, slow)
+        .await
+        .expect("cluster");
+    let (layout, scratch, set, database, ahead) = lagging_ahead_shard(&cluster).await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    cluster.set_fault(&set, "n28731", Some(Fault::DropConnection));
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("claim");
+    let copies = cluster.copies(&set).await.unwrap();
+    let state_of = |node: &str| {
+        copies
+            .iter()
+            .find(|copy| copy.node_id == node)
+            .unwrap()
+            .state
+            .clone()
+    };
+    assert_eq!(
+        state_of("n28732"),
+        "in_sync",
+        "an answering reference was demoted"
+    );
+    assert_eq!(state_of("n28731"), "lagging");
+    assert_eq!(
+        logs(&cluster, "n28732", &database).await,
+        ahead,
+        "the reference tip moved"
+    );
+    layout
+        .write(Body::new(), vec![row_item(2, "c")])
+        .await
+        .expect("next write");
+    until("the next write lands on :28732 at the kept head", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        let ahead = ahead.clone();
+        async move { logs(&cluster, "n28732", &database).await.len() > ahead.len() }
+    })
+    .await;
+    cluster.set_fault(&set, "n28731", None);
+    layout.catch_up(&set).await.expect("catch up :28731");
+    assert_eq!(
+        logs(&cluster, "n28731", &database).await,
+        logs(&cluster, "n28732", &database).await,
+        ":28731 was not filled once it answered again"
+    );
+    finish(&cluster, &scratch).await;
+}
+
+/// The lagging-ahead reference goes quiet during the claim's fill. The claim
+/// does not keep its tip: the head is :28731's, :28732 is `failed` (left for
+/// step 7, not flapped back `in_sync` by the probe), and the next write is
+/// :28731's next lsn under the new fence (N2, N4).
+#[tokio::test]
+async fn a_gone_reference_abandons_the_tip() {
+    let _guard = gate().await;
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, slow)
+        .await
+        .expect("cluster");
+    let (layout, scratch, set, database, ahead) = lagging_ahead_shard(&cluster).await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    cluster.set_fault(&set, "n28731", Some(Fault::DropConnectionSlowOnce));
+    let claim = {
+        let cluster = cluster.clone();
+        let set = set.clone();
+        tokio::spawn(async move { cluster.claim(&set, "next").await })
+    };
+    // The claim promotes :28732 only after the fence phase chose its tip.
+    // Once Postgres shows it `in_sync`, the fill is next: kill :28732 so the
+    // fill fails and the reference is gone, and drop the cached connection
+    // so the claim's reads fail fast instead of hanging on a dead socket.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let promoted = cluster
+            .copies(&set)
+            .await
+            .map(|copies| {
+                copies
+                    .iter()
+                    .any(|copy| copy.node_id == "n28732" && copy.state == "in_sync")
+            })
+            .unwrap_or(false);
+        if promoted {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the claim never promoted :28732"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let killed = Killed::search_1();
+    cluster.disconnect("n28732").await;
+    let next = claim
+        .await
+        .unwrap()
+        .expect("claim")
+        .expect("lease");
+    // The slow fault may be unconsumed if the source read failed first.
+    cluster.set_fault(&set, "n28731", None);
+    let copies = cluster.copies(&set).await.unwrap();
+    let state_of = |node: &str| {
+        copies
+            .iter()
+            .find(|copy| copy.node_id == node)
+            .unwrap()
+            .state
+            .clone()
+    };
+    assert_eq!(
+        state_of("n28732"),
+        "failed",
+        "the abandoned tip was not quarantined"
+    );
+    assert_eq!(state_of("n28731"), "in_sync");
+    let sent = cluster.sends_to(&set, "n28732");
+    assert_eq!(
+        next.write(&set, Body::new().upsert("row:9", serde_json::json!({ "n": 9 })), "t")
+            .await
+            .unwrap(),
+        2,
+        "the head stayed on the dead reference"
+    );
+    assert_eq!(
+        cluster.sends_to(&set, "n28732"),
+        sent,
+        "a quarantined copy got a send"
+    );
+    killed.start();
+    wait_port(28732);
+    cluster.disconnect("n28732").await;
+    let old_fence: i64 = q(
+        &cluster,
+        "n28732",
+        &database,
+        "SELECT VALUE fence FROM ONLY _repl_log:2;",
+    )
+    .await
+    .trim()
+    .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
+    .parse()
+    .unwrap_or(0);
+    assert_eq!(old_fence, 1, ":28732's abandoned entry was touched");
+    let new_fence: i64 = q(
+        &cluster,
+        "n28731",
+        &database,
+        "SELECT VALUE fence FROM ONLY _repl_log:2;",
+    )
+    .await
+    .trim()
+    .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
+    .parse()
+    .unwrap_or(0);
+    assert_eq!(new_fence, 2, ":28731 did not write the entry under the new fence");
+    assert_eq!(
+        logs(&cluster, "n28732", &database).await,
+        ahead,
+        ":28732's log changed while quarantined"
     );
     finish(&cluster, &scratch).await;
 }

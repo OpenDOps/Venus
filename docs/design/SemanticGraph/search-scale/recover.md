@@ -22,7 +22,7 @@ Mark **status** here and on the step together. Steps 1 (2026-11-11), 2, 3, 4 (20
 | [4](#4-hole) | `hole` | done | An `lsn` nobody committed, sitting under a newer `lsn`, becomes an empty log row tagged `hole`. | Hole |
 | [5](#5-takeover) | `takeover` | done | A new writer stores the fence before it chooses a reference or appends, then fills the other copy. | Fence first, Takeover |
 | [6](#6-divergence) | `divergence` | pending | A divergent copy of a set that is not a shard is snapshotted from the reference. A `refused` copy is checked (version, schema) and rebuilt. | Divergent, Rejected body, Schema drift, Rejected after rebuild |
-| [7](#7-shard-repair) | `shard-repair` | pending | A divergent, `refused`, or missing shard copy is refilled from the commit set. A new writer applies the queued commits in order. | Shard divergent, Shard refused, Rebuild, Queued takeover |
+| [7](#7-shard-repair) | `shard-repair` | pending | A divergent, `refused`, or missing shard copy is refilled from the commit set. A new writer applies the queued commits in order. An acked shard entry whose only copy is gone is replayed from the commit set, not by rolling `applied_lsn` back. | Shard divergent, Shard refused, Rebuild, Queued takeover, Acked copy gone, No catch-up source |
 | [8](#8-retention) | `retention` | pending | Trim what every copy has applied, and anything past the retain limits. A shard behind that log is refilled. | Retention, Retention cap, Refill after trim |
 
 ## Steps
@@ -237,7 +237,7 @@ UPDATE _repl:state SET fence = $fence WHERE applied_lsn = $seen AND fence < $fen
 
 Zero rows means the row moved, so read it again. Continue only when each of those copies has the new fence and `applied_lsn` is unchanged since the fence write.
 
-On a set that is not a layout shard, the highest `(applied_lsn, applied_fence)` in that stable read set is the reference. Propagate its last entry to the other copies before any new `lsn`. A `lagging` copy is not the reference while enough others answer. A copy behind the reference is caught up from the reference's `_repl_log`.
+On a set that is not a layout shard, the highest `(applied_lsn, applied_fence)` in that stable read set is the reference. Propagate its last entry to the other copies before any new `lsn`. A `lagging` copy is not the reference while enough others answer. On a shard it is: the higher tip is valid history even when Postgres still says `lagging`. A copy behind the reference is caught up from the reference's `_repl_log`. A copy that already holds that head is a live target again.
 
 On a layout shard, a copy that is only behind another copy is caught up from that copy's `_repl_log`. Every shard entry follows an acked commit, so the higher copy's history is valid. Divergent shard copies are step [7](#7-shard-repair).
 
@@ -249,16 +249,16 @@ Claim runs this inside `load_set` (`writer.rs`), so the fence is stored and any 
 
 - **Read set.** `ack > 1` waits until `copies − ack + 1` copies answer. `ack` 1 reads every reachable copy (a live write may have committed on only one); a copy that misses one pass is retried, and is left out only after two failures once another copy has answered. A down copy does not block the claim. A database that does not exist yet reads as position 0 and has no row to fence; `Layout::open` still claims before `ensure` creates `_repl:state`. Live writes still return on one commit.
 - **Fence first.** Each answered copy gets `UPDATE _repl:state SET fence = $fence WHERE applied_lsn = $seen AND fence < $fence` (`link::advance_fence`). Zero rows, or a re-read whose `applied_lsn` or `fence` does not match, reads that copy again. A fence already higher than this writer's stops the claim. The reference is chosen only from that stable read.
-- **Reference.** Highest `(applied_lsn, applied_fence)`. A `lagging` copy is left out while enough copies that are not `lagging`, `refused`, or `failed` answered. `refused` and `failed` never win.
-- **Fill.** Each read-set copy behind that head is caught up from the reference's `_repl_log` before `load_set` returns. Catch-up already sends the entry's own fence and checks the new writer fence.
+- **Reference.** Highest `(applied_lsn, applied_fence)`. On a set that is not a shard, a `lagging` copy is left out while enough copies that are not `lagging`, `refused`, or `failed` answered. On a shard that copy is included: `lagging` is not "lower lsn", and a lagging copy that is actually behind still loses. `refused` and `failed` never win. A copy in the read set that holds the chosen head — the lsn **and** the fence — is `in_sync` again in memory and in `repl_copy`; a copy at the head lsn with a different fence is divergent and is marked `failed`, so it is neither a write target nor a catch-up source.
+- **Fill.** Each read-set copy behind that head is caught up from the reference's `_repl_log` before `load_set` returns. The head copies are marked `in_sync` first, so the fill reads the reference. Catch-up already sends the entry's own fence and checks the new writer fence. A shard fill that fails while the reference still answers keeps the head; the copy stays `lagging` for the probe. Only a reference that stopped answering moves the head to the highest remaining copy; a copy that still holds the abandoned tip is `failed` and left for step 7, and a dead reference that merely ties the new head is `lagging`, not a write target.
 - **Shard.** `layout::is_shard_set` matches the set id against `layout_db`. A shard copy is filled only when it is a prefix: its tip is 0, or the reference's `_repl_log` row at that lsn carries the same fence. A different fence is divergence and is left for step 7.
 
-Tests in `tests/recover.rs`: `fence_first`, `takeover`, `ack_1_claim_reads_every_reachable_copy`. `read_set_is_a_quorum_and_skips_a_lagging_reference` covers the read-set size and the lagging reference. `cargo test -p surrealastic --test recover --features fault` is 32 passed, including both scenarios.
+Tests in `tests/recover.rs`: `fence_first`, `takeover`, `ack_1_claim_reads_every_reachable_copy`, `copy_at_the_head_is_a_live_target`, `a_divergent_tip_is_quarantined`. `read_set_is_a_quorum_and_skips_a_lagging_reference` covers the read-set size, the non-shard lagging exclusion, and the shard exception. `tests/layout_live.rs` `lagging_ahead_shard_is_the_reference` covers a lagging shard tip, `a_failed_fill_keeps_an_answering_reference` a failed fill with a live reference, and `a_gone_reference_abandons_the_tip` the fallback with the abandoned tip quarantined.
 
 #### Do not
 
 - Append a data entry before the new fence is stored on the read set.
-- Pick a lagging copy as the reference while enough others answer.
+- Pick a lagging copy as the reference of a set that is not a shard, while enough others answer. On a shard the higher tip is the reference even when Postgres says `lagging`.
 - Catch a divergent shard copy up from its other copy's `_repl_log` (step [7](#7-shard-repair)).
 
 #### Test scenarios
@@ -317,7 +317,9 @@ A `refused` copy (step [3](#3-occupied-lsn)) is repaired in order ([scale.md —
 
 A search shard does not repair from another shard. A divergent shard copy is emptied and refilled from `_layout_item` and `_layout_commit`. Its other copy's `_repl_log` is not read. The writer continues from the copy that can still ack. A copy that is only behind is caught up (step [5](#5-takeover)), not refilled. A shard with no copy left is refilled from `_layout_item` by step 5's refill. The owner is not called.
 
-On takeover, the new writer reads each shard's `_layout:cursor` and applies `_layout_commit` after it, in order. A delete is in that list. Step 5 of the plan already rebuilds the queue this way on start; this step makes it part of takeover. A commit set with no copy left calls `rebuild(set)`. What the Venus hook restores is [step 14](./plan.md#14-step-backup).
+Shards ack on 1, so an acked shard entry may exist on only one copy. If that copy does not answer (the host is gone), the claim's read set is the remaining copy and the head is that copy's `applied_lsn`. Catch-up does not read the missing copy. The writer does not write a lower `applied_lsn` onto any copy, and it does not invent the missing `_repl_log` row. It applies `_layout_commit` after that copy's `_layout:cursor`, the same ordered replay as queued takeover. The commit set already holds the item. A plain or graph set has no second source: an acked write that lived only on the missing copy is gone; `lost` is not called for a host that never answers.
+
+On takeover, the new writer reads each shard's `_layout:cursor` and applies `_layout_commit` after it, in order. A delete is in that list. Step 5 of the plan already rebuilds the queue this way on start; this step makes it part of takeover. The same replay covers a remaining shard copy whose cursor is behind the commit head because the copy that acked the shard entry is gone. A same-process writer whose catch-up has no source (the copy that acked is gone) rederives the head from reachable copies, then this replay — it does not roll `applied_lsn` back and does not invent a `_repl_log` row. A commit set with no copy left calls `rebuild(set)`. What the Venus hook restores is [step 14](./plan.md#14-step-backup).
 
 A `refused` shard copy is repaired the same way as in step [6](#6-divergence), except that its data step empties it and refills it from `_layout_item` and `_layout_commit`, never from its other copy. Shards ack on 1, so the write already returned; only the copy is repaired.
 
@@ -327,6 +329,9 @@ A `refused` shard copy is repaired the same way as in step [6](#6-divergence), e
 - Refill a shard copy that is only behind.
 - Call the owner for a shard refill.
 - Apply queued commits out of commit order.
+- Write a lower `applied_lsn` onto a copy that still holds a higher tip.
+- Catch a remaining copy up from a copy that did not answer.
+- Call `lost` for a host that never answers.
 
 #### Test scenarios
 
@@ -336,6 +341,8 @@ A `refused` shard copy is repaired the same way as in step [6](#6-divergence), e
 | Shard refused | The shard 1 copy on :28732 fails a body once. The write acks on :28731. The :28732 copy is `refused`, then emptied and refilled from the commit set, and ends with the same rows and cursor as :28731. Its other copy's `_repl_log` is not read, and :28731 is never rolled back. |
 | Rebuild | Wipe every copy of a two-copy scratch commit set. A recording owner receives `rebuild(set)` once. No shard is read. |
 | Queued takeover | Pause both search nodes, write two commits, stop the writer. A second process claims the lease. When the nodes resume, it applies both commits to every shard in order from its cursor. |
+| Acked copy gone | Shard, `ack` 1. Commit an entry on :28732 only, then stop that node so it never answers. Take over. Head is :28731's tip. :28731 is brought forward from `_layout_commit` after its cursor, not by catching up from :28732. No copy's `applied_lsn` is written backwards. The owner hook is not called. |
+| No catch-up source | Shard, `ack` 1, same writer. Commit an entry on :28732 only so the write returns. Stop :28732. Catch-up of :28731 has no source. The writer rederives the head from :28731, does not write `applied_lsn` backwards, and applies `_layout_commit` after :28731's cursor (queued apply / refill tail). :28731 ends with that commit's body and cursor. The owner hook is not called. |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault`
 
