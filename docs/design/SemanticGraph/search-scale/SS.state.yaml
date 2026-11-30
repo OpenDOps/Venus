@@ -132,9 +132,9 @@ steps:
       - name: Heading keys
         status: pass
         evidence: "2026-11-01 cargo test -p venus-graph --test query — two headings, missing heading, empty title, one heading. Profile graph."
-  step-recover: # 10
+  step-recover: # 10 — done 2026-11-30; needs a reaudit before step 11
     n: 10
-    state: pending
+    state: done
     breakpoint: human
     pr: null
   step-monitor: # 11

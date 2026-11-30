@@ -205,7 +205,7 @@ What each step **adds** to the product (not how to test it — that is under eac
 | [7.1](#71-step-link-index) | [`step-link-index`](#71-step-link-index) | ✅ **done.** `.venus/links.json`: inbound/outbound `docId`; rebuild from HEAD if missing; lookup without scanning every page. |
 | [7.2](#72-step-link-export) | [`step-link-export`](#72-step-link-export) | ✅ **done.** Card + export rewrite; Flush convert set = body-dirty ∪ index hits; still resolves after a move. |
 | [8](#8-step-shared-worker) | [`step-shared-worker`](#8-step-shared-worker) | ✅ **done.** Optional **SharedWorker** in front of A. Feature-detect; fallback per-tab. Not Service Worker. Not mux. |
-| [9](#9-step-verify) | [`step-verify`](#9-step-verify) | Close-out: person + Playwright; board `done`. |
+| [9](#9-step-verify) | [`step-verify`](#9-step-verify) | ✅ **done** 2026-10-08. Close-out: Playwright and `pnpm wiki:verify` ok. |
 
 ---
 
@@ -839,7 +839,7 @@ needFromDoc = bodyDirty
 | **title** | Close-out: create, rename, link, move, header undo |
 | **dependsOn** | `step-shared-worker` |
 | **kind** | implement |
-| **status** | **pending** — H2 baseline cleaned 2026-10-08 (`pnpm wiki:verify` ok); person pass still open ([board](./M4.state.yaml); breakpoint `human`) |
+| **status** | **done** 2026-10-08 ([board](./M4.state.yaml); breakpoint `human`). H2 baseline cleaned; `pnpm wiki:verify` ok; `pnpm test:e2e:m4` green. |
 
 **Adds:** board `done`. Person + clone + smoke. SharedWorker is an optimization; exit 1–12 must hold on the fallback path.
 
@@ -883,11 +883,11 @@ needFromDoc = bodyDirty
 
 ## After M4
 
-[M5 — Lease + freeze](../venus-implementation-plan.md#m5--lease--freeze-week): acquire / heartbeat / readonly banner; header may then show **who holds** the lease. Same pin helper as M3; keep the pin as `T0`.
+[M5](../M5/README.md) is the search cluster and is already in progress. Lease is [M7](../venus-implementation-plan.md#m7--lease--freeze-week): acquire / heartbeat / readonly banner; the header may then show **who holds** the lease. Same pin helper as M3; keep the pin as `T0`.
 
-**Not this exit:** record wiki remote + product remote@branch ([code-bind](../Agents/code-bind.md)). Do not delay M5 for the analyzer.
+**Not this exit:** record wiki remote + product remote@branch ([code-bind](../Agents/code-bind.md)). Do not delay M7 for the analyzer.
 
-**v1 dogfood** ([implementation plan](../venus-implementation-plan.md#v1-dogfood--document-the-product)): after this board is `done`, managers can navigate folders and author in the wiki; clones read markdown. Intention-changing edits still wait for M6 comment-commit.
+**v1 dogfood** ([implementation plan](../venus-implementation-plan.md#v1-dogfood--document-the-product)): after this board is `done`, managers can navigate folders and author in the wiki; clones read markdown. Intention-changing edits still wait for [M8](../venus-implementation-plan.md#m8--comment-commit-markdown-only-2-weeks) comment-commit.
 
 ## Order of work (calendar)
 

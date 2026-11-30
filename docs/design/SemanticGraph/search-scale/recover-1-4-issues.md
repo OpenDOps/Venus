@@ -160,7 +160,7 @@ sequenceDiagram
 
 1. The hole has to land before 5 can, but the caller of 4 does not need to wait for it. Queue the hole, then return the rejection to the caller at once.
 2. A background task owns landing the hole, as `settle_short` does for a short entry. It sends to all copies concurrently and resends each probe interval.
-3. When the copies left cannot reach `ack` (B is `refused`), the hole waits for the repair, as an occupied lsn does ([step 6](./recover.md#6-divergence)). Successor 5 is short behind it, which is correct.
+3. When the copies left cannot reach `ack` (B is `refused`), the hole waits for the repair, as an occupied lsn does ([step 7](./recover.md#7-divergence)). Successor 5 is short behind it, which is correct.
 4. Test: `ack` 2 with B refused, then two overlapping writes whose older body A rejects. The older call returns its error within 1 s.
 
 **Actual:** `queue_hole` inserts the lsn into `occupied`, spawns `land_hole`, and returns. `land_hole` sends to all eligible copies at once and resends each probe interval until `ack` copies hold it; a refused copy leaves it waiting for repair. The failed write returns its rejection immediately. `Unsettle` moves to the hole task so successors stay short. Test: `hole_caller_returns_while_a_copy_is_refused`.
@@ -235,7 +235,7 @@ sequenceDiagram
 
 **Where:** `Inner::apply_group`, `Inner::fan_out`, and `Inner::apply_queued` in `layout.rs`.
 
-**Example.** Shard 1's write is short behind a hole (step 4). It is correct for that write to wait. But `fan_out` and `apply_queued` hold the layout's `apply` mutex for the whole time, so the pump cannot apply a queued commit to shard 0. Another `Layout::write` waits at `apply` as well. With `ack` 2 on the commit set and a refused copy, a commit-set write waits for [step 6](./recover.md#6-divergence)'s repair while holding nothing, but the next `Layout::write` still serializes behind it.
+**Example.** Shard 1's write is short behind a hole (step 4). It is correct for that write to wait. But `fan_out` and `apply_queued` hold the layout's `apply` mutex for the whole time, so the pump cannot apply a queued commit to shard 0. Another `Layout::write` waits at `apply` as well. With `ack` 2 on the commit set and a refused copy, a commit-set write waits for [step 7](./recover.md#7-divergence)'s repair while holding nothing, but the next `Layout::write` still serializes behind it.
 
 **Data flow.** `Layout::write` → `apply.lock()` → `fan_out` → per shard `apply_in_order` → `apply_group` → `writer.write(shard set)` → short → `settle_short` waits for the hole → `apply` stays held → the pump's `apply_queued` blocks on `apply` for every shard.
 
@@ -434,7 +434,7 @@ With the default `REPL_PROBE_MS` of 1 s, one dead node or one long catch-up dela
 
 **Where:** `LaneCopy::catch_up`.
 
-**Example.** The job is created with `source_applied` = 40, from the writer's memory. The target needs entry 41. The source has since applied 41, but its log row for 41 has been trimmed ([step 8](./recover.md#8-retention)). The read returns nothing. Because `from` (41) > `source_applied` (40), the job treats 41 as in flight, waits 8 s, and fails instead of snapshotting at once.
+**Example.** The job is created with `source_applied` = 40, from the writer's memory. The target needs entry 41. The source has since applied 41, but its log row for 41 has been trimmed ([step 9](./recover.md#9-retention)). The read returns nothing. Because `from` (41) > `source_applied` (40), the job treats 41 as in flight, waits 8 s, and fails instead of snapshotting at once.
 
 **Fix.** When a read returns nothing, read the source's `_repl:state` (one row) and use that for the decision: if the source has applied `from`, snapshot; otherwise wait.
 

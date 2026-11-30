@@ -11,6 +11,7 @@ Contract of *what* is linked (heading binds, edge types, clocks, pack): [LifeInd
 | [connect.md](./connect.md) | Direct references between pages, then background semantic binds |
 | [store.md](./store.md) | SurrealDB graph schema, clocks, Compose |
 | [scale.md](./scale.md) | Graph store vs search projection. **Surrealastic** replicates each database and places integer keys across shards. Venus writes once per job. |
+| [locate.md](./locate.md) | Search. A small model points at the heading whose blocks bear on the question. The graph builds the context. A heavy model answers. Indexing is [board 6](./semantic/README.md). |
 
 ## Boards
 
@@ -22,8 +23,8 @@ Each board has its own design (`README.md`) and step-by-step plan (`plan.md`). T
 | 2 | [extraction](./extraction/README.md) ([plan](./extraction/plan.md)) | [M6](../M6/plan.md) | Pages, headings, mentions, and `links_to` inside a page and across pages. |
 | 3 | [graph-view](./graph-view/README.md) ([plan](./graph-view/plan.md)) | [M6](../M6/plan.md) | Sigma.js WebGL view of that graph. |
 | 4 | [tantivy](./tantivy/README.md) ([plan](./tantivy/plan.md)) | Optional, no milestone yet | Tantivy replaces SurrealDB `SEARCH` on the search shards. |
-| 5 | [vectors](./vectors/README.md) ([plan](./vectors/plan.md)) | [M6](../M6/plan.md) | One BGE-M3 vector per heading by the grain rule, HNSW on the search shards, bound through the existing graph. |
-| 6 | [semantic](./semantic/README.md) ([plan](./semantic/plan.md)) | [M6](../M6/plan.md) | LLM edges with a required quote. |
+| 5 | [vectors](./vectors/README.md) ([plan](./vectors/plan.md)) | [M6](../M6/plan.md) | Vectors of heading lines, paragraphs and lists, and facts. The sweep for [locate](./locate.md). Does not feed board 6. |
+| 6 | [semantic](./semantic/README.md) ([plan](./semantic/plan.md)) | [M6](../M6/plan.md) | Short facts from paragraphs and lists, joined to the heading that contains them. Fact-to-fact edges with a required quote. |
 
 ## What this is
 
@@ -33,7 +34,7 @@ One hidden graph of the **published wiki** at a git SHA:
 |---|---|---|
 | **In document** | Deterministic Rust extractors. No LLM. | Headings, code symbols, glossary terms, emails, UUIDs, API paths, and (only if enabled) named entities **inside one page** |
 | **Direct** | Same pass. No LLM. | Pages and headings that **cite** each other (`venus:doc:`, markdown links, catalog containment) |
-| **Semantic** | Background model, after the two layers above are written | Headings on **different** pages (and the rare in-page logical bind) with required evidence: `defines`, `depends-on`, `constrains`, `contradicts`, `supersedes` |
+| **Semantic** | Background model, after the two layers above are written | Short facts extracted from paragraphs and lists. Facts from the blocks under one heading are joined to that heading. A typed edge runs from fact to fact: `defines`, `depends_on`, `constrains`, `contradicts`, `supersedes` |
 
 The graph is not the spec. Git markdown + sidecar remains the share format. Postgres remains the live CRDT store. The graph is a photograph of **committed** `wiki/*.md` + `.venus/ids/`.
 
@@ -68,7 +69,7 @@ In-document work must stay autonomous and fast. Do not call an LLM to find a fun
 | **Person / org / team** | Optional **ONNX** NER (`ort` + `tokenizers`), tiny model, **off** until a fixture shows the three tools above miss it | A Python NER service. A general LLM. |
 | **Semantic page↔page binds** | Cheap JSON completion, separate model key, **after** extract ([board 6](./semantic/plan.md)) | BGE-M3 vectors as the edge. LanceDB as a second store. Cursor subscription as the completions API. |
 
-**Vectors are [board 5](./vectors/plan.md).** Cosine on embeddings is candidate **search**, not a bind ([LifeIndexing — logical](../Agents/LifeIndexing.md#logical-llm--background)). Store one BGE-M3 (BAAI) vector per heading on the **search** namespace (HNSW). A query returns nearest headings, then one hop of the graph extraction already wrote binds those hits to word hits. The semantic job may use the same neighbors as candidates ([board 6](./semantic/plan.md)). Do not add LanceDB while that namespace can hold those vectors. Do not create a `related` edge from a neighbor in vector space. A fine-tuned DistilBERT can later tag a heading against a fixed theme list; that classification is future work on [extraction](./extraction/README.md), and it is not this index.
+**Vectors are [board 5](./vectors/plan.md).** Three HNSW indexes on the search namespace: heading lines, paragraphs and lists, and facts. They run in parallel with `exact` and BM25 at step 1 of [locate](./locate.md). A light model reads the blocks those hits name. A neighbor is not a bind and not a fact ([LifeIndexing — logical](../Agents/LifeIndexing.md#logical-llm--background)). Indexing ([board 6](./semantic/plan.md)) is a heavy model over blocks and does not read this index. Do not add LanceDB while that namespace can hold those vectors. Do not create a `related` edge from a neighbor in vector space. A fine-tuned DistilBERT can later tag a heading against a fixed theme list; that classification is future work on [extraction](./extraction/README.md), and it is not this index.
 
 ## Compared with Elasticsearch
 
@@ -110,10 +111,9 @@ Queue grain stays the wiki, on Postgres `graph_jobs` (not the flush `jobs` row),
 4. Upsert   graph namespace. Replace this doc’s extractor edges only.
 4b. One `layout.write` for that doc ([scale.md](./scale.md)).
             A shard that lags stays queued in the layout. It does not roll back step 4.
-5. Semantic enqueue dirty headings whose body hash changed
-6. Model    compact map + those headings → evidence edges on the graph
-            Replace source = 'model' outbound only.
-            Then project gist text onto the search heading.
+5. Semantic enqueue dirty blocks whose text hash changed
+6. Model    those blocks in full → short facts, joined to the heading that contains the block
+            Fact-to-fact edges, source = 'model'. Replace that block’s facts only.
 ```
 
 Skip step 6 when the heading sidecar-slice hash is unchanged. A dirty **page** is not dirty **meaning**.
@@ -124,7 +124,7 @@ Glossary file changed: rescan **mentions** on every page (CPU, no model). Run th
 
 - After idle/flush, dirty pages land in SurrealDB without moving `last_flushed`.
 - A page’s headings, fenced symbols, glossary hits, and `venus:doc:` targets are queryable. Unresolved hrefs are stored as unresolved, not guessed.
-- Semantic edges, when the model job runs, carry a quote that is a substring of the source heading. Edges without that quote are dropped.
+- Semantic edges run from fact to fact. Each fact’s quote is a substring of the block it was read from. A fact or an edge without that quote is dropped.
 - Re-index of an unchanged heading does not churn edges.
 - Snapshot git message is still `snapshot: <title>`. No graph text in the `.md` body.
 - Killing SurrealDB or the model does not fail the flush.

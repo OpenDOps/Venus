@@ -17,7 +17,7 @@ Steps 4–11 run on two search nodes and one graph node, so a search copy can be
 
 ## Where the board is
 
-Steps 1–9 are done (step 9 on 2026-11-01). Steps 10–15 are not started. Next is [step 10](#10-step-recover). The [M4](../../M4/README.md) person pass does not block the board. Detail per step is the [summary](#steps-summary) below.
+Steps 1–10 are done (step 9 on 2026-11-01, step 10 on 2026-11-30). [Step 10](#10-step-recover) needs a reaudit before [step 11](#11-step-monitor). Steps 11–15 are not started. [M4](../../M4/README.md) is closed. Detail per step is the [summary](#steps-summary) below.
 
 **Shipped.** Compose profile `graph` runs SurrealDB `v2.7.0`: one graph node (`:28730`, namespace `graph`, no `SEARCH` index) and two search nodes (`:28731`, `:28732`, namespace `search` only), one volume and a 1 GB cap each. Both search nodes have the BM25 indexes. Postgres holds the fixture wiki in `layout_db` (`shard_count` 2, `replica_count` 1); `search_cluster`, `search_node`, and `search_allocation` are gone. `crates/surrealastic` replicates any SurrealDB database and lays one out: the `repl_*` map, `layout_db`, a fenced writer lease, a guarded `_repl_log` in the same transaction as the data, fan-out with ack, rendezvous placement, and TLS. A layout write commits on one set, records each item in `_layout_item` and the commit’s item list in `_layout_commit`, then applies by `key % shard_count`, including a cursor entry on a shard with no items. A shard that cannot ack stays queued and is rebuilt from `_layout_commit` after its cursor. Refill reads the item table, not a sibling shard. The crate has no page, doc, or field hash. `venus-graph` projects one job with one `layout.write`: `hkey` is the item key, `doc_id` is the item, and `serve` holds `writer:{ws}`. After `last_flushed` commits, the sidecar upserts `graph_jobs`. `serve` claims that row with `SKIP LOCKED` and, with no fixture, records the sha. `serve` also starts the search router. `venus_graph::search` and `venus_graph::exact` read through it: a named doc is one shard, and a query does not read Postgres.
 
@@ -26,8 +26,8 @@ Steps 1–9 are done (step 9 on 2026-11-01). Steps 10–15 are not started. Next
 | Layer | Shipped | Still to build |
 |---|---|---|
 | **Venus** (`venus-graph`) | [6](#6-step-project) one `layout.write` per job, `hkey` as the item key, migrate into `layout_db`, `serve` holds the writer lease. [7](#7-step-enqueue) `graph_jobs` after flush; `serve` claims with `SKIP LOCKED` while it holds the writer lease. [8](#8-step-query) the router: merged `@@`, one shard for a named doc, hedge, failover, hydrate. [9](#9-step-heading-keys) heading record ids, hydrate by `rid`. | — |
-| **Layout** (surrealastic) | [5](#5-step-layout) commit set, `_layout_item`, `_layout_commit`, shard cursor, queued apply, refill, `schema` hook. | [10](#10-step-recover) refill after a trimmed log, queue rebuild on takeover, a divergent shard copy refilled from the commit set. [15](#15-step-split) split and rebuild. |
-| **Replication** (surrealastic) | [4](#4-step-repl-core) log, fence, fan-out, placement. | [10](#10-step-recover) catch-up, snapshot, takeover fence, occupied lsn, hole fill, divergence, retention. [13](#13-step-graph-copies) graph ack 2 of 3. |
+| **Layout** (surrealastic) | [5](#5-step-layout) commit set, `_layout_item`, `_layout_commit`, shard cursor, queued apply, refill, `schema` hook. [10](#10-step-recover) refill after a trimmed log, queue rebuild on takeover, a divergent shard copy refilled from the commit set. | [15](#15-step-split) split and rebuild. |
+| **Replication** (surrealastic) | [4](#4-step-repl-core) log, fence, fan-out, placement. [10](#10-step-recover) catch-up, snapshot, takeover fence, occupied lsn, hole fill, divergence, retention. | [13](#13-step-graph-copies) graph ack 2 of 3. |
 | **Graph commit set** | One node, the graph schema, and one commit per job (`page.hkey`, headings, mentions, edges, `_layout_item`). | [13](#13-step-graph-copies) three copies. [14](#14-step-backup) archive and restore. |
 | **Search shards** | Two nodes. One database per shard copy. Items land by `hkey % shard_count`, each row carrying `indexed_sha`. | [12](#12-step-third-node) the third node, replacement, `removed`. |
 | **Postgres** | `repl_lease`, `repl_node`, `repl_set`, `repl_copy`, `layout_db`. Step 3’s `search_cluster` has been carried into `layout_db`. | [11](#11-step-monitor) node state. [12](#12-step-third-node) `repl_node_seq`. |
@@ -71,7 +71,7 @@ Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endia
 
 | Steps    | When                                                                                          |
 | -------- | --------------------------------------------------------------------------------------------- |
-| **1–15** | When `dependsOn` is done. Step 7 hooks after `last_flushed`. The M4 person pass does not block it. |
+| **1–15** | When `dependsOn` is done. Step 7 hooks after `last_flushed`. [M4](../../M4/README.md) is closed. |
 
 
 
@@ -173,7 +173,7 @@ What each step **adds** to the product (not how to test it — that is under eac
 | [7](#7-step-enqueue)      | [`step-enqueue`](#7-step-enqueue)           | ✅ **done.** `graph_jobs` after flush. A down cluster does not fail a flush. One writer claims the row. |
 | [8](#8-step-query)        | [`step-query`](#8-step-query)               | ✅ **done.** Router: map cache, two choices, hedge, failover, `min_lsn`, merge, hydrate. A named doc reads one set. |
 | [9](#9-step-heading-keys) | [`step-heading-keys`](#9-step-heading-keys) | ✅ **done.** Heading id `heading:[docId, blockId]`. Hydrate matches `rid`, so two headings of one doc stay two hits. |
-| [10](#10-step-recover)      | [`step-recover`](#10-step-recover)           | **in progress** (5 of 8 done: catch-up, snapshot, occupied lsn, hole, takeover). [Recover](./recover.md), eight steps: catch-up, snapshot, occupied lsn, hole, takeover, divergence, shard repair, retention. |
+| [10](#10-step-recover)      | [`step-recover`](#10-step-recover)           | ✅ **done.** Needs a reaudit before [step 11](#11-step-monitor). [Recover](./recover.md). |
 | [11](#11-step-monitor)      | [`step-monitor`](#11-step-monitor)           | **pending.** Monitor lease, probes, node states, position sweep, writer reactions.           |
 | [12](#12-step-third-node) | [`step-third-node`](#12-step-third-node)    | **pending.** Third node joins by rendezvous, replacement after the delay, draining, `removed` state, ids never reused. R stays 1. |
 | [13](#13-step-graph-copies) | [`step-graph-copies`](#13-step-graph-copies) | **pending.** Three graph copies, ack 2 of 3, quorum takeover, graph `lost`.               |
@@ -185,7 +185,7 @@ What each step **adds** to the product (not how to test it — that is under eac
 
 ## Steps
 
-[Steps summary](#steps-summary). Do them in order. A step is not started until its `dependsOn` steps are done. The [M4](../../M4/README.md) person pass does not block step 7. Test scenarios under each step are the accept rules. Encode them as tests where the How line names a command; do not invent extra scenarios.
+[Steps summary](#steps-summary). Do them in order. A step is not started until its `dependsOn` steps are done. [M4](../../M4/README.md) is closed and does not gate step 7. Test scenarios under each step are the accept rules. Encode them as tests where the How line names a command; do not invent extra scenarios.
 
 Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a copy that does not answer), volume removal, and the layer’s `fault` cargo feature (drop one copy’s connection, stop the writer after the k-th copy commits, commit on one copy only, fail the body on one copy). The `fault` feature is off in every non-test build.
 
@@ -445,7 +445,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 - `write` returns when the commit set has acked. It then applies each item to shard `key % shard_count`. While `shard_count_next` is set, it also applies the item to `key % shard_count_next`. Every shard gets an entry for that commit, including one with no items, and that entry sets `_layout:cursor`. Packs stay within `REPL_ENTRY_DOCS` and `REPL_ENTRY_BYTES`. A delete item removes its `rids` on the shard and its `_layout_item` row. Each shard keeps `_layout_rids:{key}`, the record ids it last wrote for that item; a shard entry first deletes the ids the previous version wrote and this one does not, and a delete item removes both lists and that row. The lookup is by key on the shard’s own data inside the guarded entry, so live apply, queued apply, refill, and replay give the same rows. The commit entry also writes `_layout_commit:{lsn}` so the delete remains after the item row is gone.
 - A shard copy that gaps, times out, or falls behind is `lagging` and is caught up by surrealastic replication. The write result does not name a shard.
 - The write path reads only memory: no dial, no reconnect, no Postgres read. A copy the last probe found down leaves the live stream there. A copy that is only behind, or that the probe has not seen recover, is caught up by the probe timer, never by a write. One slow copy does not delay a write that the other copy acks.
-- A copy whose node answers its probe but whose recovery fails (for example a guard reply during catch-up) is retried with backoff: the probe interval, doubled on each failure in a row, at most 60 s. Success clears the backoff. An explicit `catch_up` tries at once. A copy that rejects a body another copy committed is not retried at all: since [recover.md step 3](./recover.md#3-occupied-lsn) it is `refused` (no resend, no catch-up, no reads), the copy that took the entry is never rolled back, and steps [6](./recover.md#6-divergence) and [7](./recover.md#7-shard-repair) repair it. The set is yellow until then.
+- A copy whose node answers its probe but whose recovery fails (for example a guard reply during catch-up) is retried with backoff: the probe interval, doubled on each failure in a row, at most 60 s. Success clears the backoff. An explicit `catch_up` tries at once. A copy that rejects a body another copy committed is not retried at all: since [recover.md step 3](./recover.md#3-occupied-lsn) it is `refused` (no resend, no catch-up, no reads), the copy that took the entry is never rolled back, and steps [7](./recover.md#7-divergence) and [8](./recover.md#8-shard-repair) repair it. The set is yellow until then.
 - A shard with no acking copy keeps that commit queued, behind earlier queued commits, in commit order. When a copy is up, the layout applies them. A new commit for a shard that still has queued commits applies only after them: the write drains that shard’s queue first, under the same lock as the pump, so a copy revived between pump ticks never gets commit n+1 before n. The commit set is not written again. On start, the layout rebuilds the queue from `_layout_commit` after each shard’s cursor, read as `_layout_commit:{from}..={to}` key ranges of `REPL_CATCHUP_BATCH` lsns. A copy is `in_sync` only once replay has reached the head. Refill refuses a database whose `applied_lsn` is already past 0.
 - A shard with no copy left is refilled ([scale.md — refill](../scale.md#refill)): note commit head `L0`, create empty copies with the schema, range-read `_layout_item` in `REPL_CATCHUP_BATCH` pages by key (each page starts at the key after the last one read, never by offset), write the items that land on the shard within the entry limits (last entry sets the cursor to `L0`), then apply commits after `L0`. A sibling shard is not a source. The owner hook is not called.
 - The caller is told the write failed only when the commit set cannot ack.
@@ -474,7 +474,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 | Queue order    | Pause shard 1, make three writes that touch it, start it. The three commits apply in commit order; the cursor ends at the third.   |
 | Queue order under revive | Hold the pump. Pause both search nodes, write commit A on key 1, resume, and wait until shard 1’s copies are `in_sync` with A still queued. Write commit B on key 1, release the pump. On both copies the row holds B’s body and the cursor is B. |
 | Write path does not dial | With the probe timer off, 50 writes across both shards open no new connection and change no `repl_copy` row. Then pause :28732: 10 more writes each return within 2 s on :28731, and still no connection is opened. |
-| Refused shard copy | :28732’s shard database asserts a field the next body breaks. The write acks on :28731, and :28732’s copy is `refused`. Over 3 s at a 200 ms probe, and on an explicit `catch_up`, it is sent nothing; later writes ack on :28731; the set is yellow. Its repair is recover.md step 7. |
+| Refused shard copy | :28732’s shard database asserts a field the next body breaks. The write acks on :28731, and :28732’s copy is `refused`. Over 3 s at a 200 ms probe, and on an explicit `catch_up`, it is sent nothing; later writes ack on :28731; the set is yellow. Its repair is recover.md step 8. |
 | One copy down  | Pause :28732, then write. The copy on :28731 has the item. The copy on :28732 is `lagging`. The result is one commit.                   |
 | Item table     | After a write, `_layout_item:{key}` on the commit set holds `item`, `tag`, `rids`, `body`, and `commit`. Same transaction: a failed commit entry leaves no item row. |
 | Key collision  | A second item with the same `key` and a different `item` fails the write with `key collision`. Nothing is applied; the commit set has no new entry. |
@@ -758,12 +758,12 @@ Venus search on it:
 | **title**     | Catch-up, snapshot, takeover, divergence, retention     |
 | **dependsOn** | `step-project`                                          |
 | **kind**      | implement                                               |
-| **status**    | **pending** ([board](./SS.state.yaml); breakpoint `human`) |
+| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`). [Recover](./recover.md). Needs a reaudit before [step 11](#11-step-monitor). |
 
 
 #### Work
 
-[Recover](./recover.md). Eight steps, in order. Each step’s scenarios are its own tests. `REPL_CATCHUP_BATCH`, `REPL_MAX_BUILDS_PER_NODE`, `REPL_LOG_RETAIN`, and `REPL_LOG_RETAIN_SECS` keep the [scale.md defaults](../scale.md#defaults). A guarded write carries the entry’s own fence and the writer’s fence, so a takeover can fill a copy after it stored the new fence ([scale.md — guarded write](../scale.md#guarded-write)).
+[Recover](./recover.md). Nine steps, in order. Each step’s scenarios are its own tests. `REPL_CATCHUP_BATCH`, `REPL_MAX_BUILDS_PER_NODE`, `REPL_LOG_RETAIN`, and `REPL_LOG_RETAIN_SECS` keep the [scale.md defaults](../scale.md#defaults). A guarded write carries the entry’s own fence and the writer’s fence, so a takeover can fill a copy after it stored the new fence ([scale.md — guarded write](../scale.md#guarded-write)).
 
 | # | Step | Adds |
 | --- | --- | --- |
@@ -772,9 +772,10 @@ Venus search on it:
 | 3 | [Occupied lsn](./recover.md#3-occupied-lsn) | A short ack keeps its `lsn` until `ack` copies hold it. A copy that refuses a body another copy committed is `refused`. |
 | 4 | [Hole](./recover.md#4-hole) | An `lsn` nobody committed, under a newer `lsn`, is an empty row tagged `hole`. |
 | 5 | [Takeover](./recover.md#5-takeover) | Store the new fence, then choose the reference and fill the other copy. |
-| 6 | [Divergence](./recover.md#6-divergence) | A divergent copy of a set that is not a shard is snapshotted from the reference. A `refused` copy is checked (version, schema), then rebuilt. |
-| 7 | [Shard repair](./recover.md#7-shard-repair) | A divergent, `refused`, or missing shard copy is refilled from the commit set. A shard copy that is only behind is caught up. Queued commits apply in order. An acked shard entry whose only copy is gone is replayed from the commit set; `applied_lsn` is not rolled back. |
-| 8 | [Retention](./recover.md#8-retention) | Trim what every copy has applied, and anything past `REPL_LOG_RETAIN` or `REPL_LOG_RETAIN_SECS`. |
+| 6 | [Journal storage](./recover.md#6-journal-storage) | Measure an append-only segment journal with segment prune against `_repl_log` in RocksDB. On a win, move every append-only replication journal to it. |
+| 7 | [Divergence](./recover.md#7-divergence) | A divergent copy of a set that is not a shard is snapshotted from the reference. A `refused` copy is checked (version, schema), then rebuilt. Steps in [divergence.md](./divergence.md). |
+| 8 | [Shard repair](./recover.md#8-shard-repair) | A divergent, `refused`, or missing shard copy is refilled from the commit set. A shard copy that is only behind is caught up. Queued commits apply in order. An acked shard entry whose only copy is gone is replayed from the commit set; `applied_lsn` is not rolled back. |
+| 9 | [Retention](./recover.md#9-retention) | Trim what every copy has applied, and anything past `REPL_LOG_RETAIN` or `REPL_LOG_RETAIN_SECS`. |
 
 
 
@@ -807,9 +808,10 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | [3 Occupied lsn](./recover.md#3-occupied-lsn) | Occupied lsn, Refused copy |
 | [4 Hole](./recover.md#4-hole) | Hole |
 | [5 Takeover](./recover.md#5-takeover) | Fence first, Takeover |
-| [6 Divergence](./recover.md#6-divergence) | Divergent, Rejected body, Schema drift, Rejected after rebuild |
-| [7 Shard repair](./recover.md#7-shard-repair) | Shard divergent, Shard refused, Rebuild, Queued takeover, Acked copy gone, No catch-up source |
-| [8 Retention](./recover.md#8-retention) | Retention, Retention cap, Refill after trim |
+| [6 Journal storage](./recover.md#6-journal-storage) | Journal baseline, Journal catch-up, Journal prune |
+| [7 Divergence](./recover.md#7-divergence) | [divergence.md](./divergence.md): L0 before export, Empty database, State is L0, Source too low, Catch-up from L0, Behind is catch-up, Common point, Divergent tip, Extra row gone, Divergent, Not a shard, Lost before remove, Hole skipped, Plain owner, Version mismatch, Schema drift, Schema already matches, Rejected body, Rejected after rebuild |
+| [8 Shard repair](./recover.md#8-shard-repair) | Shard divergent, Shard refused, Rebuild, Queued takeover, Acked copy gone, No catch-up source |
+| [9 Retention](./recover.md#9-retention) | Retention, Retention cap, Refill after trim |
 
 - **How:** `cargo test -p surrealastic --test recover --features fault` with profile `graph` up.
 

@@ -8,6 +8,7 @@ mod config;
 mod guard;
 mod hooks;
 mod http;
+pub mod journal;
 mod layout;
 mod link;
 mod place;
@@ -16,7 +17,7 @@ mod store;
 mod writer;
 
 pub use body::{accept_sql, Body};
-pub use cluster::{migrate, Cluster, Fault};
+pub use cluster::{migrate, Cluster, Fault, SnapshotStage};
 pub use config::{Config, Speculative};
 pub use guard::{ApplyReply, ApplyStatus, Entry};
 pub use hooks::{BoxFut, Owner};

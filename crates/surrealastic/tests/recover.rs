@@ -5,12 +5,14 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use surrealastic::{
-    apply, log_ids, raw, remove_database, repl_state_row, ApplyStatus, Body, Cluster, Config, Entry,
-    Fault, Health, SetRow, Writer, HOLE_TAG,
+    apply, log_ids, raw, remove_database, repl_state_row, shard_set_id, ApplyStatus, Body, BoxFut,
+    Cluster, Config, Entry, Fault, Health, Item, Layout, LayoutRow, Owner, SetRow, SnapshotStage,
+    Writer, HOLE_TAG,
 };
 
 const A: (&str, &str) = ("n28731", "http://127.0.0.1:28731");
@@ -151,6 +153,10 @@ fn service_id(service: &str) -> String {
 struct Stopped(String);
 
 impl Stopped {
+    fn search_0() -> Self {
+        Self::stop("surreal-search-0")
+    }
+
     fn search_1() -> Self {
         Self::stop("surreal-search-1")
     }
@@ -199,6 +205,9 @@ fn config() -> Config {
     config.lag = Duration::from_secs(600);
     // Occupied-lsn resends start at once, then 50 ms doubling to this cap.
     config.probe = Duration::from_millis(200);
+    // Earlier scenarios read `_repl_log` after every copy has applied it.
+    // They call `retain` when the trim itself is the point.
+    config.retain_log = false;
     config
 }
 
@@ -552,7 +561,7 @@ async fn copies_agree(cluster: &Cluster, set_id: &str, database: &str, head: i64
 }
 
 /// Both copies hold 1..=10. :28731's log is trimmed through 5 (retention is
-/// step 8, so the test deletes the range itself), and :28732 loses the set's
+/// step 9, so the test deletes the range itself), and :28732 loses the set's
 /// database. Replay cannot start at 1 any more.
 async fn trimmed_and_wiped(cluster: &Cluster, writer: &Writer, set_id: &str, database: &str) {
     write_n(writer, set_id, 1, 10).await;
@@ -632,7 +641,11 @@ async fn catch_up_snapshots_when_source_applied_is_stale() {
         elapsed < Duration::from_secs(8),
         "waited for a trimmed entry as if it were in flight: {elapsed:?}"
     );
-    assert_eq!(cluster.snapshots(), 1, "stale source_applied skipped snapshot");
+    assert_eq!(
+        cluster.snapshots(),
+        1,
+        "stale source_applied skipped snapshot"
+    );
     until_in_sync(&cluster, &set_id, &database, 10).await;
     assert_eq!(applied(&cluster, A, &database).await, 10);
     assert_eq!(
@@ -755,6 +768,1034 @@ async fn build_cap() {
     for (_, database, _) in &sets {
         drop_set(&cluster, database).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// divergence.md step 1: snapshot stages. Step 2: detect.
+// ---------------------------------------------------------------------------
+
+async fn wait_stage(cluster: &Cluster, stage: SnapshotStage) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while cluster.snapshot_stage() != Some(stage) {
+        assert!(
+            Instant::now() < deadline,
+            "snapshot did not stop at {stage:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn state_number(
+    cluster: &Cluster,
+    (node, url): (&str, &str),
+    database: &str,
+    field: &str,
+) -> i64 {
+    let text = raw(
+        cluster,
+        node,
+        url,
+        NS,
+        database,
+        &format!("SELECT VALUE {field} FROM ONLY _repl:state;"),
+    )
+    .await
+    .unwrap_or_default();
+    text.trim()
+        .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
+        .parse()
+        .unwrap_or(0)
+}
+
+/// No imported rows: the item table and the log are absent or empty.
+async fn not_imported(cluster: &Cluster, database: &str) {
+    let items = raw(cluster, B.0, B.1, NS, database, "SELECT * FROM item;")
+        .await
+        .unwrap_or_default();
+    assert!(
+        items.is_empty() || !items.contains("item:"),
+        "the target was imported: {items}"
+    );
+    let log = log_of(cluster, B, database).await;
+    assert!(log.is_empty(), "the target log was imported: {log:?}");
+}
+
+/// L0 before export. The pair read at `l0` is what the state write stores,
+/// and the export exists before the target is recreated.
+#[tokio::test]
+async fn l0_before_export() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    trimmed_and_wiped(&cluster, &writer, &set_id, &database).await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging");
+    let task = tokio::spawn({
+        let writer = std::sync::Arc::clone(&writer);
+        let set_id = set_id.clone();
+        async move { writer.catch_up(&set_id).await }
+    });
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    let l0 = applied(&cluster, A, &database).await;
+    let l0_fence = state_number(&cluster, A, &database, "applied_fence").await;
+    not_imported(&cluster, &database).await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    wait_stage(&cluster, SnapshotStage::Export).await;
+    assert!(cluster.snapshot_dump() > 0, "the export is empty");
+    not_imported(&cluster, &database).await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::State));
+    wait_stage(&cluster, SnapshotStage::State).await;
+    assert_eq!(applied(&cluster, B, &database).await, l0, "state lsn");
+    assert_eq!(
+        state_number(&cluster, B, &database, "applied_fence").await,
+        l0_fence,
+        "state fence"
+    );
+    assert_eq!(
+        state_number(&cluster, B, &database, "fence").await,
+        writer.fence(),
+        "writer fence"
+    );
+    cluster.hold_snapshot_at(None);
+    task.await.unwrap().expect("catch-up");
+    until_in_sync(&cluster, &set_id, &database, l0).await;
+    drop_set(&cluster, &database).await;
+}
+
+/// Empty database. After recreate and before import the target has no rows
+/// and no log. The source still has its rows.
+#[tokio::test]
+async fn empty_database() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    trimmed_and_wiped(&cluster, &writer, &set_id, &database).await;
+    let source_rows = rows(&cluster, A, &database).await;
+    assert!(!source_rows.is_empty(), "the source has no rows");
+    cluster.hold_snapshot_at(Some(SnapshotStage::Empty));
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging");
+    let task = tokio::spawn({
+        let writer = std::sync::Arc::clone(&writer);
+        let set_id = set_id.clone();
+        async move { writer.catch_up(&set_id).await }
+    });
+    wait_stage(&cluster, SnapshotStage::Empty).await;
+    raw(&cluster, B.0, B.1, NS, &database, "INFO FOR DB;")
+        .await
+        .expect("the target database exists");
+    not_imported(&cluster, &database).await;
+    assert_eq!(
+        rows(&cluster, A, &database).await,
+        source_rows,
+        "the source lost rows"
+    );
+    cluster.hold_snapshot_at(None);
+    task.await.unwrap().expect("import runs");
+    until_in_sync(&cluster, &set_id, &database, 10).await;
+    copies_agree(&cluster, &set_id, &database, 10).await;
+    drop_set(&cluster, &database).await;
+}
+
+/// State is L0. Writes land on the source after `L0` is read. At the state
+/// stop the target is still that pair, and the source is already past it.
+#[tokio::test]
+async fn state_is_l0() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    trimmed_and_wiped(&cluster, &writer, &set_id, &database).await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging");
+    let task = tokio::spawn({
+        let writer = std::sync::Arc::clone(&writer);
+        let set_id = set_id.clone();
+        async move { writer.catch_up(&set_id).await }
+    });
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    let l0 = applied(&cluster, A, &database).await;
+    let l0_fence = state_number(&cluster, A, &database, "applied_fence").await;
+    write_n(&writer, &set_id, l0 + 1, l0 + 20).await;
+    assert!(
+        applied(&cluster, A, &database).await > l0,
+        "the source did not move past L0"
+    );
+    cluster.hold_snapshot_at(Some(SnapshotStage::State));
+    wait_stage(&cluster, SnapshotStage::State).await;
+    assert_eq!(applied(&cluster, B, &database).await, l0);
+    assert_eq!(
+        state_number(&cluster, B, &database, "applied_fence").await,
+        l0_fence
+    );
+    assert_eq!(
+        state_number(&cluster, B, &database, "fence").await,
+        writer.fence()
+    );
+    assert!(applied(&cluster, A, &database).await > l0);
+    let head = applied(&cluster, A, &database).await;
+    cluster.hold_snapshot_at(None);
+    task.await.unwrap().expect("catch-up");
+    until_in_sync(&cluster, &set_id, &database, head).await;
+    copies_agree(&cluster, &set_id, &database, head).await;
+    drop_set(&cluster, &database).await;
+}
+
+/// Source too low. The writer still remembers the source ahead of the entry
+/// the copy needs, but the source's real `applied_lsn` is below it. The
+/// snapshot fails before `REMOVE DATABASE`.
+#[tokio::test]
+async fn source_too_low() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 10).await;
+    // Ack is 1, so the last body can still be in flight on :28732 when the
+    // write returns. Wait for it before the log is trimmed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while applied(&cluster, B, &database).await < 10 {
+        assert!(Instant::now() < deadline, ":28732 did not apply 10");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kept = rows(&cluster, B, &database).await;
+    let fence3 = log_fence_of(&cluster, A, &database, 3).await;
+    raw(
+        &cluster,
+        A.0,
+        A.1,
+        NS,
+        &database,
+        &format!("DELETE _repl_log:4..=10; UPDATE _repl:state SET applied_lsn = 3, applied_fence = {fence3};"),
+    )
+    .await
+    .unwrap();
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "DELETE _repl_log:5..=10; UPDATE _repl:state SET applied_lsn = 4;",
+    )
+    .await
+    .unwrap();
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging");
+    let err = writer
+        .catch_up(&set_id)
+        .await
+        .expect_err("a source below the needed entry must not rebuild");
+    assert!(
+        format!("{err:#}").contains("below the needed entry"),
+        "{err:#}"
+    );
+    assert_eq!(
+        cluster.snapshots(),
+        0,
+        "a refused snapshot counted as finished"
+    );
+    assert_eq!(
+        rows(&cluster, B, &database).await,
+        kept,
+        "the target changed"
+    );
+    assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4]);
+    drop_set(&cluster, &database).await;
+}
+
+/// Catch-up from L0. After the state write, range reads start at `L0 + 1`.
+/// None of them starts at 1.
+#[tokio::test]
+async fn catch_up_from_l0() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    trimmed_and_wiped(&cluster, &writer, &set_id, &database).await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging");
+    let task = tokio::spawn({
+        let writer = std::sync::Arc::clone(&writer);
+        let set_id = set_id.clone();
+        async move { writer.catch_up(&set_id).await }
+    });
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    let l0 = applied(&cluster, A, &database).await;
+    write_n(&writer, &set_id, l0 + 1, l0 + 5).await;
+    let before = writer.catch_up_reads(&set_id).await.len();
+    cluster.hold_snapshot_at(None);
+    let head = l0 + 5;
+    task.await.unwrap().expect("catch-up");
+    until_in_sync(&cluster, &set_id, &database, head).await;
+    let reads = writer.catch_up_reads(&set_id).await;
+    let fresh = &reads[before..];
+    assert!(!fresh.is_empty(), "no catch-up read after L0: {reads:?}");
+    assert!(
+        fresh.iter().all(|(from, _)| *from >= l0 + 1),
+        "a read starts below L0 + 1: {fresh:?}"
+    );
+    assert!(
+        fresh.iter().all(|(from, _)| *from != 1),
+        "a read starts at 1: {fresh:?}"
+    );
+    drop_set(&cluster, &database).await;
+}
+
+/// Behind is catch-up. The shorter log has the same fence at every shared
+/// lsn, so the gap is replayed and no snapshot runs.
+#[tokio::test]
+async fn behind_is_catch_up() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 5).await;
+    let fence3 = log_fence_of(&cluster, A, &database, 3).await;
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        &format!("DELETE _repl_log:4..=5; UPDATE _repl:state SET applied_lsn = 3, applied_fence = {fence3};"),
+    )
+    .await
+    .unwrap();
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging");
+    writer.catch_up(&set_id).await.expect("replay");
+    assert_eq!(cluster.snapshots(), 0, "a prefix was snapshotted");
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4, 5]);
+    assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4, 5]);
+    drop_set(&cluster, &database).await;
+}
+
+/// Common point. :28732 holds 1..=5 and the fence differs at lsn 4, so the
+/// common point is 3. While the rebuild is held, that copy is `failed` and
+/// the reference log stays 1..=4. Releasing the snapshot rebuilds it.
+#[tokio::test]
+async fn common_point() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 4).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:4 SET fence = 0;
+         UPSERT _repl_log:5 CONTENT { fence: 0, tag: 't', body: { statements: [] }, at: time::now() };
+         UPDATE _repl:state SET applied_lsn = 5, applied_fence = 0;",
+    )
+    .await
+    .unwrap();
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    let claim = tokio::spawn({
+        let cluster = cluster.clone();
+        let set_id = set_id.clone();
+        async move { cluster.claim(&set_id, "w2").await }
+    });
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    assert_eq!(state(&cluster, &set_id, B.0).await, "failed");
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
+    assert_eq!(applied(&cluster, A, &database).await, 4);
+    cluster.hold_snapshot_at(None);
+    let next = claim.await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        next.common_point(&set_id, B.0).await,
+        Some(3),
+        "common point"
+    );
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4]);
+    drop_set(&cluster, &database).await;
+}
+
+// ---------------------------------------------------------------------------
+// divergence.md step 3: rebuild a plain extra tail. A shard stays failed.
+// ---------------------------------------------------------------------------
+
+/// `docker pause` for the life of the value, `docker unpause` on drop.
+struct Paused(String);
+
+impl Paused {
+    fn search_0() -> Self {
+        Self::service("surreal-search-0")
+    }
+
+    fn search_1() -> Self {
+        Self::service("surreal-search-1")
+    }
+
+    fn service(service: &str) -> Self {
+        let id = service_id(service);
+        let out = docker(&["pause", &id]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Self(id)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        let _ = docker(&["unpause", &self.0]);
+    }
+}
+
+struct Rec {
+    lost: AtomicUsize,
+    rebuilds: AtomicUsize,
+    tags: Mutex<Vec<Vec<String>>>,
+}
+
+impl Owner for Rec {
+    fn rebuild<'a>(&'a self, _set: &'a str) -> BoxFut<'a, anyhow::Result<()>> {
+        self.rebuilds.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn lost<'a>(&'a self, _set: &'a str, tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
+        self.lost.fetch_add(1, Ordering::Relaxed);
+        self.tags.lock().unwrap().push(tags.to_vec());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn shard_set(cluster: &Cluster) -> (String, String) {
+    let db_id = format!("d{}", uuid_ish());
+    let set_id = format!("{db_id}:1:0");
+    let database = format!("recover_{}", uuid_ish());
+    cluster
+        .upsert_layout(&LayoutRow {
+            db_id: db_id.clone(),
+            commit_set: format!("{db_id}:commit"),
+            epoch: 1,
+            shard_count: 1,
+            shard_count_next: None,
+            replica_count: 2,
+            shard_ack: 1,
+        })
+        .await
+        .unwrap();
+    for ((node, url), zone) in [A, B].into_iter().zip(["z1", "z2"]) {
+        cluster
+            .upsert_node(node, "search", url, zone, 1, "up")
+            .await
+            .unwrap();
+    }
+    cluster
+        .upsert_set(&SetRow {
+            set_id: set_id.clone(),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: database.clone(),
+            copies: 2,
+            ack: 1,
+            lease: format!("writer:{set_id}"),
+        })
+        .await
+        .unwrap();
+    for (node, _) in [A, B] {
+        cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
+    }
+    cluster.ensure(&set_id).await.unwrap();
+    (set_id, database)
+}
+
+/// Extra row gone. :28732 holds a row and a log entry the reference does not.
+/// At `empty` both are gone and the reference is unchanged. At `state` the
+/// copy is the reference's `L0`. After release the extra row is on neither.
+#[tokio::test]
+async fn extra_row_gone() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 4).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:4 SET fence = 0;
+         UPSERT _repl_log:5 CONTENT { fence: 0, tag: 't', body: { statements: [] }, at: time::now() };
+         UPDATE _repl:state SET applied_lsn = 5, applied_fence = 0;
+         UPSERT item:extra CONTENT { n: 99 };",
+    )
+    .await
+    .unwrap();
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    let claim = tokio::spawn({
+        let cluster = cluster.clone();
+        let set_id = set_id.clone();
+        async move { cluster.claim(&set_id, "w2").await }
+    });
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    let l0 = state_number(&cluster, A, &database, "applied_lsn").await;
+    let l0_fence = state_number(&cluster, A, &database, "applied_fence").await;
+    let writer_fence = stored_fence(&cluster, A, &database).await;
+    let reference_rows = rows(&cluster, A, &database).await;
+    let extra = rows(&cluster, B, &database).await;
+    assert!(
+        extra.contains("extra"),
+        "the extra row was already gone: {extra}"
+    );
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
+    cluster.hold_snapshot_at(Some(SnapshotStage::Empty));
+    wait_stage(&cluster, SnapshotStage::Empty).await;
+    not_imported(&cluster, &database).await;
+    assert!(
+        !log_of(&cluster, B, &database).await.contains(&5),
+        "the extra log entry survived the empty stage"
+    );
+    assert_eq!(applied(&cluster, A, &database).await, l0);
+    assert_eq!(rows(&cluster, A, &database).await, reference_rows);
+    cluster.hold_snapshot_at(Some(SnapshotStage::State));
+    wait_stage(&cluster, SnapshotStage::State).await;
+    assert_eq!(
+        state_number(&cluster, B, &database, "applied_lsn").await,
+        l0
+    );
+    assert_eq!(
+        state_number(&cluster, B, &database, "applied_fence").await,
+        l0_fence
+    );
+    assert_eq!(stored_fence(&cluster, B, &database).await, writer_fence);
+    cluster.hold_snapshot_at(None);
+    claim.await.unwrap().unwrap().unwrap();
+    same_copies(&cluster, &set_id, &database, l0).await;
+    assert!(!rows(&cluster, A, &database).await.contains("extra"));
+    assert!(!rows(&cluster, B, &database).await.contains("extra"));
+    assert_eq!(cluster.snapshots(), 1);
+    drop_set(&cluster, &database).await;
+}
+
+/// Divergent. An entry committed only on :28732, under the old fence. The
+/// takeover's write waits for ack. Resuming :28732 answers `divergent`, the
+/// snapshot rebuilds it, and the write returns that lsn. The owner is not
+/// called (divergence.md step 4, plain owner). The reference does not move
+/// back. One snapshot.
+#[tokio::test]
+async fn divergent_write_rebuilds() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    let old_fence = log_fence_of(&cluster, A, &database, 3).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        &format!(
+            "UPSERT _repl_log:4 CONTENT {{ fence: {old_fence}, tag: 't', body: {{ statements: [] }}, at: time::now() }};
+             UPDATE _repl:state SET applied_lsn = 4, applied_fence = {old_fence};
+             UPSERT item:onlyb CONTENT {{ n: 1 }};"
+        ),
+    )
+    .await
+    .unwrap();
+    let _paused = Paused::search_1();
+    let mut next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    let hooks = Arc::new(Rec {
+        lost: AtomicUsize::new(0),
+        rebuilds: AtomicUsize::new(0),
+        tags: Mutex::new(Vec::new()),
+    });
+    next.set_owner(Arc::clone(&hooks) as Arc<dyn Owner>);
+    let next = Arc::new(next);
+    let write = tokio::spawn({
+        let next = Arc::clone(&next);
+        let set_id = set_id.clone();
+        async move { next.write(&set_id, doc(4), "t").await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while applied(&cluster, A, &database).await < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "the write did not land on :28731"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let floor = applied(&cluster, A, &database).await;
+    drop(_paused);
+    assert_eq!(write.await.unwrap().unwrap(), 4);
+    assert!(
+        applied(&cluster, A, &database).await >= floor,
+        "the reference moved back"
+    );
+    assert_eq!(cluster.snapshots(), 1);
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0, "lost was called");
+    assert_eq!(
+        hooks.rebuilds.load(Ordering::Relaxed),
+        0,
+        "rebuild was called"
+    );
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    same_copies(&cluster, &set_id, &database, 4).await;
+    assert!(!rows(&cluster, B, &database).await.contains("onlyb"));
+    drop_set(&cluster, &database).await;
+}
+
+/// Not a shard. A layout shard with a divergent tip stays `failed`. No
+/// snapshot runs, and the other copy is not emptied.
+#[tokio::test]
+async fn a_shard_is_not_snapshotted() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = shard_set(&cluster).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 4).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:4 SET fence = 0; UPDATE _repl:state SET applied_fence = 0;",
+    )
+    .await
+    .unwrap();
+    let kept = rows(&cluster, A, &database).await;
+    cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    assert_eq!(state(&cluster, &set_id, B.0).await, "failed");
+    assert_eq!(cluster.snapshots(), 0, "a layout shard was snapshotted");
+    assert_eq!(rows(&cluster, A, &database).await, kept);
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
+    assert_eq!(log_fence_of(&cluster, B, &database, 4).await, 0);
+    drop_set(&cluster, &database).await;
+}
+
+// ---------------------------------------------------------------------------
+// divergence.md step 4: a commit set reports the extra tail before remove.
+// ---------------------------------------------------------------------------
+
+async fn commit_set(cluster: &Cluster, ack: i32) -> (String, String) {
+    let db_id = format!("d{}", uuid_ish());
+    let set_id = format!("{db_id}:commit");
+    let database = format!("recover_{}", uuid_ish());
+    cluster
+        .upsert_layout(&LayoutRow {
+            db_id: db_id.clone(),
+            commit_set: set_id.clone(),
+            epoch: 1,
+            shard_count: 1,
+            shard_count_next: None,
+            replica_count: 2,
+            shard_ack: 1,
+        })
+        .await
+        .unwrap();
+    for ((node, url), zone) in [A, B].into_iter().zip(["z1", "z2"]) {
+        cluster
+            .upsert_node(node, "search", url, zone, 1, "up")
+            .await
+            .unwrap();
+    }
+    cluster
+        .upsert_set(&SetRow {
+            set_id: set_id.clone(),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: database.clone(),
+            copies: 2,
+            ack,
+            lease: format!("writer:{set_id}"),
+        })
+        .await
+        .unwrap();
+    for (node, _) in [A, B] {
+        cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
+    }
+    cluster.ensure(&set_id).await.unwrap();
+    (set_id, database)
+}
+
+fn recording() -> Arc<Rec> {
+    Arc::new(Rec {
+        lost: AtomicUsize::new(0),
+        rebuilds: AtomicUsize::new(0),
+        tags: Mutex::new(Vec::new()),
+    })
+}
+
+async fn log_tag(cluster: &Cluster, (node, url): (&str, &str), database: &str, lsn: i64) -> String {
+    raw(
+        cluster,
+        node,
+        url,
+        NS,
+        database,
+        &format!("SELECT VALUE tag FROM ONLY _repl_log:{lsn};"),
+    )
+    .await
+    .unwrap_or_default()
+}
+
+/// Lost before remove. The extra tail is one tagged entry. At `export` that
+/// tag has been reported and the entry is still on :28732. After the snapshot
+/// the tag is on neither copy.
+#[tokio::test]
+async fn lost_before_remove() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = commit_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 4).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:4 SET fence = 0, tag = 'kept';
+         UPDATE _repl:state SET applied_fence = 0;",
+    )
+    .await
+    .unwrap();
+    let hooks = recording();
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    let claim = tokio::spawn({
+        let cluster = cluster.clone();
+        let set_id = set_id.clone();
+        let owner = Arc::clone(&hooks) as Arc<dyn Owner>;
+        async move { cluster.claim_with(&set_id, "w2", Some(owner)).await }
+    });
+    wait_stage(&cluster, SnapshotStage::Export).await;
+    assert_eq!(
+        hooks.lost.load(Ordering::Relaxed),
+        1,
+        "lost was not called once"
+    );
+    assert_eq!(
+        hooks.tags.lock().unwrap().clone(),
+        vec![vec!["kept".to_string()]]
+    );
+    assert_eq!(hooks.rebuilds.load(Ordering::Relaxed), 0);
+    assert!(
+        log_tag(&cluster, B, &database, 4).await.contains("kept"),
+        "the extra entry was removed before lost"
+    );
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
+    cluster.hold_snapshot_at(None);
+    claim.await.unwrap().unwrap().unwrap();
+    same_copies(&cluster, &set_id, &database, 4).await;
+    assert!(!log_tag(&cluster, A, &database, 4).await.contains("kept"));
+    assert!(!log_tag(&cluster, B, &database, 4).await.contains("kept"));
+    drop_set(&cluster, &database).await;
+}
+
+/// Hole skipped. The extra tail is a `hole` and then one tagged entry. `lost`
+/// receives the tagged entry and never `hole`.
+#[tokio::test]
+async fn hole_skipped() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = commit_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 4).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:4 SET fence = 0, tag = 'hole';
+         UPSERT _repl_log:5 CONTENT { fence: 0, tag: 'kept', body: { statements: [] }, at: time::now() };
+         UPDATE _repl:state SET applied_lsn = 5, applied_fence = 0;",
+    )
+    .await
+    .unwrap();
+    let hooks = recording();
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    let claim = tokio::spawn({
+        let cluster = cluster.clone();
+        let set_id = set_id.clone();
+        let owner = Arc::clone(&hooks) as Arc<dyn Owner>;
+        async move { cluster.claim_with(&set_id, "w2", Some(owner)).await }
+    });
+    wait_stage(&cluster, SnapshotStage::Export).await;
+    let reported = hooks.tags.lock().unwrap().clone();
+    assert_eq!(reported, vec![vec!["kept".to_string()]]);
+    assert!(
+        reported.iter().flatten().all(|tag| tag != "hole"),
+        "hole was reported: {reported:?}"
+    );
+    assert!(log_tag(&cluster, B, &database, 4).await.contains("hole"));
+    assert!(log_tag(&cluster, B, &database, 5).await.contains("kept"));
+    cluster.hold_snapshot_at(None);
+    claim.await.unwrap().unwrap().unwrap();
+    same_copies(&cluster, &set_id, &database, 4).await;
+    assert!(!log_tag(&cluster, B, &database, 4).await.contains("hole"));
+    drop_set(&cluster, &database).await;
+}
+
+async fn until_state(cluster: &Cluster, set_id: &str, node: &str, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state(cluster, set_id, node).await != want {
+        assert!(Instant::now() < deadline, "{node} did not become {want}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct FieldOwner {
+    lost: AtomicUsize,
+}
+
+impl Owner for FieldOwner {
+    fn schema<'a>(&'a self, _set: &'a str) -> BoxFut<'a, anyhow::Result<Vec<String>>> {
+        Box::pin(async {
+            Ok(vec![
+                "DEFINE TABLE IF NOT EXISTS item SCHEMALESS;".into(),
+                "DEFINE FIELD OVERWRITE n ON item TYPE int;".into(),
+            ])
+        })
+    }
+
+    fn rebuild<'a>(&'a self, _set: &'a str) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn lost<'a>(&'a self, _set: &'a str, _tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
+        self.lost.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Version mismatch. :28732 rejects the body once. Its version string differs,
+/// so it becomes `failed`. No snapshot, nothing further is sent, and the call
+/// is still waiting. :28731 does not move back.
+#[tokio::test]
+async fn version_mismatch() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 3).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodyOnce));
+    cluster.set_version(&set_id, B.0, Some("0.0.0-test"));
+    let write = {
+        let (writer, set_id) = (writer.clone(), set_id.clone());
+        tokio::spawn(async move { writer.write(&set_id, doc(4), "t").await })
+    };
+    until_state(&cluster, &set_id, B.0, "failed").await;
+    let floor = applied(&cluster, A, &database).await;
+    assert_eq!(cluster.snapshots(), 0);
+    let sent = cluster.sends_to(&set_id, B.0);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        cluster.sends_to(&set_id, B.0),
+        sent,
+        "a failed copy was sent"
+    );
+    assert_eq!(applied(&cluster, A, &database).await, floor);
+    assert!(!write.is_finished(), "the call returned without ack 2");
+    write.abort();
+    drop_set(&cluster, &database).await;
+}
+
+/// Schema drift. The owner's field definition uses `OVERWRITE`. :28732's
+/// `ASSERT` rejects the next body. `ensure` restores the definition, one
+/// resend applies, and the copy is `in_sync`. No snapshot.
+#[tokio::test]
+async fn schema_drift() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let mut writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let hooks = Arc::new(FieldOwner {
+        lost: AtomicUsize::new(0),
+    });
+    writer.set_owner(Arc::clone(&hooks) as Arc<dyn Owner>);
+    write_n(&writer, &set_id, 1, 3).await;
+    let sent = cluster.sends_to(&set_id, B.0);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "DEFINE TABLE IF NOT EXISTS item SCHEMALESS;
+         DEFINE FIELD OVERWRITE n ON item TYPE int ASSERT $value > 1000;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(writer.write(&set_id, doc(4), "t").await.unwrap(), 4);
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    assert_eq!(cluster.snapshots(), 0, "a schema repair was snapshotted");
+    assert_eq!(
+        cluster.sends_to(&set_id, B.0),
+        sent + 2,
+        "the repair was not exactly one resend"
+    );
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0);
+    same_copies(&cluster, &set_id, &database, 4).await;
+    drop_set(&cluster, &database).await;
+}
+
+/// Schema already matches. The body fails once and `ensure` changes nothing,
+/// so there is no resend. The snapshot's `empty` and `state` stops match the
+/// committed copy. The call returns that lsn. `lost` is not called.
+#[tokio::test]
+async fn schema_already_matches() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let mut writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let hooks = recording();
+    writer.set_owner(Arc::clone(&hooks) as Arc<dyn Owner>);
+    let writer = std::sync::Arc::new(writer);
+    write_n(&writer, &set_id, 1, 3).await;
+    let sent = cluster.sends_to(&set_id, B.0);
+    cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodyOnce));
+    cluster.hold_snapshot_at(Some(SnapshotStage::Empty));
+    let write = {
+        let (writer, set_id) = (writer.clone(), set_id.clone());
+        tokio::spawn(async move { writer.write(&set_id, doc(4), "t").await })
+    };
+    wait_stage(&cluster, SnapshotStage::Empty).await;
+    assert_eq!(
+        cluster.sends_to(&set_id, B.0),
+        sent + 1,
+        "ensure changed nothing, so the body was resent"
+    );
+    not_imported(&cluster, &database).await;
+    let kept = rows(&cluster, A, &database).await;
+    let l0 = state_number(&cluster, A, &database, "applied_lsn").await;
+    let l0_fence = state_number(&cluster, A, &database, "applied_fence").await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::State));
+    wait_stage(&cluster, SnapshotStage::State).await;
+    assert_eq!(rows(&cluster, A, &database).await, kept);
+    assert_eq!(
+        state_number(&cluster, B, &database, "applied_lsn").await,
+        l0
+    );
+    assert_eq!(
+        state_number(&cluster, B, &database, "applied_fence").await,
+        l0_fence
+    );
+    cluster.hold_snapshot_at(None);
+    assert_eq!(write.await.unwrap().unwrap(), 4);
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0);
+    assert_eq!(applied(&cluster, A, &database).await, l0);
+    drop_set(&cluster, &database).await;
+}
+
+/// Rejected body. :28732 fails the body once, then the snapshot rebuilds it.
+/// The waiting call returns that lsn. :28731 does not move back. `lost` is
+/// not called.
+#[tokio::test]
+async fn rejected_body() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let mut writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let hooks = recording();
+    writer.set_owner(Arc::clone(&hooks) as Arc<dyn Owner>);
+    write_n(&writer, &set_id, 1, 3).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodyOnce));
+    assert_eq!(writer.write(&set_id, doc(4), "t").await.unwrap(), 4);
+    assert_eq!(applied(&cluster, A, &database).await, 4);
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    assert_eq!(cluster.snapshots(), 1);
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0);
+    same_copies(&cluster, &set_id, &database, 4).await;
+    drop_set(&cluster, &database).await;
+}
+
+/// Rejected after rebuild. :28732 fails every body. One snapshot runs, the
+/// same entry is refused again, and the copy is `failed`. Nothing is sent
+/// after that. The call is still waiting.
+#[tokio::test]
+async fn rejected_after_rebuild() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let mut writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let hooks = recording();
+    writer.set_owner(Arc::clone(&hooks) as Arc<dyn Owner>);
+    let writer = std::sync::Arc::new(writer);
+    write_n(&writer, &set_id, 1, 3).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodyAlways));
+    let write = {
+        let (writer, set_id) = (writer.clone(), set_id.clone());
+        tokio::spawn(async move { writer.write(&set_id, doc(4), "t").await })
+    };
+    until_state(&cluster, &set_id, B.0, "failed").await;
+    assert_eq!(cluster.snapshots(), 1);
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0);
+    let floor = applied(&cluster, A, &database).await;
+    let sent = cluster.sends_to(&set_id, B.0);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(cluster.sends_to(&set_id, B.0), sent);
+    assert_eq!(cluster.snapshots(), 1, "a second snapshot ran");
+    assert_eq!(applied(&cluster, A, &database).await, floor);
+    assert!(!write.is_finished(), "the call returned without ack 2");
+    write.abort();
+    drop_set(&cluster, &database).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,11 +2069,9 @@ async fn resource_error_is_resent() {
     drop_set(&cluster, &database).await;
 }
 
-/// Refused copy: `ack` 2, :28732 rejects every body. :28731 commits entry 4 and
-/// keeps it: its position never goes back. :28732 is `refused`; over 3 s at a
-/// 200 ms probe, and on an explicit catch-up, it is sent nothing. The call has
-/// not returned, a second write gets no new lsn, and the set is red. Repair is
-/// recover.md step 6.
+/// Refused copy: `ack` 2, :28732 rejects every body. Repair snapshots once,
+/// the same entry is refused again, and the copy is `failed`. Nothing is sent
+/// after that. :28731 keeps entry 4. The call has not returned.
 #[tokio::test]
 async fn refused_copy() {
     let _guard = lock();
@@ -1045,27 +2084,23 @@ async fn refused_copy() {
         let (writer, set_id) = (writer.clone(), set_id.clone());
         tokio::spawn(async move { writer.write(&set_id, doc(4), "t").await })
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while state(&cluster, &set_id, B.0).await != "refused" {
-        assert!(Instant::now() < deadline, ":28732 never became refused");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until_state(&cluster, &set_id, B.0, "failed").await;
+    assert_eq!(cluster.snapshots(), 1, "a second snapshot ran");
     assert_eq!(
         applied(&cluster, A, &database).await,
         4,
         ":28731 kept entry 4"
     );
     let sent = cluster.sends_to(&set_id, B.0);
-    let watch_until = Instant::now() + Duration::from_secs(3);
+    let watch_until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < watch_until {
         assert_eq!(applied(&cluster, A, &database).await, 4, ":28731 went back");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = writer.catch_up(&set_id).await;
     assert_eq!(
         cluster.sends_to(&set_id, B.0),
         sent,
-        "a refused copy was sent a resend or a catch-up"
+        "a failed copy was sent another entry"
     );
     assert!(!first.is_finished(), "the call returned without ack 2");
     let second = {
@@ -1074,7 +2109,7 @@ async fn refused_copy() {
     };
     still_waiting(&second, Duration::from_millis(500)).await;
     assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
-    assert_eq!(state(&cluster, &set_id, B.0).await, "refused");
+    assert_eq!(state(&cluster, &set_id, B.0).await, "failed");
     assert_eq!(cluster.health(&set_id).await.unwrap(), Health::Red);
     first.abort();
     second.abort();
@@ -1227,9 +2262,9 @@ async fn timeout_write(writer: &Writer, set_id: &str, n: i64) -> anyhow::Result<
         .expect("the write must not hang")
 }
 
-/// `ack` 1, as on a search shard: :28731 acks, so the call returns. :28732's
-/// rejection arrives after: it is `refused`, not `lagging`, and later entries
-/// are not sent to it.
+/// `ack` 1, as on a search shard: :28731 acks, so the call returns. :28732
+/// rejects every body. Repair snapshots once, the same entry is refused again,
+/// and the copy is `failed`. Later entries are not sent to it.
 #[tokio::test]
 async fn late_refusal_after_ack() {
     let _guard = lock();
@@ -1239,17 +2274,14 @@ async fn late_refusal_after_ack() {
     write_n(&writer, &set_id, 1, 2).await;
     cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodyAlways));
     assert_eq!(timeout_write(&writer, &set_id, 3).await.unwrap(), 3);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while state(&cluster, &set_id, B.0).await != "refused" {
-        assert!(Instant::now() < deadline, ":28732 never became refused");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until_state(&cluster, &set_id, B.0, "failed").await;
+    assert_eq!(cluster.snapshots(), 1);
     let sent = cluster.sends_to(&set_id, B.0);
     write_n(&writer, &set_id, 4, 6).await;
     assert_eq!(
         cluster.sends_to(&set_id, B.0),
         sent,
-        "entries went to a refused copy"
+        "entries went to a failed copy"
     );
     assert_eq!(cluster.health(&set_id).await.unwrap(), Health::Yellow);
     drop_set(&cluster, &database).await;
@@ -1264,6 +2296,9 @@ async fn finish_does_not_revive_a_refused_copy() {
     let (set_id, database) = plain_set(&cluster, 1).await;
     let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
     write_n(&writer, &set_id, 1, 3).await;
+    // The repair snapshot waits here, so `finish` of the catch-up already on
+    // the lane is what the state check sees.
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
     cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodySlowOnce));
     let write4 = spawn_write(&writer, &set_id, 4);
     let on_a = Instant::now() + Duration::from_secs(2);
@@ -1318,6 +2353,7 @@ async fn finish_does_not_revive_a_refused_copy() {
         "entries went to a refused copy"
     );
     assert_eq!(cluster.health(&set_id).await.unwrap(), Health::Yellow);
+    cluster.hold_snapshot_at(None);
     drop_set(&cluster, &database).await;
 }
 
@@ -1744,45 +2780,84 @@ async fn ack_1_claim_reads_every_reachable_copy() {
         4,
         "the claim continued from :28732"
     );
-    assert_eq!(applied(&cluster, B, &database).await, 4, ":28732 was not filled");
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        4,
+        ":28732 was not filled"
+    );
     assert_eq!(next.write(&set_id, doc(5), "t").await.unwrap(), 5);
     drop_set(&cluster, &database).await;
 }
 
-/// The writer stops after :28731 commits entry 4 and before :28732 does. The
-/// next claim fences both copies without moving `applied_lsn`, takes :28731 as
-/// the reference, and fills :28732 with that old-fence entry.
+/// The writer stops after :28731 commits entry 4 and while the send to :28732
+/// is still in flight. The next claim fences both copies, and :28732 either
+/// takes 4 under the old fence before that fence write or refuses the late
+/// send `fenced` and receives 4 from the fill. The reference's `applied_lsn`
+/// does not move (L3).
 #[tokio::test]
 async fn takeover() {
     let _guard = lock();
     let cluster = cluster().await;
     let (set_id, database) = plain_set(&cluster, 1).await;
-    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
     let old_fence = writer.fence();
     write_n(&writer, &set_id, 1, 3).await;
-    cluster.set_fault(&set_id, B.0, Some(Fault::DropConnection));
-    assert_eq!(writer.write(&set_id, doc(4), "t").await.unwrap(), 4);
+    cluster.set_fault(&set_id, B.0, Some(Fault::HoldSend));
+    let write = spawn_write(&writer, &set_id, 4);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while state(&cluster, &set_id, B.0).await != "lagging"
+    while cluster.hold_sends(&set_id, B.0) == 0
+        || applied(&cluster, A, &database).await != 4
         || applied(&cluster, B, &database).await != 3
     {
         assert!(
             Instant::now() < deadline,
-            ":28732 took entry 4 or never went lagging (applied {}, state {})",
+            "entry 4 was not in flight (:28731 {}, :28732 {}, held {})",
+            applied(&cluster, A, &database).await,
             applied(&cluster, B, &database).await,
-            state(&cluster, &set_id, B.0).await
+            cluster.hold_sends(&set_id, B.0)
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(applied(&cluster, A, &database).await, 4);
+    assert_eq!(write.await.unwrap().unwrap(), 4, "ack 1 returned on :28731");
+    assert_eq!(
+        state(&cluster, &set_id, B.0).await,
+        "in_sync",
+        "the in-flight send was already settled lagging"
+    );
+    assert!(!writer.is_stopped());
     writer.stop_renew();
     cluster
         .expire_lease(&format!("writer:{set_id}"))
         .await
         .unwrap();
-    drop(writer);
+    let claim = {
+        let cluster = cluster.clone();
+        let set_id = set_id.clone();
+        tokio::spawn(async move { cluster.claim(&set_id, "w2").await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while stored_fence(&cluster, B, &database).await <= old_fence {
+        assert!(
+            Instant::now() < deadline,
+            "the claim never stored the new fence on :28732"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        3,
+        "the held send landed before the fence"
+    );
     cluster.set_fault(&set_id, B.0, None);
-    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    let next = claim.await.unwrap().unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !writer.is_stopped() {
+        assert!(
+            Instant::now() < deadline,
+            "the late send was not refused fenced"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(next.fence() > old_fence);
     assert_eq!(
         stored_fence(&cluster, A, &database).await,
@@ -1799,7 +2874,11 @@ async fn takeover() {
         4,
         "the fence write moved :28731"
     );
-    assert_eq!(applied(&cluster, B, &database).await, 4, ":28732 was not filled");
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        4,
+        ":28732 was not filled"
+    );
     assert_eq!(
         fence_of(&cluster, B, &database).await,
         old_fence,
@@ -1829,6 +2908,67 @@ async fn takeover() {
     drop_set(&cluster, &database).await;
 }
 
+/// The first fill send to :28732 fails, so the first pass would return with
+/// it still at 3. Both copies are in the read set. The claim re-reads that
+/// set and does not return until :28732 holds the head (M4). The probe is
+/// off, and the check is the position at the moment `claim` returns.
+#[tokio::test]
+async fn the_claim_fills_a_copy_still_behind() {
+    let _guard = lock();
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = cluster_with(slow).await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::DropConnection));
+    assert_eq!(writer.write(&set_id, doc(4), "t").await.unwrap(), 4);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state(&cluster, &set_id, B.0).await != "lagging"
+        || applied(&cluster, B, &database).await != 3
+    {
+        assert!(
+            Instant::now() < deadline,
+            ":28732 took entry 4 or never went lagging (applied {}, state {})",
+            applied(&cluster, B, &database).await,
+            state(&cluster, &set_id, B.0).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(applied(&cluster, A, &database).await, 4);
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    cluster.set_fault(&set_id, B.0, None);
+    // One dropped send: the first pass's fill fails and leaves :28732 at 3.
+    // The retry is the recheck, and it has to finish before `claim` returns.
+    cluster.set_fault(&set_id, B.0, Some(Fault::DropConnectionSlowOnce));
+    let started = Instant::now();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "the claim waited out a source, not the recheck: {elapsed:?}"
+    );
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        4,
+        "claim returned with :28732 still behind"
+    );
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
+    assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4]);
+    assert_eq!(
+        state(&cluster, &set_id, B.0).await,
+        "in_sync",
+        ":28732 was left lagging"
+    );
+    assert_eq!(next.write(&set_id, doc(5), "t").await.unwrap(), 5);
+    drop_set(&cluster, &database).await;
+}
+
 /// `ack` 2. Both copies hold the same tip, but Postgres still calls :28732
 /// `lagging`. The claim puts :28732 back in the live stream. :28731 then
 /// drops the next write, and that write still commits on :28732 (H4).
@@ -1841,10 +2981,7 @@ async fn copy_at_the_head_is_a_live_target() {
     write_n(&writer, &set_id, 1, 3).await;
     assert_eq!(applied(&cluster, A, &database).await, 3);
     assert_eq!(applied(&cluster, B, &database).await, 3);
-    cluster
-        .upsert_copy(&set_id, B.0, "lagging")
-        .await
-        .unwrap();
+    cluster.upsert_copy(&set_id, B.0, "lagging").await.unwrap();
     writer.stop_renew();
     cluster
         .expire_lease(&format!("writer:{set_id}"))
@@ -1874,9 +3011,9 @@ async fn copy_at_the_head_is_a_live_target() {
     drop_set(&cluster, &database).await;
 }
 
-/// Same lsn, different fence: :28732 holds a divergent tip. The claim must
-/// not promote it or use it as a catch-up source — it is `failed` until
-/// repair (N3). The next write goes only to the copy with the valid tip.
+/// Same lsn, different fence: :28732 holds a divergent tip. While the rebuild
+/// is held the copy is `failed` and is not the reference. Releasing the
+/// snapshot puts the reference's tip back, and the next write lands on both.
 #[tokio::test]
 async fn a_divergent_tip_is_quarantined() {
     let _guard = lock();
@@ -1890,7 +3027,6 @@ async fn a_divergent_tip_is_quarantined() {
         .await
         .unwrap();
     drop(writer);
-    // Rewrite history at the tip of :28732: same lsn 4, a lower fence.
     raw(
         &cluster,
         B.0,
@@ -1901,23 +3037,1064 @@ async fn a_divergent_tip_is_quarantined() {
     )
     .await
     .unwrap();
-    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    let claim = tokio::spawn({
+        let cluster = cluster.clone();
+        let set_id = set_id.clone();
+        async move { cluster.claim(&set_id, "w2").await }
+    });
+    wait_stage(&cluster, SnapshotStage::L0).await;
     assert_eq!(
         state(&cluster, &set_id, B.0).await,
         "failed",
         "a divergent tip was not quarantined"
     );
-    assert_eq!(
-        state(&cluster, &set_id, A.0).await,
-        "in_sync",
-        ":28731 holds the valid tip"
-    );
+    assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
+    cluster.hold_snapshot_at(None);
+    let next = claim.await.unwrap().unwrap().unwrap();
+    assert_eq!(state(&cluster, &set_id, A.0).await, "in_sync");
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4]);
     assert_eq!(next.write(&set_id, doc(5), "t").await.unwrap(), 5);
     assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4, 5]);
+    assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4, 5]);
+    drop_set(&cluster, &database).await;
+}
+
+const G: (&str, &str) = ("g8000", "http://127.0.0.1:28730");
+
+async fn log_fence_of(
+    cluster: &Cluster,
+    (node, url): (&str, &str),
+    database: &str,
+    lsn: i64,
+) -> i64 {
+    let row = raw(
+        cluster,
+        node,
+        url,
+        NS,
+        database,
+        &format!("SELECT VALUE fence FROM ONLY _repl_log:{lsn};"),
+    )
+    .await
+    .unwrap();
+    row.trim()
+        .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
+        .parse()
+        .unwrap_or(-1)
+}
+
+/// `ack` 2, three copies. :28731 is `in_sync` at 4. :28732 is `lagging` at 9.
+/// The graph copy is `lagging` at 3. The claim's reference is :28732, and the
+/// fill of the copy at 3 reads that log. It does not wait on :28731, which has
+/// no entry 5 (M2).
+#[tokio::test]
+async fn the_fill_reads_the_reference() {
+    let _guard = lock();
+    let up = docker(&[
+        "compose",
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "120",
+        "surreal-graph",
+    ]);
+    assert!(
+        up.status.success(),
+        "graph\n{}\n{}",
+        String::from_utf8_lossy(&up.stderr),
+        String::from_utf8_lossy(&up.stdout)
+    );
+    wait_port(28730);
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = cluster_with(slow).await;
+    let set_id = format!("r{}", uuid_ish());
+    let database = format!("recover_{}", uuid_ish());
+    for ((node, url), zone) in [A, B, G].into_iter().zip(["z1", "z2", "z0"]) {
+        cluster
+            .upsert_node(node, "search", url, zone, 1, "up")
+            .await
+            .unwrap();
+    }
+    cluster
+        .upsert_set(&SetRow {
+            set_id: set_id.clone(),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: database.clone(),
+            copies: 3,
+            ack: 2,
+            lease: format!("writer:{set_id}"),
+        })
+        .await
+        .unwrap();
+    for (node, _) in [A, B, G] {
+        cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
+    }
+    cluster.ensure(&set_id).await.unwrap();
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 9).await;
+    let want: Vec<i64> = (1..=9).collect();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while log_of(&cluster, A, &database).await != want
+        || log_of(&cluster, B, &database).await != want
+        || log_of(&cluster, G, &database).await != want
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the three copies did not share 1..=9"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    let fence3 = log_fence_of(&cluster, B, &database, 3).await;
+    let fence4 = log_fence_of(&cluster, B, &database, 4).await;
+    raw(
+        &cluster,
+        A.0,
+        A.1,
+        NS,
+        &database,
+        &format!("DELETE _repl_log:5..=9; UPDATE _repl:state SET applied_lsn = 4, applied_fence = {fence4};"),
+    )
+    .await
+    .unwrap();
+    raw(
+        &cluster,
+        G.0,
+        G.1,
+        NS,
+        &database,
+        &format!("DELETE _repl_log:4..=9; UPDATE _repl:state SET applied_lsn = 3, applied_fence = {fence3};"),
+    )
+    .await
+    .unwrap();
+    cluster.upsert_copy(&set_id, A.0, "in_sync").await.unwrap();
+    cluster.upsert_copy(&set_id, B.0, "lagging").await.unwrap();
+    cluster.upsert_copy(&set_id, G.0, "lagging").await.unwrap();
+    let started = Instant::now();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the fill waited on the short in_sync copy ({:?})",
+        started.elapsed()
+    );
     assert_eq!(
-        log_of(&cluster, B, &database).await,
-        vec![1, 2, 3, 4],
-        ":28732 received an entry while quarantined"
+        log_of(&cluster, G, &database).await,
+        want,
+        "the copy at 3 was not filled to the reference"
+    );
+    assert_eq!(log_of(&cluster, B, &database).await, want);
+    for lsn in 1..=9 {
+        assert_eq!(
+            log_fence_of(&cluster, G, &database, lsn).await,
+            log_fence_of(&cluster, B, &database, lsn).await,
+            "lsn {lsn} did not come from :28732"
+        );
+    }
+    assert_eq!(
+        log_of(&cluster, A, &database).await,
+        want,
+        ":28731 was not filled from the reference"
+    );
+    drop(next);
+    for (node, url) in [A, B, G] {
+        let _ = remove_database(&cluster, node, url, NS, &database).await;
+    }
+}
+
+/// `ack` 2. :28732 is `down` and its cached state read would wait forever.
+/// The claim returns from :28731 and does not read :28732 (M3).
+#[tokio::test]
+async fn a_down_node_does_not_hold_the_claim() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 2).await;
+    let old = writer.fence();
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    cluster.block_state(B.0, B.1, true).await.unwrap();
+    cluster
+        .upsert_node(B.0, "search", B.1, "z2", 1, "down")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let claimed = tokio::time::timeout(Duration::from_secs(3), cluster.claim(&set_id, "w2")).await;
+    let next = claimed
+        .expect("claim hung on the down node")
+        .unwrap()
+        .expect("claim");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the claim waited on :28732 ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(
+        cluster.block_state_hits(B.0, B.1).await.unwrap(),
+        0,
+        "the down node was read"
+    );
+    assert_eq!(
+        stored_fence(&cluster, A, &database).await,
+        next.fence(),
+        ":28731 was not the read set"
+    );
+    assert_eq!(
+        stored_fence(&cluster, B, &database).await,
+        old,
+        "the down node was fenced"
+    );
+    cluster.block_state(B.0, B.1, false).await.unwrap();
+    drop(next);
+    drop_set(&cluster, &database).await;
+}
+
+// ---------------------------------------------------------------------------
+// recover.md step 8: a shard is refilled from the commit set.
+// ---------------------------------------------------------------------------
+
+fn graph_up() {
+    let up = docker(&[
+        "compose",
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "120",
+        "surreal-graph",
+    ]);
+    assert!(
+        up.status.success(),
+        "graph\n{}\n{}",
+        String::from_utf8_lossy(&up.stderr),
+        String::from_utf8_lossy(&up.stdout)
+    );
+    wait_port(28730);
+}
+
+struct Lay {
+    db_id: String,
+    commit_db: String,
+    shards: Vec<(String, String)>,
+}
+
+fn lay_item(key: i64, name: &str) -> Item {
+    Item {
+        key,
+        item: format!("item{key}"),
+        tag: "job".into(),
+        rids: vec![format!("row:{key}")],
+        body: Body::new().upsert(&format!("row:{key}"), serde_json::json!({ "name": name })),
+        delete: false,
+    }
+}
+
+fn lay_delete(key: i64) -> Item {
+    Item {
+        key,
+        item: format!("d{key}"),
+        tag: "job".into(),
+        rids: vec![format!("row:{key}")],
+        body: Body::new(),
+        delete: true,
+    }
+}
+
+async fn open_layout(
+    cluster: &Cluster,
+    shards_n: i32,
+    holder: &str,
+    owner: Option<std::sync::Arc<dyn Owner>>,
+) -> (Layout, Lay) {
+    graph_up();
+    for ((node, url), (pool, zone)) in [
+        (G, ("graph", "z0")),
+        (A, ("search", "z1")),
+        (B, ("search", "z2")),
+    ] {
+        cluster
+            .upsert_node(node, pool, url, zone, 1, "up")
+            .await
+            .unwrap();
+    }
+    let id = uuid_ish();
+    let db_id = format!("db{id}");
+    let commit_set = format!("{db_id}:commit");
+    let commit_db = format!("c{id}");
+    let lease = format!("writer:{db_id}");
+    cluster
+        .upsert_set(&SetRow {
+            set_id: commit_set.clone(),
+            pool: "graph".into(),
+            namespace: NS.into(),
+            database: commit_db.clone(),
+            copies: 1,
+            ack: 1,
+            lease: lease.clone(),
+        })
+        .await
+        .unwrap();
+    cluster
+        .upsert_copy(&commit_set, G.0, "in_sync")
+        .await
+        .unwrap();
+    let mut shards = Vec::new();
+    for shard in 0..shards_n {
+        let set_id = shard_set_id(&db_id, 1, shard);
+        let database = format!("s{id}{shard}");
+        cluster
+            .upsert_set(&SetRow {
+                set_id: set_id.clone(),
+                pool: "search".into(),
+                namespace: NS.into(),
+                database: database.clone(),
+                copies: 2,
+                ack: 1,
+                lease: lease.clone(),
+            })
+            .await
+            .unwrap();
+        for (node, _) in [A, B] {
+            cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
+        }
+        shards.push((set_id, database));
+    }
+    cluster
+        .upsert_layout(&LayoutRow {
+            db_id: db_id.clone(),
+            commit_set,
+            epoch: 1,
+            shard_count: shards_n,
+            shard_count_next: None,
+            replica_count: 2,
+            shard_ack: 1,
+        })
+        .await
+        .unwrap();
+    let layout = Layout::open(cluster.clone(), &db_id, holder, owner)
+        .await
+        .expect("layout");
+    (
+        layout,
+        Lay {
+            db_id,
+            commit_db,
+            shards,
+        },
+    )
+}
+
+async fn drop_lay(cluster: &Cluster, lay: &Lay) {
+    let _ = remove_database(cluster, G.0, G.1, NS, &lay.commit_db).await;
+    for (_, database) in &lay.shards {
+        for (node, url) in [A, B] {
+            let _ = remove_database(cluster, node, url, NS, database).await;
+        }
+    }
+}
+
+async fn cursor_of(cluster: &Cluster, (node, url): (&str, &str), database: &str) -> i64 {
+    let text = raw(
+        cluster,
+        node,
+        url,
+        NS,
+        database,
+        "SELECT VALUE commit FROM ONLY _layout:cursor;",
+    )
+    .await
+    .unwrap_or_default();
+    text.trim()
+        .trim_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(0)
+}
+
+async fn row_text(cluster: &Cluster, (node, url): (&str, &str), database: &str) -> String {
+    raw(
+        cluster,
+        node,
+        url,
+        NS,
+        database,
+        "SELECT * FROM row ORDER BY id;",
+    )
+    .await
+    .unwrap_or_default()
+}
+
+/// Shard divergent. One copy of shard 1 holds an entry under the old fence.
+/// Takeover while that node is paused, one new commit, then resume. The copy
+/// is emptied and refilled from the commit set. Its other copy's log is not
+/// read, shard 0 is not refilled, and the owner is not called. A copy that is
+/// only behind is caught up, and nothing is refilled.
+#[tokio::test]
+async fn shard_divergent() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let hooks = recording();
+    let (layout, lay) = open_layout(&cluster, 2, "w", Some(hooks.clone() as Arc<dyn Owner>)).await;
+    layout
+        .write(Body::new(), vec![lay_item(0, "s0"), lay_item(1, "s1")])
+        .await
+        .expect("first commit");
+    let shard1 = lay.shards[1].1.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while log_of(&cluster, B, &shard1).await != log_of(&cluster, A, &shard1).await {
+        assert!(Instant::now() < deadline, "shard 1 copies did not meet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let tip = *log_of(&cluster, A, &shard1).await.last().unwrap();
+    let old_fence = log_fence_of(&cluster, A, &shard1, tip).await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", lay.db_id))
+        .await
+        .unwrap();
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &shard1,
+        &format!(
+            "UPSERT _repl_log:{} CONTENT {{ fence: {old_fence}, tag: 't', body: {{ statements: [] }}, at: time::now() }};
+             UPDATE _repl:state SET applied_lsn = {}, applied_fence = {old_fence};
+             UPSERT row:extra CONTENT {{ name: 'onlyb' }};",
+            tip + 1,
+            tip + 1
+        ),
+    )
+    .await
+    .unwrap();
+    let _paused = Paused::search_1();
+    let hooks2 = recording();
+    let (layout, _) =
+        open_layout_again(&cluster, &lay, "w2", Some(hooks2.clone() as Arc<dyn Owner>)).await;
+    let refills = cluster.refills();
+    layout
+        .write(Body::new(), vec![lay_item(1, "next")])
+        .await
+        .expect("commit while the divergent copy is paused");
+    drop(_paused);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows_a = row_text(&cluster, A, &shard1).await;
+        let rows_b = row_text(&cluster, B, &shard1).await;
+        let cur_a = cursor_of(&cluster, A, &shard1).await;
+        let cur_b = cursor_of(&cluster, B, &shard1).await;
+        let synced = state(&cluster, &lay.shards[1].0, B.0).await == "in_sync";
+        if rows_a == rows_b && cur_a == cur_b && cur_a > 0 && synced && rows_a.contains("next") {
+            assert!(
+                !rows_b.contains("onlyb"),
+                "the extra row survived: {rows_b}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shard 1 was not refilled\nA {rows_a}\nB {rows_b}\ncursor {cur_a} {cur_b}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        cluster.refills(),
+        refills + 1,
+        "shard 0 was refilled, or shard 1 was not"
+    );
+    assert!(
+        layout.catch_up_reads(&lay.shards[0].0).await.is_empty(),
+        "shard 0's log was read"
+    );
+    assert!(
+        layout.catch_up_reads(&lay.shards[1].0).await.is_empty(),
+        "the other copy's log was read: {:?}",
+        layout.catch_up_reads(&lay.shards[1].0).await
+    );
+    assert_eq!(hooks2.lost.load(Ordering::Relaxed), 0);
+    assert_eq!(hooks2.rebuilds.load(Ordering::Relaxed), 0);
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", lay.db_id))
+        .await
+        .unwrap();
+    drop_lay(&cluster, &lay).await;
+
+    // Both copies reachable. The one that is only behind is caught up.
+    let (layout, lay) = open_layout(&cluster, 2, "w", Some(hooks.clone() as Arc<dyn Owner>)).await;
+    layout
+        .write(Body::new(), vec![lay_item(1, "a")])
+        .await
+        .expect("first");
+    layout
+        .write(Body::new(), vec![lay_item(1, "b")])
+        .await
+        .expect("second");
+    let database = lay.shards[1].1.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while log_of(&cluster, B, &database).await != log_of(&cluster, A, &database).await {
+        assert!(Instant::now() < deadline, "copies did not meet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = log_of(&cluster, A, &database).await;
+    let tip = *log.last().unwrap();
+    let prev = tip - 1;
+    let prev_fence = log_fence_of(&cluster, A, &database, prev).await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", lay.db_id))
+        .await
+        .unwrap();
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        &format!(
+            "DELETE _repl_log:{tip}; UPDATE _repl:state SET applied_lsn = {prev}, applied_fence = {prev_fence};"
+        ),
+    )
+    .await
+    .unwrap();
+    let refills = cluster.refills();
+    let (layout, _) = open_layout_again(&cluster, &lay, "behind", None).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while log_of(&cluster, B, &database).await != log_of(&cluster, A, &database).await {
+        assert!(
+            Instant::now() < deadline,
+            "the behind copy was not caught up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(cluster.refills(), refills, "a prefix was refilled");
+    assert!(
+        !layout.catch_up_reads(&lay.shards[1].0).await.is_empty(),
+        "catch-up did not read the other copy"
+    );
+    drop(layout);
+    drop_lay(&cluster, &lay).await;
+}
+
+/// Shard refused. :28732 fails one body. The write acks on :28731. The refused
+/// copy is emptied and refilled from the commit set. :28731 is not rolled back,
+/// and its log is not read.
+#[tokio::test]
+async fn shard_refused() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let hooks = recording();
+    let (layout, lay) = open_layout(&cluster, 2, "w", Some(hooks.clone() as Arc<dyn Owner>)).await;
+    layout
+        .write(Body::new(), vec![lay_item(1, "first")])
+        .await
+        .expect("prime");
+    let set = lay.shards[1].0.clone();
+    let database = lay.shards[1].1.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while log_of(&cluster, B, &database).await != log_of(&cluster, A, &database).await {
+        assert!(Instant::now() < deadline, "copies did not meet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let floor = applied(&cluster, A, &database).await;
+    let refills = cluster.refills();
+    cluster.set_fault(&set, B.0, Some(Fault::RejectBodyOnce));
+    layout
+        .write(Body::new(), vec![lay_item(1, "refused")])
+        .await
+        .expect("acks on :28731");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows_a = row_text(&cluster, A, &database).await;
+        let rows_b = row_text(&cluster, B, &database).await;
+        let same_cursor =
+            cursor_of(&cluster, A, &database).await == cursor_of(&cluster, B, &database).await;
+        if rows_a == rows_b
+            && rows_a.contains("refused")
+            && same_cursor
+            && state(&cluster, &set, B.0).await == "in_sync"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the refused copy was not refilled\nA {rows_a}\nB {rows_b}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(applied(&cluster, A, &database).await >= floor);
+    assert_eq!(cluster.refills(), refills + 1);
+    assert!(layout.catch_up_reads(&set).await.is_empty());
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0);
+    assert_eq!(hooks.rebuilds.load(Ordering::Relaxed), 0);
+    drop(layout);
+    drop_lay(&cluster, &lay).await;
+}
+
+/// Rebuild. Both copies of a commit set are wiped. The owner is called once.
+/// No shard is read.
+#[tokio::test]
+async fn rebuild() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = commit_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    drop(writer);
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    let db_id = set_id.trim_end_matches(":commit");
+    let shard = format!("shard{db_id}");
+    cluster
+        .upsert_set(&SetRow {
+            set_id: format!("{db_id}:1:0"),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: shard.clone(),
+            copies: 1,
+            ack: 1,
+            lease: format!("writer:{set_id}"),
+        })
+        .await
+        .unwrap();
+    cluster
+        .upsert_copy(&format!("{db_id}:1:0"), A.0, "in_sync")
+        .await
+        .unwrap();
+    cluster.ensure(&format!("{db_id}:1:0")).await.unwrap();
+    raw(
+        &cluster,
+        A.0,
+        A.1,
+        NS,
+        &shard,
+        "UPSERT row:canary CONTENT { name: 'keep' };",
+    )
+    .await
+    .unwrap();
+    for (node, url) in [A, B] {
+        remove_database(&cluster, node, url, NS, &database)
+            .await
+            .unwrap();
+    }
+    let reads = cluster.db_reads(&shard);
+    let hooks = recording();
+    let _writer = cluster
+        .claim_with(&set_id, "w2", Some(hooks.clone() as Arc<dyn Owner>))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hooks.rebuilds.load(Ordering::Relaxed), 1);
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0);
+    assert_eq!(cluster.db_reads(&shard), reads, "a shard was read");
+    assert_eq!(cluster.snapshots(), 0);
+    drop(_writer);
+    let _ = remove_database(&cluster, A.0, A.1, NS, &shard).await;
+}
+
+/// Queued takeover. Two commits land while both search nodes are paused. The
+/// next writer applies them to every shard, in order, from the cursor.
+#[tokio::test]
+async fn queued_takeover() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (layout, lay) = open_layout(&cluster, 2, "w", None).await;
+    let paused_a = Paused::search_0();
+    let paused_b = Paused::search_1();
+    layout
+        .write(Body::new(), vec![lay_item(0, "one"), lay_item(1, "one")])
+        .await
+        .expect("first queued commit");
+    layout
+        .write(
+            Body::new(),
+            vec![
+                lay_delete(0),
+                lay_delete(1),
+                lay_item(0, "two"),
+                lay_item(1, "two"),
+            ],
+        )
+        .await
+        .expect("second queued commit");
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", lay.db_id))
+        .await
+        .unwrap();
+    drop(paused_a);
+    drop(paused_b);
+    wait_port(28731);
+    wait_port(28732);
+    let (layout, _) = open_layout_again(&cluster, &lay, "w2", None).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut ready = true;
+        for (_, database) in &lay.shards {
+            for node in [A, B] {
+                let rows = row_text(&cluster, node, database).await;
+                let cursor = cursor_of(&cluster, node, database).await;
+                if cursor < 2 || !rows.contains("two") || rows.contains("one") {
+                    ready = false;
+                }
+            }
+        }
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "queued commits were not applied in order"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(layout);
+    drop_lay(&cluster, &lay).await;
+}
+
+/// Acked copy gone. The entry exists only on :28732. After that node stops,
+/// takeover brings :28731 forward from the commit set. `applied_lsn` is not
+/// written backwards, and the owner is not called.
+#[tokio::test]
+async fn acked_copy_gone() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let hooks = recording();
+    let (layout, lay) = open_layout(&cluster, 1, "w", Some(hooks.clone() as Arc<dyn Owner>)).await;
+    layout
+        .write(Body::new(), vec![lay_item(0, "kept")])
+        .await
+        .expect("both copies");
+    let set = lay.shards[0].0.clone();
+    let database = lay.shards[0].1.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while log_of(&cluster, B, &database).await != log_of(&cluster, A, &database).await {
+        assert!(Instant::now() < deadline, "copies did not meet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let prefix = log_of(&cluster, A, &database).await;
+    cluster.set_fault(&set, A.0, Some(Fault::DropConnection));
+    layout
+        .write(Body::new(), vec![lay_item(0, "onlyb")])
+        .await
+        .expect("acks on :28732");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while log_of(&cluster, B, &database).await.len() <= prefix.len() {
+        assert!(Instant::now() < deadline, ":28732 did not take the entry");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let floor = applied(&cluster, A, &database).await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", lay.db_id))
+        .await
+        .unwrap();
+    let _stopped = Stopped::search_1();
+    let hooks2 = recording();
+    let (layout, _) =
+        open_layout_again(&cluster, &lay, "w2", Some(hooks2.clone() as Arc<dyn Owner>)).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows = row_text(&cluster, A, &database).await;
+        let cursor = cursor_of(&cluster, A, &database).await;
+        if rows.contains("onlyb") && cursor >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the remaining copy was not brought forward: {rows} cursor {cursor}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = log_of(&cluster, A, &database).await;
+    assert!(
+        log.starts_with(&prefix),
+        "applied_lsn was written backwards: {log:?} prefix {prefix:?}"
+    );
+    assert!(applied(&cluster, A, &database).await >= floor);
+    assert!(layout.catch_up_reads(&set).await.is_empty());
+    assert_eq!(hooks2.rebuilds.load(Ordering::Relaxed), 0);
+    assert_eq!(hooks2.lost.load(Ordering::Relaxed), 0);
+    drop(layout);
+    drop(_stopped);
+    drop_lay(&cluster, &lay).await;
+}
+
+/// No catch-up source. The same writer committed on :28732 only. Stopping that
+/// node leaves :28731 with nothing to catch up from. The head is rederived and
+/// the commit is applied after the cursor. The owner is not called.
+#[tokio::test]
+async fn no_catch_up_source() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let hooks = recording();
+    let (layout, lay) = open_layout(&cluster, 1, "w", Some(hooks.clone() as Arc<dyn Owner>)).await;
+    layout
+        .write(Body::new(), vec![lay_item(0, "kept")])
+        .await
+        .expect("both copies");
+    let set = lay.shards[0].0.clone();
+    let database = lay.shards[0].1.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while log_of(&cluster, B, &database).await != log_of(&cluster, A, &database).await {
+        assert!(Instant::now() < deadline, "copies did not meet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let prefix = log_of(&cluster, A, &database).await;
+    let floor = applied(&cluster, A, &database).await;
+    cluster.set_fault(&set, A.0, Some(Fault::DropConnection));
+    layout
+        .write(Body::new(), vec![lay_item(0, "onlyb")])
+        .await
+        .expect("acks on :28732");
+    let _stopped = Stopped::search_1();
+    layout
+        .catch_up(&set)
+        .await
+        .expect("no source becomes a replay");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows = row_text(&cluster, A, &database).await;
+        let cursor = cursor_of(&cluster, A, &database).await;
+        if rows.contains("onlyb") && cursor >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the commit was not applied: {rows} cursor {cursor}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = log_of(&cluster, A, &database).await;
+    assert!(log.starts_with(&prefix), "{log:?} {prefix:?}");
+    assert!(applied(&cluster, A, &database).await >= floor);
+    assert_eq!(hooks.rebuilds.load(Ordering::Relaxed), 0);
+    assert_eq!(hooks.lost.load(Ordering::Relaxed), 0);
+    drop(layout);
+    drop(_stopped);
+    drop_lay(&cluster, &lay).await;
+}
+
+/// Re-open `lay` on a new holder. The databases are the ones `open_layout` made.
+async fn open_layout_again(
+    cluster: &Cluster,
+    lay: &Lay,
+    holder: &str,
+    owner: Option<std::sync::Arc<dyn Owner>>,
+) -> (Layout, ()) {
+    let layout = Layout::open(cluster.clone(), &lay.db_id, holder, owner)
+        .await
+        .expect("takeover");
+    (layout, ())
+}
+
+// ---------------------------------------------------------------------------
+// recover.md step 9: retention.
+// ---------------------------------------------------------------------------
+
+async fn until_applied(cluster: &Cluster, node: (&str, &str), database: &str, lsn: i64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if applied(cluster, node, database).await >= lsn {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{} did not apply {lsn}", node.0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// After every copy applies 100 entries, each copy deletes them with one range
+/// delete. With :28732 down, the entries it lacks stay until a retain limit.
+#[tokio::test]
+async fn retention() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 100).await;
+    until_applied(&cluster, A, &database, 100).await;
+    until_applied(&cluster, B, &database, 100).await;
+    let before = cluster.trims();
+    writer.retain(&set_id).await.expect("retain");
+    assert_eq!(
+        cluster.trims(),
+        before + 2,
+        "each copy deletes the applied prefix with one range delete"
+    );
+    assert!(
+        log_of(&cluster, A, &database).await.is_empty(),
+        ":28731 kept applied entries"
+    );
+    assert!(
+        log_of(&cluster, B, &database).await.is_empty(),
+        ":28732 kept applied entries"
+    );
+    {
+        let _stopped = Stopped::search_1();
+        cluster.disconnect(B.0).await;
+        write_n(&writer, &set_id, 101, 110).await;
+        until_applied(&cluster, A, &database, 110).await;
+        writer.retain(&set_id).await.expect("retain while down");
+        assert_eq!(
+            log_of(&cluster, A, &database).await,
+            (101..=110).collect::<Vec<_>>(),
+            "entries :28732 has not applied were trimmed"
+        );
+    }
+    drop_set(&cluster, &database).await;
+}
+
+/// `REPL_LOG_RETAIN=50` and :28732 down. The log keeps the newest 50.
+/// :28732 returns by snapshot.
+#[tokio::test]
+async fn retention_cap() {
+    let _guard = lock();
+    let mut config = config();
+    config.log_retain_entries = 50;
+    let cluster = cluster_with(config).await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let snapshots = cluster.snapshots();
+    {
+        let _stopped = Stopped::search_1();
+        cluster.disconnect(B.0).await;
+        write_n(&writer, &set_id, 1, 100).await;
+        until_applied(&cluster, A, &database, 100).await;
+        writer.retain(&set_id).await.expect("retain");
+        assert_eq!(
+            log_of(&cluster, A, &database).await,
+            (51..=100).collect::<Vec<_>>(),
+            "the log keeps the newest 50"
+        );
+    }
+    wait_port(28732);
+    writer.catch_up(&set_id).await.expect("snapshot catch-up");
+    assert!(
+        cluster.snapshots() >= snapshots + 1,
+        ":28732 was replayed from entry 1"
+    );
+    assert_eq!(applied(&cluster, B, &database).await, 100);
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    assert_eq!(
+        rows(&cluster, A, &database).await,
+        rows(&cluster, B, &database).await
     );
     drop_set(&cluster, &database).await;
+}
+
+/// Stop both search nodes, write, and trim the commit set past the shard
+/// cursors. Each shard is refilled from `_layout_item` into empty databases.
+/// A doc deleted during the outage is gone, and no `_repl_log` read starts
+/// below `L0`.
+#[tokio::test]
+async fn refill_after_trim() {
+    let _guard = lock();
+    let mut config = config();
+    config.trim_graph = true;
+    let cluster = cluster_with(config).await;
+    let owner = recording();
+    let (layout, lay) =
+        open_layout(&cluster, 2, "w", Some(Arc::clone(&owner) as Arc<dyn Owner>)).await;
+    layout
+        .write(Body::new(), vec![lay_item(0, "keep"), lay_item(1, "drop")])
+        .await
+        .expect("seed");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut ready = true;
+        for (_, database) in &lay.shards {
+            for node in [A, B] {
+                let rows = row_text(&cluster, node, database).await;
+                if database.ends_with('0') && !rows.contains("keep") {
+                    ready = false;
+                }
+                if database.ends_with('1') && !rows.contains("drop") {
+                    ready = false;
+                }
+            }
+        }
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "shards did not take the seed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let refills = cluster.refills();
+    {
+        let _stop_a = Stopped::search_0();
+        let _stop_b = Stopped::search_1();
+        cluster.disconnect(A.0).await;
+        cluster.disconnect(B.0).await;
+        layout
+            .write(Body::new(), vec![lay_delete(1)])
+            .await
+            .expect("delete during the outage");
+        layout.retain().await.expect("trim the commit set");
+    }
+    wait_port(28731);
+    wait_port(28732);
+    let l0 = applied(&cluster, G, &lay.commit_db).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut ready = true;
+        for (index, (_, database)) in lay.shards.iter().enumerate() {
+            for node in [A, B] {
+                let rows = row_text(&cluster, node, database).await;
+                let cursor = cursor_of(&cluster, node, database).await;
+                if cursor < l0 || rows.contains("drop") {
+                    ready = false;
+                }
+                if index == 0 && !rows.contains("keep") {
+                    ready = false;
+                }
+            }
+        }
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shards were not refilled from the item table"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        cluster.refills() >= refills + 4,
+        "each shard copy was emptied and refilled"
+    );
+    let commit = format!("{}:commit", lay.db_id);
+    let mut sets = vec![commit];
+    sets.extend(lay.shards.iter().map(|(set_id, _)| set_id.clone()));
+    for set_id in sets {
+        for (from, _) in layout.catch_up_reads(&set_id).await {
+            assert!(
+                from > l0,
+                "{set_id} read _repl_log from {from}, below L0 {l0}"
+            );
+        }
+    }
+    assert_eq!(owner.rebuilds.load(Ordering::Relaxed), 0);
+    assert_eq!(owner.lost.load(Ordering::Relaxed), 0);
+    drop(layout);
+    drop_lay(&cluster, &lay).await;
 }

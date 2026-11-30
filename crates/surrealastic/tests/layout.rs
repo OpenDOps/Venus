@@ -469,7 +469,9 @@ fn write_replies_are_not_a_task_per_copy() {
         .next()
         .unwrap();
     assert!(
-        late.contains("FuturesUnordered") && late.contains("replies.next()") && !late.contains("mpsc"),
+        late.contains("FuturesUnordered")
+            && late.contains("replies.next()")
+            && !late.contains("mpsc"),
         "settle_late must drain the leftover FuturesUnordered, not a channel of spawned tasks"
     );
 }

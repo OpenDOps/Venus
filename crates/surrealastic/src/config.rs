@@ -17,6 +17,13 @@ pub struct Config {
     pub catchup_batch: u32,
     pub log_retain: Duration,
     pub log_retain_entries: u64,
+    /// Claim, a catch-up that reaches the head, and every `REPL_CATCHUP_BATCH`
+    /// writes run retention. `Writer::retain` runs either way. Recover tests
+    /// that still read a fully applied log leave this off.
+    pub retain_log: bool,
+    /// A graph commit set is not trimmed until step 14 archives it.
+    /// A scratch commit set in a test turns this on.
+    pub trim_graph: bool,
     pub probe: Duration,
     /// How often the router reloads the map when `NOTIFY repl_map` does not fire.
     pub map_reload: Duration,
@@ -51,6 +58,8 @@ impl Config {
             catchup_batch: env_u64("REPL_CATCHUP_BATCH", 500) as u32,
             log_retain: Duration::from_secs(env_u64("REPL_LOG_RETAIN_SECS", 24 * 60 * 60)),
             log_retain_entries: env_u64("REPL_LOG_RETAIN", 1_000_000),
+            retain_log: true,
+            trim_graph: false,
             probe: Duration::from_millis(env_u64("REPL_PROBE_MS", 1_000)),
             map_reload: Duration::from_millis(env_u64("REPL_MAP_RELOAD_MS", 30_000)),
             down: Duration::from_millis(env_u64("REPL_DOWN_MS", 10_000)),

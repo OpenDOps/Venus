@@ -16,9 +16,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::body::Body;
 use crate::cluster::Cluster;
 use crate::guard::Entry;
+use crate::hooks::BoxFut;
 use crate::hooks::Owner;
 use crate::store::{self, LayoutRow};
-use crate::writer::Writer;
+use crate::writer::{ShardFix, Writer};
 
 /// One record the caller wants on the shards that `key` lands on.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,18 +133,67 @@ pub fn shard_set_id(db_id: &str, epoch: i32, shard: i32) -> String {
     format!("{db_id}:{epoch}:{shard}")
 }
 
+/// `{db_id}:{epoch}:{shard}` parsed from the right, so a `db_id` may contain
+/// colons. A plain id and a commit id (`{db_id}:commit`) are not this form.
+fn shard_set_parts(set_id: &str) -> Option<(&str, i32, i32)> {
+    let (rest, shard) = set_id.rsplit_once(':')?;
+    let shard: i32 = shard.parse().ok()?;
+    if shard < 0 {
+        return None;
+    }
+    let (db_id, epoch) = rest.rsplit_once(':')?;
+    if db_id.is_empty() {
+        return None;
+    }
+    let epoch: i32 = epoch.parse().ok()?;
+    Some((db_id, epoch, shard))
+}
+
+/// The id's epoch is this layout's epoch, and the index sits in `shard_count`
+/// or in `shard_count_next` while a resize is open. Both ranges use that epoch.
+fn shard_index_matches(
+    row_epoch: i32,
+    count: i32,
+    next: Option<i32>,
+    epoch: i32,
+    shard: i32,
+) -> bool {
+    epoch == row_epoch && shard >= 0 && (shard < count || next.is_some_and(|n| shard < n))
+}
+
 /// True when `set_id` is a layout shard of some database, not its commit set.
+/// A plain id and a commit id return false without reading `layout_db`. A shard
+/// id reads that one layout row.
 pub async fn is_shard_set(pool: &sqlx::PgPool, set_id: &str) -> anyhow::Result<bool> {
-    let rows = sqlx::query_as::<_, (String, i32, i32, Option<i32>)>(
-        "SELECT db_id, epoch, shard_count, shard_count_next FROM layout_db",
+    let Some((db_id, epoch, shard)) = shard_set_parts(set_id) else {
+        return Ok(false);
+    };
+    let row = sqlx::query_as::<_, (i32, i32, Option<i32>)>(
+        "SELECT epoch, shard_count, shard_count_next FROM layout_db WHERE db_id = $1",
     )
-    .fetch_all(pool)
+    .bind(db_id)
+    .fetch_optional(pool)
     .await
-    .context("layout shards")?;
-    Ok(rows.into_iter().any(|(db, epoch, count, next)| {
-        (0..count).any(|shard| shard_set_id(&db, epoch, shard) == set_id)
-            || next.is_some_and(|n| (0..n).any(|shard| shard_set_id(&db, epoch, shard) == set_id))
-    }))
+    .context("layout shard")?;
+    let Some((row_epoch, count, next)) = row else {
+        return Ok(false);
+    };
+    Ok(shard_index_matches(row_epoch, count, next, epoch, shard))
+}
+
+/// True when `set_id` is some database's commit set (`{db_id}:commit`).
+/// Any other id returns false without reading `layout_db`.
+pub async fn is_commit_set(pool: &sqlx::PgPool, set_id: &str) -> anyhow::Result<bool> {
+    if !set_id.ends_with(":commit") {
+        return Ok(false);
+    }
+    let found: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM layout_db WHERE commit_set = $1 LIMIT 1")
+            .bind(set_id)
+            .fetch_optional(pool)
+            .await
+            .context("commit set")?;
+    Ok(found.is_some())
 }
 
 /// First commit lsn a refill may read from the log. Never `L0` or below.
@@ -294,6 +344,9 @@ impl Layout {
             tcp_probes: tokio::sync::Mutex::new(HashMap::new()),
             homes,
         });
+        let fix: Arc<dyn crate::writer::ShardFix> = inner.clone();
+        inner.writer.set_shard_fix(Arc::downgrade(&fix));
+        drop(fix);
         rebuild_queue(&inner).await?;
         let stop = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -446,7 +499,7 @@ impl Layout {
             if matches!(state.as_deref(), Some("refused") | Some("failed")) {
                 continue;
             }
-            if let Err(err) = self.inner.writer.catch_up_copy(set_id, &node).await {
+            if let Err(err) = self.inner.writer.catch_up_copy(set_id, &node, None).await {
                 first.get_or_insert(err);
             }
         }
@@ -551,6 +604,12 @@ impl Layout {
         self.inner.refill(shard).await
     }
 
+    /// Trim the commit set. Shard cursors do not hold the log open.
+    pub async fn retain(&self) -> anyhow::Result<()> {
+        let commit = self.db().await.commit_set;
+        self.inner.writer.retain(&commit).await
+    }
+
     async fn db(&self) -> LayoutRow {
         self.inner.db.lock().await.clone()
     }
@@ -632,6 +691,13 @@ impl Inner {
     /// lands. Stops at the first one that cannot apply. Caller holds this
     /// shard's apply lock.
     async fn drain_queue(&self, shard: i32) -> anyhow::Result<()> {
+        // The commit log no longer holds what this cursor needs. Drop the
+        // queue and refill from `_layout_item` instead of replaying from 1.
+        if self.trimmed_behind(shard).await? {
+            self.refill_trimmed(shard).await?;
+            self.queue.lock().await.remove(&shard);
+            return Ok(());
+        }
         loop {
             let next = {
                 let queue = self.queue.lock().await;
@@ -757,6 +823,16 @@ impl Inner {
     /// are not at the head. No TCP, no Postgres. Catch-up is queued on the
     /// lane and not awaited; `finish` records backoff.
     async fn probe_set(&self, set_id: &str) {
+        if let Some((_, _, shard)) = shard_set_parts(set_id) {
+            if self.trimmed_behind(shard).await.unwrap_or(false) {
+                if let Err(err) = self.refill_trimmed(shard).await {
+                    eprintln!("surrealastic: refill trimmed {set_id}: {err:#}");
+                } else {
+                    self.queue.lock().await.remove(&shard);
+                }
+                return;
+            }
+        }
         let copies = self.writer.copy_urls(set_id).await;
         for (node, _) in copies {
             let ready = self.probes.lock().await.get(&node).copied() == Some(true);
@@ -780,6 +856,12 @@ impl Inner {
                 continue;
             }
             if self.writer.in_backoff(set_id, &node).await {
+                continue;
+            }
+            // Its tip may be ahead of the head this claim could see (H5).
+            // Catch-up to that lower head would mark the tip in sync and the
+            // next entry would reuse its lsn.
+            if self.writer.is_unseen(set_id, &node).await {
                 continue;
             }
             // Starting every lagging copy at once would leave the later ones
@@ -901,6 +983,176 @@ impl Inner {
         Ok(best)
     }
 
+    /// Cursor from a copy that answered. `None` when every copy is down, so a
+    /// stopped shard is not treated as cursor 0.
+    async fn cursor_answered(&self, shard: i32) -> anyhow::Result<Option<i64>> {
+        let db = self.db.lock().await.clone();
+        let set_id = shard_set_id(&db.db_id, db.epoch, shard);
+        let copies = self.cluster.copies(&set_id).await?;
+        let set = store::load_set(self.cluster.pool(), &set_id).await?;
+        let mut best: Option<i64> = None;
+        for copy in copies {
+            if !node_ready(&copy.url).await {
+                continue;
+            }
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(PROBE_DIAL, self.cluster.conn(&copy.node_id, &copy.url)).await
+            else {
+                continue;
+            };
+            let value = match tokio::time::timeout(
+                PROBE_DIAL,
+                crate::link::query_json(
+                    &conn,
+                    &set.namespace,
+                    &set.database,
+                    "SELECT commit FROM _layout:cursor;",
+                ),
+            )
+            .await
+            {
+                Ok(Ok(value)) => value,
+                // A cancelled read must not leave the cached socket mid-query.
+                _ => {
+                    self.cluster.disconnect(&copy.node_id).await;
+                    continue;
+                }
+            };
+            let n = json_i64(&value, "commit").unwrap_or(0);
+            best = Some(best.unwrap_or(0).max(n));
+        }
+        Ok(best)
+    }
+
+    /// This shard's next commit is not in the retained log.
+    /// A writer that has not trimmed does no I/O here: probing a paused copy
+    /// to discover that the log still starts at 1 must not touch its socket.
+    async fn trimmed_behind(&self, shard: i32) -> anyhow::Result<bool> {
+        let db = self.db.lock().await.clone();
+        let trimmed = self.writer.trimmed_to(&db.commit_set).await;
+        if trimmed <= 0 {
+            return Ok(false);
+        }
+        let head = self.writer.head(&db.commit_set).await;
+        let Some(cursor) = self.cursor_answered(shard).await? else {
+            return Ok(false);
+        };
+        Ok(cursor < head && cursor < trimmed)
+    }
+
+    /// Oldest remaining commit lsn. Memory from this writer's retain, otherwise
+    /// the first `_repl_log` row still on an answering copy.
+    async fn oldest_commit(&self, commit_set: &str) -> anyhow::Result<CommitLog> {
+        let head = self.writer.head(commit_set).await;
+        let trimmed = self.writer.trimmed_to(commit_set).await;
+        if trimmed > 0 {
+            if trimmed >= head {
+                return Ok(CommitLog::Empty);
+            }
+            return Ok(CommitLog::At(trimmed + 1));
+        }
+        let set = store::load_set(self.cluster.pool(), commit_set).await?;
+        let copies = self.cluster.copies(commit_set).await?;
+        let mut saw = false;
+        for copy in copies {
+            if !node_ready(&copy.url).await {
+                continue;
+            }
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(PROBE_DIAL, self.cluster.conn(&copy.node_id, &copy.url)).await
+            else {
+                continue;
+            };
+            let value = match tokio::time::timeout(
+                PROBE_DIAL,
+                crate::link::query_json(
+                    &conn,
+                    &set.namespace,
+                    &set.database,
+                    "SELECT VALUE id FROM _repl_log ORDER BY id LIMIT 1;",
+                ),
+            )
+            .await
+            {
+                Ok(Ok(value)) => value,
+                _ => {
+                    self.cluster.disconnect(&copy.node_id).await;
+                    continue;
+                }
+            };
+            if value.is_null() || value.as_array().is_some_and(|rows| rows.is_empty()) {
+                saw = true;
+                continue;
+            }
+            if let Some(lsn) = log_id(&value) {
+                return Ok(CommitLog::At(lsn));
+            }
+        }
+        if saw {
+            Ok(CommitLog::Empty)
+        } else {
+            Ok(CommitLog::Unread)
+        }
+    }
+
+    /// A previous process trimmed this commit set. This writer has no memory of
+    /// that, so the open reads the log once. Paused copies are not dialed.
+    async fn inherited_trim(&self, shard: i32) -> anyhow::Result<bool> {
+        let db = self.db.lock().await.clone();
+        if self.writer.trimmed_to(&db.commit_set).await > 0 {
+            return Ok(false);
+        }
+        let head = self.writer.head(&db.commit_set).await;
+        if head <= 0 {
+            return Ok(false);
+        }
+        let Some(cursor) = self.cursor_answered(shard).await? else {
+            return Ok(false);
+        };
+        if cursor >= head {
+            return Ok(false);
+        }
+        match self.oldest_commit(&db.commit_set).await? {
+            CommitLog::Unread => Ok(false),
+            CommitLog::Empty => Ok(true),
+            CommitLog::At(oldest) => Ok(cursor + 1 < oldest),
+        }
+    }
+
+    /// Empty every copy that answers and fill it from `_layout_item`.
+    /// The in-memory queue is the caller's to drop. The owner is not called.
+    async fn refill_trimmed(&self, shard: i32) -> anyhow::Result<()> {
+        let db = self.db.lock().await.clone();
+        let set_id = shard_set_id(&db.db_id, db.epoch, shard);
+        let copies = self.cluster.copies(&set_id).await?;
+        let mut live = Vec::new();
+        for copy in &copies {
+            if node_ready(&copy.url).await {
+                live.push(copy.node_id.clone());
+            }
+        }
+        if live.is_empty() {
+            anyhow::bail!("no copy to refill");
+        }
+        for node in &live {
+            self.writer.set_catching(&set_id, node, true).await;
+        }
+        let mut failed: Option<anyhow::Error> = None;
+        for node in &live {
+            if let Err(err) = self.refill_one(&set_id, node).await {
+                failed = Some(err);
+                break;
+            }
+        }
+        if let Some(err) = failed {
+            for node in &live {
+                self.writer.set_catching(&set_id, node, false).await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     async fn refill(&self, shard: i32) -> anyhow::Result<()> {
         let db = self.db.lock().await.clone();
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
@@ -956,6 +1208,161 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// One shard copy. Emptied, then filled from `_layout_item` and
+    /// `_layout_commit`. Its other copy's `_repl_log` is not read, and that
+    /// copy's `applied_lsn` is not moved.
+    async fn refill_one(&self, set_id: &str, node: &str) -> anyhow::Result<()> {
+        let db = self.db.lock().await.clone();
+        let Some((db_id, _, shard)) = shard_set_parts(set_id) else {
+            anyhow::bail!("{set_id} is not a shard");
+        };
+        if db_id != db.db_id {
+            anyhow::bail!("{set_id} is another layout");
+        }
+        let commit = store::load_set(self.cluster.pool(), &db.commit_set).await?;
+        let l0 = commit_head(&self.cluster, &commit).await?;
+        let set = store::load_set(self.cluster.pool(), set_id).await?;
+        let copies = self.cluster.copies(set_id).await?;
+        let target = copies
+            .iter()
+            .find(|copy| copy.node_id == node)
+            .context("shard copy")?;
+        let conn = self.cluster.conn(&target.node_id, &target.url).await?;
+        let ns = crate::guard::quote_ident(&set.namespace);
+        let database = crate::guard::quote_ident(&set.database);
+        crate::link::exec(
+            &conn,
+            &format!(
+                "USE NS {ns}; REMOVE DATABASE IF EXISTS {database}; DEFINE DATABASE {database};"
+            ),
+        )
+        .await
+        .context("refill empty")?;
+        self.cluster.note_refill();
+        crate::link::ensure(&conn, &set.namespace, &set.database).await?;
+        let schema = self.writer.schema_of(set_id).await;
+        let extra = join_schema(&schema);
+        if !extra.trim().is_empty() {
+            crate::link::raw(&conn, &set.namespace, &set.database, &extra)
+                .await
+                .context("refill schema")?;
+        }
+        let stored = read_item_table(&self.cluster, &commit).await?;
+        let mut items = Vec::new();
+        for row in stored {
+            if shards_for(row.key, db.shard_count, db.shard_count_next).contains(&shard) {
+                items.push(row.into_item());
+            }
+        }
+        let docs = self.cluster.config().entry_docs;
+        let bytes = self.cluster.config().entry_bytes;
+        let packs = if items.is_empty() {
+            vec![Vec::new()]
+        } else {
+            pack_items(&items, docs, bytes)
+        };
+        for (index, pack) in packs.iter().enumerate() {
+            let last = index + 1 == packs.len();
+            let body = shard_body(pack, l0, last)?;
+            crate::link::run_body(&conn, &set.namespace, &set.database, &body).await?;
+        }
+        let head = self.writer.head(&db.commit_set).await;
+        if head > l0 {
+            let later = read_commits(&self.cluster, &commit, log_tail_start(l0), head).await?;
+            for (commit_lsn, committed) in later {
+                let group: Vec<Item> = committed
+                    .into_iter()
+                    .filter(|item| {
+                        shards_for(item.key, db.shard_count, db.shard_count_next).contains(&shard)
+                    })
+                    .collect();
+                let body = shard_body(&group, commit_lsn, true)?;
+                crate::link::run_body(&conn, &set.namespace, &set.database, &body).await?;
+            }
+        }
+        let (applied, applied_fence) = self.writer.head_fence(set_id).await;
+        let fence = self.writer.fence();
+        crate::link::raw(
+            &conn,
+            &set.namespace,
+            &set.database,
+            &format!(
+                "UPSERT _repl:state SET applied_lsn = {applied}, applied_fence = {applied_fence}, fence = {fence};"
+            ),
+        )
+        .await
+        .context("refill position")?;
+        self.writer
+            .align_copy(set_id, node, applied, applied_fence)
+            .await;
+        let cursor = if head > l0 { head } else { l0 };
+        self.note_cursor(shard, cursor).await;
+        Ok(())
+    }
+
+    /// Commits after this shard's cursor, in order, through the writer's lanes.
+    /// The source is the commit set. No shard `_repl_log` is read.
+    async fn replay_tail(&self, set_id: &str) -> anyhow::Result<()> {
+        let db = self.db.lock().await.clone();
+        let Some((db_id, _, shard)) = shard_set_parts(set_id) else {
+            return Ok(());
+        };
+        if db_id != db.db_id {
+            return Ok(());
+        }
+        let cursor = self.cursor(shard).await.unwrap_or(0);
+        let head = self.writer.head(&db.commit_set).await;
+        if head <= cursor {
+            return Ok(());
+        }
+        let commit = store::load_set(self.cluster.pool(), &db.commit_set).await?;
+        let commits = read_commits(&self.cluster, &commit, cursor + 1, head).await?;
+        let set = store::load_set(self.cluster.pool(), set_id).await?;
+        let copies = self.cluster.copies(set_id).await?;
+        for (commit_lsn, items) in commits {
+            let mine: Vec<Item> = items
+                .into_iter()
+                .filter(|item| {
+                    shards_for(item.key, db.shard_count, db.shard_count_next).contains(&shard)
+                })
+                .collect();
+            // Straight onto the copies that answer. This runs from a catch-up
+            // lane, so it cannot queue a guarded write back onto that lane,
+            // and it does not invent a `_repl_log` row or move `applied_lsn`.
+            let body = shard_body(&mine, commit_lsn, true)?;
+            let mut took = false;
+            for copy in &copies {
+                let Ok(Ok(conn)) =
+                    tokio::time::timeout(PROBE_DIAL, self.cluster.conn(&copy.node_id, &copy.url))
+                        .await
+                else {
+                    continue;
+                };
+                if crate::link::run_body(&conn, &set.namespace, &set.database, &body)
+                    .await
+                    .is_ok()
+                {
+                    took = true;
+                }
+            }
+            if !took {
+                anyhow::bail!("no copy took the commit");
+            }
+            self.note_cursor(shard, commit_lsn).await;
+        }
+        Ok(())
+    }
+}
+
+impl ShardFix for Inner {
+    fn refill_copy<'a>(&'a self, set_id: &'a str, node: &'a str) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async move { self.refill_one(set_id, node).await })
+    }
+
+    fn replay_after_cursor<'a>(&'a self, set_id: &'a str) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async move { self.replay_tail(set_id).await })
     }
 }
 
@@ -1250,10 +1657,25 @@ async fn ensure_one(
     let statements = schema_for(set_id, commit_set, owner).await?;
     let extra = join_schema(&statements);
     for copy in copies {
-        let conn = cluster.conn(&copy.node_id, &copy.url).await?;
-        crate::link::raw(&conn, &set.namespace, &set.database, &extra)
-            .await
-            .with_context(|| format!("schema {set_id}"))?;
+        // Takeover while a copy is paused or stopped still opens. That copy
+        // already has this schema, or it receives it when it is refilled.
+        let Ok(Ok(conn)) =
+            tokio::time::timeout(PROBE_DIAL, cluster.conn(&copy.node_id, &copy.url)).await
+        else {
+            continue;
+        };
+        match tokio::time::timeout(
+            PROBE_DIAL,
+            crate::link::raw(&conn, &set.namespace, &set.database, &extra),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                return Err(err).with_context(|| format!("schema {set_id}"));
+            }
+            Err(_) => continue,
+        }
     }
     Ok(statements)
 }
@@ -1266,6 +1688,10 @@ async fn rebuild_queue(inner: &Inner) -> anyhow::Result<()> {
     }
     let commit = store::load_set(inner.cluster.pool(), &db.commit_set).await?;
     for shard in 0..span(&db) {
+        if inner.trimmed_behind(shard).await? || inner.inherited_trim(shard).await? {
+            inner.refill_trimmed(shard).await?;
+            continue;
+        }
         let cursor = inner.cursor(shard).await.unwrap_or(0);
         if cursor >= head {
             continue;
@@ -1284,6 +1710,11 @@ async fn rebuild_queue(inner: &Inner) -> anyhow::Result<()> {
                 items: mine,
             });
         }
+        drop(queue);
+        // The copy that acked may be gone. Apply the tail onto the copies that
+        // answer now; the queue still covers a copy that comes back later.
+        let set_id = shard_set_id(&db.db_id, db.epoch, shard);
+        inner.replay_tail(&set_id).await?;
     }
     Ok(())
 }
@@ -1497,6 +1928,36 @@ fn json_present(value: &Value) -> bool {
     }
 }
 
+enum CommitLog {
+    /// No copy answered. Do not refill on a guess.
+    Unread,
+    /// The log was trimmed through the head.
+    Empty,
+    /// The first lsn still in the log.
+    At(i64),
+}
+
+fn log_id(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(text) => {
+            if text.is_empty() || text == "NONE" || text == "null" || text.contains(' ') {
+                return None;
+            }
+            text.rsplit(|c: char| !c.is_ascii_digit())
+                .find(|part| !part.is_empty())
+                .and_then(|part| part.parse().ok())
+        }
+        serde_json::Value::Array(rows) => rows.iter().find_map(log_id),
+        serde_json::Value::Object(map) => map
+            .get("id")
+            .and_then(log_id)
+            .or_else(|| map.get("Number").and_then(log_id)),
+        serde_json::Value::Bool(_) => None,
+    }
+}
+
 fn record_key(id: Option<&Value>) -> Option<i64> {
     let id = id?;
     if let Some(n) = id.as_i64() {
@@ -1545,6 +2006,10 @@ pub async fn remove_database(
     Ok(())
 }
 
+/// TCP connect and the health read. A claim bounds each state read to this
+/// so a cached socket cannot hold the lease (recover-5 M3).
+pub(crate) const PROBE_DIAL: Duration = Duration::from_millis(400);
+
 pub(crate) async fn node_ready(url: &str) -> bool {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || probe(&url))
@@ -1560,12 +2025,12 @@ fn probe(url: &str) -> bool {
     let Ok(addr) = addr.parse::<SocketAddr>() else {
         return false;
     };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_DIAL) else {
         return false;
     };
     let _ = stream.set_nonblocking(true);
     let started = std::time::Instant::now();
-    let deadline = Duration::from_millis(400);
+    let deadline = PROBE_DIAL;
     let request = b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n";
     let mut sent = 0_usize;
     let mut buf = [0_u8; 16];
@@ -1720,5 +2185,25 @@ mod tests {
         assert!(joined.contains("_layout_rids"), "{joined}");
         assert!(!joined.contains("_layout_item"), "{joined}");
         assert!(joined.contains("owner_probe"), "{joined}");
+    }
+
+    #[test]
+    fn a_plain_id_is_not_a_shard() {
+        assert!(super::shard_set_parts("rabc").is_none());
+        assert!(super::shard_set_parts("db1:commit").is_none());
+        assert!(super::shard_set_parts(":1:0").is_none());
+        assert!(super::shard_set_parts("db1:1:-1").is_none());
+        assert_eq!(super::shard_set_parts("db1:1:0"), Some(("db1", 1, 0)));
+        assert_eq!(super::shard_set_parts("a:b:2:3"), Some(("a:b", 2, 3)));
+    }
+
+    #[test]
+    fn a_shard_row_matches_its_epoch_and_index() {
+        assert!(super::shard_index_matches(1, 2, None, 1, 0));
+        assert!(super::shard_index_matches(1, 2, None, 1, 1));
+        assert!(!super::shard_index_matches(1, 2, None, 1, 2));
+        assert!(!super::shard_index_matches(1, 2, None, 2, 0));
+        assert!(super::shard_index_matches(1, 2, Some(4), 1, 3));
+        assert!(!super::shard_index_matches(1, 2, Some(4), 1, 4));
     }
 }

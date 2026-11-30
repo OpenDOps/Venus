@@ -12,8 +12,8 @@ M6 runs four boards of the [semantic graph](../SemanticGraph/README.md#boards). 
 | --- | --- | --- |
 | 2 | [extraction](../SemanticGraph/extraction/README.md) | Passes 1–5 below on every uploaded page, and `links_to` across the Venus docs |
 | 3 | [graph-view](../SemanticGraph/graph-view/README.md) | The Venus docs graph drawn in the browser with Sigma.js |
-| 5 | [vectors](../SemanticGraph/vectors/README.md) | Pass 7 below: BGE-M3 heading vectors, HNSW on the search shards |
-| 6 | [semantic](../SemanticGraph/semantic/README.md) | Model edges between Venus docs headings, each with a quote |
+| 5 | [vectors](../SemanticGraph/vectors/README.md) | Pass 7 below: BGE-M3 vectors of heading lines, paragraphs and lists, and facts. The sweep for search. Does not feed board 6 |
+| 6 | [semantic](../SemanticGraph/semantic/README.md) | Short facts from paragraphs and lists, joined to the heading that contains them. Edges run from fact to fact, each with a quote |
 
 ## No CodeGraph and no Aider on the wiki
 
@@ -58,9 +58,9 @@ Most API names (`layout.write`, `ensure`, `fence`) appear as inline code in pros
 | 5 | NER (optional) | `tokenizers` + BERT-class model in ONNX via `ort` | Leftover prose sentences only | `mention` kinds `person`, `org` |
 | 6 | Full text | SurrealDB BM25 on the search shards | Title, heading body, keywords, mention text | `@@` rows |
 | 7 | Vectors | BGE-M3 in ONNX via `ort` + `tokenizers` ([board 5](../SemanticGraph/vectors/plan.md)) | Heading body | 1 024-dim vector, HNSW index on the search shards |
-| 8 | Semantic edges | One JSON completion per dirty page on a Venus model key ([board 6](../SemanticGraph/semantic/plan.md)) | Dirty heading body and its candidate list | `defines`, `depends_on`, `constrains`, `contradicts`, `supersedes`, each with a quote |
+| 8 | Semantic edges | One JSON completion per dirty page on a heavy model ([board 6](../SemanticGraph/semantic/plan.md)). Indexing only | Each dirty paragraph and list, in full | Short facts joined to the heading that contains the block, and fact-to-fact `defines`, `depends_on`, `constrains`, `contradicts`, `supersedes` |
 
-Passes 1–7 are the graph job. Pass 8 runs after that job has written, and git and `last_flushed` never wait on it. A heading whose `body_hash`, dictionary id, and fence-language set are unchanged is not re-extracted and not re-embedded. A heading whose body hash is unchanged gets no model call.
+Passes 1–7 are the graph job. Pass 8 runs after that job has written, and git and `last_flushed` never wait on it. A heading whose `body_hash`, dictionary id, and fence-language set are unchanged is not re-extracted and not re-embedded. A block whose text hash is unchanged gets no model call.
 
 ### 1. Structure, links, folders
 
@@ -127,57 +127,72 @@ The search shards hold BM25 rows for title, heading body, `page.keywords`, and m
 | Piece | Choice |
 |---|---|
 | Model | BGE-M3 dense output, ONNX, run by the same `ort` runtime and a `tokenizers` XLM-R tokenizer |
-| Input | Heading title plus body, cut to 512 tokens |
-| Stored | `vector` (1 024 floats) on the heading’s search row, with `DEFINE INDEX … HNSW DIMENSION 1024 DIST COSINE` in the search namespace only |
-| Recompute | Only when `body_hash` changes |
-| Use | Candidate search and the hybrid query. A near neighbor is never an edge |
+| Input | Three texts: the heading line, each paragraph and list, and each fact |
+| Stored | `vector` (1 024 floats) on the search row for that heading, block, or fact, with `DEFINE INDEX … HNSW DIMENSION 1024 DIST COSINE` in the search namespace only |
+| Recompute | A heading or block when its text hash changes. A fact when its text changes |
+| Use | Step 1 of search, in parallel with `exact` and BM25. The light model filters the hits. A neighbor is never an edge and never a fact |
 
 The graph namespace gets no vector field and no index, the same rule as its no-`SEARCH`-index rule.
 
 ### 8. Semantic edges
 
-As in [semantic graph](../SemanticGraph/semantic/README.md) and [connect — semantic](../SemanticGraph/connect.md#semantic--background-model). Candidates for one dirty page are its 1-hop `links_to`, glossary definition headings, headings that share a mentioned term, and HNSW neighbors once pass 7 has indexed them ([plan — from board 5 to board 6](./plan.md#from-board-5-to-board-6)). An edge is kept only when its quote is an exact substring of the dirty heading body and its confidence clears the floor for its type. A model failure keeps the previous model edges and sets `semantic_error`. The upload makes every page dirty, so each page gets one call. After that, one edited page is one call.
+As in [semantic graph](../SemanticGraph/semantic/README.md) and [connect — semantic](../SemanticGraph/connect.md#semantic--background-model). The model reads each paragraph and list in full and extracts short facts. Facts from the blocks under one heading are joined to that heading. An edge runs from fact to fact ([plan — how board 6 finds a target](./plan.md#how-board-6-finds-a-target)). Per document is the default: the call sends this page’s blocks, and other pages appear as their facts. Full context is the first pass and the rescan, when no facts are stored yet. An HNSW neighbor is not a fact. A fact is kept only when its quote is an exact substring of its block, and an edge only when its confidence clears the floor for its type. A model failure keeps the previous facts and sets `semantic_error`. The upload makes every page dirty, so each page gets one call. After that, one edited block is one call.
 
 ## Graph view
 
-As in [graph-view](../SemanticGraph/graph-view/README.md). The browser draws pages, headings, `contains`, `same_page`, and `links_to` of the Venus docs. Model edges are drawn once pass 8 has written them. Mentions stay a zoom-in. The view is not a wiki page.
+As in [graph-view](../SemanticGraph/graph-view/README.md). The browser draws pages, headings, `contains`, `same_page`, and `links_to` of the Venus docs. Facts hang off the heading that contains their block, and a model edge is drawn between facts once pass 8 has written them. Mentions stay a zoom-in. The view is not a wiki page.
 
 ## Query API
 
 `venus_graph::search` and `venus_graph::exact`, all hydrated from the graph:
 
-- title lookup, `@@`, vector neighbors, and a hybrid (reciprocal rank fusion of BM25 and vector ranks);
+- title lookup, `@@`, and neighbors of headings, blocks, and facts;
 - outbound and inbound links of a page, and unresolved links;
 - the folder path of a page;
 - pages that mention a glossary term, title, symbol, UUID, email, or endpoint (`exact` on `norm`);
 - a page’s keywords.
 
+## Asking a question
+
+A question or an action over the wiki does not load the spec. `docs/` is about half a million tokens, and a short prompt that holds the blocks the answer uses is the better attention. A short prompt that dropped one of those blocks is a confident wrong answer: the heavy model answers from what it was given. The four steps are [how a question is answered](./plan.md#how-a-question-is-answered).
+
+The index and the vectors run together. `exact` and BM25 find a term, a symbol, a UUID, and every page that holds it. Vectors of heading lines, paragraphs, lists, and facts find a block written in other words. A light model reads only those blocks. It drops a neighbor that only sounds close, and it drops a keyword that sits in the wrong context. The graph then adds one hop of relations from the blocks that remain. The heavy model reads the text of that set, with the kept blocks first. Neither model writes a row. The graph was built earlier, by passes 1–5 and by the heavy model in pass 8. Search does not rebuild it.
+
+## Locate
+
+Search, not indexing. Full note: [locate](../SemanticGraph/locate.md). Plan: [M6 plan](./plan.md#how-a-question-is-answered).
+
+Four steps. The index and three vector indexes run in parallel. A light model filters the blocks and checks that a keyword is in the context the question needs. The graph extends those nodes by the relations already stored. The heavy model reads the text of that subgraph. Indexing is a separate pass: a heavy model writes the facts ([board 6](../SemanticGraph/semantic/README.md)).
+
+The two model sizes, the graph, and the pointer each have a paper. The join does not. A 7B model that drops tokens and then a large model that answers is [LongLLMLingua](https://arxiv.org/abs/2310.06839). A graph walked inside a 4k window is [GraphReader](https://arxiv.org/abs/2406.14550). A small model that emits a path of relations for a large reader is [GSR](https://arxiv.org/abs/2410.06121) (Huang et al., 2024), over a knowledge graph of entities. The wiki graph between a vector sweep and a heavy reader is this design. A prompt that holds only the answering passage beats a long one ([Lost in the Middle](https://arxiv.org/abs/2307.03172)), and a retrieved subset that missed the page loses to the full text ([Long context vs. RAG](https://arxiv.org/abs/2501.01880)). A smaller model misses a paraphrase inside a long window, which is why it reads the candidate blocks and not the spec ([NoLiMa](https://arxiv.org/abs/2502.05167), [RULER](https://arxiv.org/abs/2404.06654)).
+
 ## Steps
 
-[plan.md](./plan.md#steps): recon, upload, the extraction, graph-view, vectors, and semantic boards, then query and eval.
+[plan.md](./plan.md#steps): recon, upload, extraction, the graph view, locate, and the semantic board, then query and eval. The vector sweep is part of locate. It does not feed the semantic board.
 
 ## Exit
 
 - The Venus docs can be browsed in the tree and read in a `wiki/` clone.
 - Every relative link in `docs/` is a `links_to` edge or a reported unresolved target.
 - Every glossary term in `glossary.md` has a `defines` site, and the pages that use it have `term` mentions.
-- For a fixed list of questions, the right page is in the top 5 for title, full-text, vector, and hybrid search. Examples: “where is the lease fence checked”, “which pages link to `scale.md`”, “which pages mention `layout.write`”, “what is a pin”.
+- For a fixed list of questions, the four steps put the right blocks in the context the heavy model reads. Examples: “where is the lease fence checked”, “which pages link to `scale.md`”, “which pages mention `layout.write`”, “what is a pin”. A keyword question is answered from the index alone. A paraphrase uses the vector sweep.
 - `exact` on each of the 94 UUIDs returns every page that holds it.
-- Re-indexing an unchanged heading changes no row, edge, or vector, and makes no model call.
+- Re-indexing an unchanged block changes no fact, edge, or vector, and makes no model call.
 - The graph view draws the Venus docs graph, and a picked page shows its in-document and cross-page links.
-- Every stored model edge has a quote that is an exact substring of its source heading, and a confidence at or above the floor for its type.
+- Every stored fact has a quote that is an exact substring of its block, every stored model edge runs from fact to fact, and its confidence is at or above the floor for its type.
 - Killing SurrealDB or the model does not fail a Flush. M1–M5 tests stay green.
 
 ## Do not
 
 - Run CodeGraph or Aider over the wiki.
-- Call an LLM anywhere except pass 8, and never on the Flush path.
+- Call a model from the indexer anywhere except pass 8, and never on the Flush path. Search and the answer call run at query time, and they write no row.
 - Run tree-sitter on the markdown itself, or guess a fence’s language.
 - Run the dictionary inside fences.
 - Turn a title, heading, keyword, NER, or vector hit into a `links_to` edge.
+- Add an HNSW neighbor to the pass 8 candidate list.
 - Download a model at run time.
 - Put vectors or `SEARCH` indexes in the graph namespace.
-- Turn a vector neighbor into an edge without a model quote.
+- Turn a vector neighbor into an edge.
 
 ## Not in M6
 

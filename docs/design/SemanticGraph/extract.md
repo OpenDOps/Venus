@@ -31,7 +31,7 @@ Index nodes are **headings** (and the page title), not 512-token chunks. Same gr
 
 `contains`: page → top-level heading; heading → child heading (outline). `same_page`: previous / next heading in document order.
 
-Child **blocks** (paragraph, list, code) are not nodes. Their text belongs to the containing heading’s `body`. A mention records the **inner** `blockId` when the sidecar has one, so a later apply can still point at the paragraph.
+Child **blocks** (paragraph, list, code) are not outline nodes. The heading’s `body` is the slice that holds them, and a mention records the **inner** `blockId` when the sidecar has one. The [semantic pass](./semantic/README.md) is what reads a paragraph or a list in full and extracts facts from it. This pass does not.
 
 Code fences are located by sidecar blocks whose markdown is a fence, or by the fence inside the heading body if the sidecar only marked the heading. Prefer the sidecar row.
 

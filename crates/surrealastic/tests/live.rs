@@ -215,6 +215,7 @@ fn config_long() -> Config {
     let mut config = Config::from_env();
     config.lease = Duration::from_secs(60);
     config.renew = Duration::from_secs(20);
+    config.retain_log = false;
     config
 }
 
@@ -322,6 +323,7 @@ async fn lease() {
         let mut config = Config::from_env();
         config.lease = Duration::from_secs(30);
         config.renew = Duration::from_secs(10);
+        config.retain_log = false;
         config
     })
     .await;
@@ -357,6 +359,7 @@ async fn renew_lost() {
         let mut config = Config::from_env();
         config.lease = Duration::from_millis(800);
         config.renew = Duration::from_millis(200);
+        config.retain_log = false;
         config
     })
     .await;
@@ -775,7 +778,9 @@ async fn burst_does_not_spawn_a_task_per_copy() {
         let peak = Arc::clone(&peak);
         tokio::spawn(async move {
             loop {
-                let now = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+                let now = tokio::runtime::Handle::current()
+                    .metrics()
+                    .num_alive_tasks();
                 peak.fetch_max(now, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }

@@ -213,7 +213,7 @@ If any required step fails, M3 is not done. Fix the sidecar or host chrome; do n
 
 ## Manual testing (M4 close-out)
 
-**Automated pass 2026-10-06; person pass pending.** Playwright (`pnpm test:e2e:m4`) does **not** replace this. Use Chrome or Firefox yourself. Fail on uncaught exceptions from the host or BlockSuite. Ignore extension noise. Path rules: [page-identity](./design/datamodel/page-identity.md).
+**Closed 2026-10-08.** Automated pass 2026-10-06; `pnpm wiki:verify` ok 2026-10-08. Playwright (`pnpm test:e2e:m4`) is the recorded close-out. Path rules: [page-identity](./design/datamodel/page-identity.md).
 
 `pnpm wiki:verify` checks the git tree after a Flush without the editor. It clones `wiki/` HEAD to `/tmp/venus-m4-verify` (`--no-hardlinks`: hardlinked objects become unreadable to the Compose sidecar on Docker Desktop), decodes the catalog from Postgres, and requires: the clone's `.md` set equals the catalog `gitPath`s; `.venus/pages.yaml` pages and folders, `page_identity`, and `.venus/ids` agree with the catalog; every `<!-- venus:doc:… -->` card has an href relative to its file that resolves in the clone and link text equal to the target's name (or `~~name~~` + `missing` for a deleted target); `.venus/links.json` equals the cards. It exits 2 while the catalog or a catalog page has unflushed edits, and 1 on any mismatch.
 

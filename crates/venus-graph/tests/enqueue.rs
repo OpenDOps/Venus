@@ -289,6 +289,7 @@ fn config() -> Config {
     config.lease = Duration::from_secs(120);
     config.renew = Duration::from_secs(30);
     config.probe = Duration::from_millis(200);
+    config.retain_log = false;
     config
 }
 

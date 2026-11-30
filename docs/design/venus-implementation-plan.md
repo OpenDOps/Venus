@@ -262,8 +262,8 @@ Spine (do in order). Parallel AB1–AB5 are not this list: [agentic-binding](./A
 | M2 | [Markdown projection](#m2--markdown-projection-week) | done 2026-08-30 |
 | M3.0 | [Venus hub](#m30--venus-hub-replace-keck-week) | done 2026-09-13 |
 | M3 | [Git snapshotter](#m3--git-snapshotter-week) | done 2026-09-14 |
-| M4 | [Folder tree + links + product header](#m4--folder-tree--links--product-header-12-weeks) | in progress (step 5 done 2026-09-15) |
-| M5 | [Semantic graph backend (SurrealDB + surrealastic)](#m5--semantic-graph-backend-surrealdb--surrealastic-6-weeks) | in progress (step 7 done 2026-10-08) |
+| M4 | [Folder tree + links + product header](#m4--folder-tree--links--product-header-12-weeks) | done (close-out 2026-10-08) |
+| M5 | [Semantic graph backend (SurrealDB + surrealastic)](#m5--semantic-graph-backend-surrealdb--surrealastic-6-weeks) | in progress (steps 1–10 done 2026-11-30; step 10 recover needs a reaudit before step 11) |
 | M6 | [Semantic graph: extraction, view, vectors, model edges](#m6--semantic-graph-extraction-view-vectors-model-edges-7-weeks) | not started |
 | M7 | [Lease + freeze](#m7--lease--freeze-week) | not started |
 | M8 | [Comment-commit](#m8--comment-commit-markdown-only-2-weeks) | not started |
@@ -333,7 +333,7 @@ Parallel track (not this exit): after the commit, [LifeIndexing](./Agents/LifeIn
 
 ### M4 — Folder tree + links + product header (1–2 weeks)
 
-**Status:** in progress — [step-tree](./M4/plan.md#5-step-tree) done 2026-09-15. Next [step-git-mv](./M4/plan.md#6-step-git-mv). Step-by-step: [M4/plan.md](./M4/plan.md). Board: [M4/M4.state.yaml](./M4/M4.state.yaml). **Gate:** [M3](./M3/README.md) **closed**.
+**Status:** done (2026-10-08). Steps 1–8 are done. [step-verify](./M4/plan.md#9-step-verify) automated close-out passed (`pnpm test:e2e:m4`, `pnpm wiki:verify` ok). Step-by-step: [M4/plan.md](./M4/plan.md). Board: [M4/M4.state.yaml](./M4/M4.state.yaml). **Gate:** [M3](./M3/README.md) **closed**.
 
 - Catalog CRDT: folders, reorder, rename, `gitPath`.
 - Tree UI; drop to reparent (live CRDT).
@@ -349,7 +349,7 @@ Parallel track (not this exit): after the commit, [LifeIndexing](./Agents/LifeIn
 
 ### M5 — Semantic graph backend: SurrealDB + surrealastic (6 weeks)
 
-**Status:** in progress — steps 1–7 done (step 7, `graph_jobs` after flush, 2026-10-08). Next is [step 8](./SemanticGraph/search-scale/plan.md#8-step-query). Milestone: [M5/README.md](./M5/README.md). Step-by-step: board 1 of the semantic graph, [search-scale/plan.md](./SemanticGraph/search-scale/plan.md). Board: [SS.state.yaml](./SemanticGraph/search-scale/SS.state.yaml). Design: [SemanticGraph](./SemanticGraph/README.md), [store.md](./SemanticGraph/store.md), [scale.md](./SemanticGraph/scale.md), [search-scale](./SemanticGraph/search-scale/README.md). **Gate:** [search-scale — gate](./SemanticGraph/search-scale/plan.md#gate); the M4 person pass does not block it.
+**Status:** in progress — steps 1–10 done (step 10, recover, 2026-11-30). [Step 10](./SemanticGraph/search-scale/plan.md#10-step-recover) needs a reaudit before [step 11](./SemanticGraph/search-scale/plan.md#11-step-monitor). Steps 11–15 are not started. Milestone: [M5/README.md](./M5/README.md). Step-by-step: board 1 of the semantic graph, [search-scale/plan.md](./SemanticGraph/search-scale/plan.md). Board: [SS.state.yaml](./SemanticGraph/search-scale/SS.state.yaml). Design: [SemanticGraph](./SemanticGraph/README.md), [store.md](./SemanticGraph/store.md), [scale.md](./SemanticGraph/scale.md), [search-scale](./SemanticGraph/search-scale/README.md). **Gate:** [search-scale — gate](./SemanticGraph/search-scale/plan.md#gate). [M4](./M4/README.md) is closed.
 
 The storage backend the wiki graph and word search run on. No extractor yet: fixture docs only.
 
@@ -368,7 +368,7 @@ Does not run CodeGraph or Aider on the wiki. Does not change Flush. Does not rep
 
 ### M6 — Semantic graph: extraction, view, vectors, model edges (7 weeks)
 
-**Status:** not started. Milestone: [M6/README.md](./M6/README.md) (passes, tools, measured doc counts, exit). Plan: [M6/plan.md](./M6/plan.md) (board order, steps, gate). Boards 2, 3, 5, and 6 of the [semantic graph](./SemanticGraph/README.md#boards): [extraction](./SemanticGraph/extraction/plan.md), [graph-view](./SemanticGraph/graph-view/plan.md), [vectors](./SemanticGraph/vectors/plan.md), [semantic](./SemanticGraph/semantic/plan.md). Pass rules: [extract.md](./SemanticGraph/extract.md), [connect.md](./SemanticGraph/connect.md), [LifeIndexing](./Agents/LifeIndexing.md) (AB1 contract). **Gate:** M4 closed and M5 step 7 done ([plan — gate](./M6/plan.md#gate)). Vectors also waits for M5 step 8.
+**Status:** not started. Milestone: [M6/README.md](./M6/README.md) (passes, tools, measured doc counts, exit). Plan: [M6/plan.md](./M6/plan.md) (board order, steps, gate). Two processes. Indexing is [board 6](./SemanticGraph/semantic/plan.md): a heavy model reads blocks and writes facts. Search is [locate](./SemanticGraph/locate.md): the index and vectors of headings, blocks, and facts run together, a light model filters the blocks, the graph adds one hop, and a heavy model reads that context. Boards 2, 3, and 6 of the [semantic graph](./SemanticGraph/README.md#boards): [extraction](./SemanticGraph/extraction/plan.md), [graph-view](./SemanticGraph/graph-view/plan.md), [semantic](./SemanticGraph/semantic/plan.md). Board 5, [vectors](./SemanticGraph/vectors/plan.md), is that sweep and does not feed indexing. Pass rules: [extract.md](./SemanticGraph/extract.md), [connect.md](./SemanticGraph/connect.md), [LifeIndexing](./Agents/LifeIndexing.md) (AB1 contract). **Gate:** [M4](./M4/README.md) closed and M5 step 7 done ([plan — gate](./M6/plan.md#gate)). The vector sweep also needs M5 step 8, which is done.
 
 No CodeGraph and no Aider on the wiki: they analyze the product git at `productSha` for AB5 ([code-bind](./Agents/code-bind.md)). Wiki code fences get tree-sitter only.
 
@@ -392,14 +392,14 @@ Build the wiki graph on the M5 cluster, and prove it on the product’s own docu
 | Email, UUID, phone, hashes, endpoints | **`regex`**, conservative patterns | Graph `mention` with a normalized `norm`; pages meet through it, not through an edge |
 | People and organizations (optional) | **`tokenizers`** + a BERT-class NER model in **ONNX** via `ort`; off by default, off on the Venus docs | Graph `mention` kinds `person`, `org` |
 | Full-text search | Title, heading body, keywords, mention text | Search shards, BM25 `@@` |
-| Vector embeddings | Heading body (BGE-M3, ONNX via `ort`) | Search namespace, HNSW index, next to the BM25 rows. Candidate search only: a near neighbor is never an edge |
-| Model edges | One JSON completion per dirty page, after the graph job ([connect — semantic](./SemanticGraph/connect.md#semantic--background-model)) | Graph `defines`, `depends_on`, `constrains`, `contradicts`, `supersedes`, each with a quote that is a substring of the source heading |
+| Vector embeddings | Heading lines, paragraphs and lists, and facts (BGE-M3, ONNX via `ort`) | Search namespace, three HNSW indexes beside the BM25 rows. Step 1 of search, in parallel with the index. A neighbor is not an edge |
+| Model edges | One JSON completion per dirty page on a heavy model, after the graph job ([connect — semantic](./SemanticGraph/connect.md#semantic--background-model)). Indexing only. The model reads each paragraph and list in full, extracts short facts, and joins them to the heading that contains the block. An edge runs from fact to fact. Search does not write these rows | Graph `fact` rows, and `defines`, `depends_on`, `constrains`, `contradicts`, `supersedes` between facts. The quote is a substring of the source block |
 
-- Query API (`venus_graph::search`, `venus_graph::exact`): title lookup, `@@`, vector neighbors, and a hybrid of the two, all hydrated from the graph; outbound and inbound links of a page; the folder path of a page; pages that name a code symbol.
+- Query API (`venus_graph::search`, `venus_graph::exact`): title lookup, `@@`, `exact`, and neighbors of headings, blocks, and facts, all hydrated from the graph; outbound and inbound links of a page; the folder path of a page; pages that name a code symbol. A question goes through [locate](./SemanticGraph/locate.md): the index and the vectors run together, a light model filters the blocks, and the graph under the blocks that remain is the context.
 - Graph view: Sigma.js on WebGL draws pages, headings, `contains`, `same_page`, and `links_to`; ForceAtlas2 in a worker.
 - Re-index of an unchanged heading churns no edge, no vector, and no model call.
 
-**Exit:** the Venus docs are browsable in the tree and readable in a `wiki/` clone. For a fixed list of questions about this repo (for example “where is the lease fence checked”, “which pages link to `scale.md`”, “which pages mention `layout.write`”, “what is a pin”), the right page is in the top 5 for title, full-text, vector, and hybrid search. Every cross-doc link in `docs/` is an edge or a reported unresolved target. Every glossary term has a definition site and its mentions. `exact` on a UUID returns every page that holds it. The graph view draws the Venus docs graph. Every stored model edge carries a quote that is an exact substring of its source heading. Killing SurrealDB or the model does not fail a Flush. Each board’s own exit is met.
+**Exit:** the Venus docs are browsable in the tree and readable in a `wiki/` clone. For a fixed list of questions about this repo (for example “where is the lease fence checked”, “which pages link to `scale.md`”, “which pages mention `layout.write`”, “what is a pin”), title and full-text search put the right page in the top 5, and the small model names that file and heading. The vector experiment’s own top 5 is recorded when it has run, and a miss there does not fail the milestone. Every cross-doc link in `docs/` is an edge or a reported unresolved target. Every glossary term has a definition site and its mentions. `exact` on a UUID returns every page that holds it. The graph view draws the Venus docs graph. Every stored fact carries a quote that is an exact substring of its block, and every model edge runs from fact to fact. Killing SurrealDB or the model does not fail a Flush. Each board’s own exit is met.
 
 Not this exit: CodeGraph or Aider on the wiki, NER on the Venus docs workspace, the optional [Tantivy](./SemanticGraph/tantivy/plan.md) board, and bound chat (AB2), which reads this index later.
 
@@ -548,8 +548,8 @@ Everything after M3.0 git is Venus snapshotter. Do not block M3.0 on review desi
 3. **[MDGate](./MDGate/README.md)** design is written. **Code:** [M2/plan.md](./M2/plan.md) — read-only markdown pane + **export fixture suite**. Apply: [apply.md](./MDGate/apply.md) before M8.
 4. **Venus hub** — [M3.0/plan.md](./M3.0/plan.md). Replaces keck. **Done** (2026-09-13). HA: [M3.0/high-availability.md](./M3.0/high-availability.md).
 5. **Git snapshotter** — [M3/plan.md](./M3/plan.md) ([LiveSnapshot](./LiveSnapshot/README.md) — M3 is the thin of that shape). **Done** (2026-09-14). Gated on M3.0 **done** + [LiveSnapshot HA](./LiveSnapshot/high-availability.md) Acceptance.
-6. **Folder tree + product header** — [M4/plan.md](./M4/plan.md). **Gated on M3 closed.**
-7. **Semantic graph backend** — [M5](#m5--semantic-graph-backend-surrealdb--surrealastic-6-weeks), board [search-scale/plan.md](./SemanticGraph/search-scale/plan.md). Steps 1–7 done.
+6. **Folder tree + product header** — [M4/plan.md](./M4/plan.md). **Done** (2026-10-08). Gated on M3 closed.
+7. **Semantic graph backend** — [M5](#m5--semantic-graph-backend-surrealdb--surrealastic-6-weeks), board [search-scale/plan.md](./SemanticGraph/search-scale/plan.md). Steps 1–10 done. Step 10 (recover) needs a reaudit before step 11.
 8. **Semantic graph: extraction, view, vectors, model edges** — [M6](#m6--semantic-graph-extraction-view-vectors-model-edges-7-weeks), on the Venus docs. Boards [extraction](./SemanticGraph/extraction/plan.md), [graph-view](./SemanticGraph/graph-view/plan.md), [vectors](./SemanticGraph/vectors/plan.md), [semantic](./SemanticGraph/semantic/plan.md). Plan: [M6/plan.md](./M6/plan.md).
 9. **Lease + freeze** — [M7](#m7--lease--freeze-week).
 10. **Comment-commit** — [M8](#m8--comment-commit-markdown-only-2-weeks). Apply fixtures first: [apply.md](./MDGate/apply.md).

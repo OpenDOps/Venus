@@ -29,10 +29,32 @@ pub(crate) struct Dump {
     path: PathBuf,
 }
 
+impl Dump {
+    pub(crate) fn len(&self) -> u64 {
+        std::fs::metadata(&self.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    }
+}
+
 impl Drop for Dump {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// `GET /version`. Both dev nodes run one image, so a test substitutes a
+/// string when it needs them to differ (divergence.md step 5).
+pub(crate) async fn version(config: &Config, url: &str) -> anyhow::Result<String> {
+    let request = Request::new(config, url, "GET", "/version", "search", "main", None)?;
+    let where_ = url.to_string();
+    let (status, body) = tokio::task::spawn_blocking(move || request.send())
+        .await
+        .context("version task")??;
+    if status != 200 {
+        anyhow::bail!("version {where_}: HTTP {status}");
+    }
+    Ok(String::from_utf8_lossy(&body).trim().to_string())
 }
 
 /// The whole database as SurrealQL: definitions, then rows. Streamed to a

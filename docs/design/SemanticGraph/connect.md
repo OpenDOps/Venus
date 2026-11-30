@@ -44,74 +44,83 @@ Catalog-only `git mv` (body hash unchanged): update `git_path` on the page row a
 
 ## Semantic — background model
 
-Runs **after** extract + direct upsert for this SHA. Separate step in `venus-graph`. Cheap JSON completions on a **Venus** model key. Not the Cursor agent harness. Not on convert. Not on `last_flushed`.
+Runs **after** extract + direct upsert for this SHA. Separate step in `venus-graph`. JSON completions on a **heavy** model. Not the small model used at search time. Not the Cursor agent harness. Not on convert. Not on `last_flushed`.
 
-Purpose: connect documentation that does **not** already link, when one heading **defines**, **depends on**, **constrains**, or **contradicts** another.
+Purpose: extract short facts from the blocks of documentation that does **not** already link, and connect one fact to another when the source block **defines**, **depends on**, **constrains**, or **contradicts** the other fact. The heading is where those facts are joined. It is not what the model reads, and it is not an endpoint.
 
 ### Input (one call per dirty page)
 
 Not one call per sentence. Not one call per page pair.
 
 ```text
-compact map of the whole wiki (targets):
-  git_path, title, headings[] { block_id, level, text }
-  gist (last stored; stale until this job writes dirty ones)
-  tags if present
+compact map of stored facts, grouped under the heading that holds them:
+  git_path, heading { block_id, text }
+  facts[] { fact id, block_id, text }
 
-plus, for each dirty heading on this page:
-  body (the sidecar slice)
+plus, for each dirty block on this page:
+  the block in full (paragraph or list)
+  its sidecar blockId
+  the heading id that contains it
   mention summary (term names, symbol names, endpoints — not the raw NER logits)
-  direct 1-hop (links_to / transcludes targets, and who links_to here)
 ```
 
-Unchanged pages are targets in the map. They are not re-extracted and they are not re-sent as full bodies. That keeps the model cost on the dirty set, not on pages² ([LifeIndexing — compact map](../Agents/LifeIndexing.md#compact-map-always-available)).
+A heading line is not an input. The heading’s concatenated body is not an input. Unchanged blocks are not re-sent. Other pages contribute their facts, not their bodies. That keeps the model cost on the dirty blocks, not on pages² ([LifeIndexing — compact map](../Agents/LifeIndexing.md#compact-map-always-available)).
 
-Candidate headings the model may bind to, in order:
+Facts the model may bind to, in order:
 
-1. Direct 1-hop.
-2. Glossary terms this page mentioned → their definition headings.
-3. Compact-map headings whose title or gist shares a mentioned term.
-4. HNSW neighbors, when [board 5](./vectors/plan.md) has a vector for this heading. If a target is not in 1–4, the model does not get the whole wiki body to hunt.
+1. Facts already stored on the direct 1-hop (`links_to` out and in).
+2. Glossary terms this page mentioned, and the facts of those definition blocks.
+3. Stored facts whose text shares a mentioned term.
+4. Facts a heavy model names from the compact map. Per document, this page’s full blocks against that map, once facts exist. On the first pass and the rescan, when no facts are stored yet, the spec is a cached prefix and the answer is still a fact id, not a heading id. An HNSW neighbor is not in this list. The small search model does not write this list.
 
-`constrains` and `contradicts` need the dirty heading **body** (or a claim inside it) against that candidate set. Gist-vs-gist of the whole wiki is not allowed.
+`constrains` and `contradicts` need the source **block** (or a claim inside it) against that fact set. Comparing two heading titles is not allowed.
 
 ### Output
 
-JSON array. Each item:
+JSON array of facts, then edges between them. Each fact:
+
+```text
+{
+  "block_id": "<sidecar blockId of the paragraph or list>",
+  "start": 0,
+  "text": "<the short claim>",
+  "quote": "<exact substring of that block>"
+}
+```
+
+Each edge:
 
 ```text
 {
   "type": "defines" | "depends_on" | "constrains" | "contradicts" | "supersedes",
-  "from_block": "<sidecar blockId on the dirty page>",
+  "from_fact": "<fact id on this page>",
   "to_doc": "<docId>",
-  "to_block": "<sidecar blockId>",
-  "quote": "<exact substring of the dirty heading body>",
+  "to_fact": "<fact id>",
   "confidence": 0.0
 }
 ```
 
 | Type | Meaning |
 |---|---|
-| `defines` | This heading defines a term that is **not** already a glossary `defines`. Rare. |
-| `depends_on` | This heading assumes that other heading |
-| `constrains` | A must-clause here binds that heading |
-| `contradicts` | Both cannot be current |
-| `supersedes` | This heading is meant to replace that one |
+| `defines` | This fact defines a term that is **not** already a glossary `defines`. Rare. |
+| `depends_on` | This fact assumes that other fact |
+| `constrains` | A must-clause in this block binds that fact |
+| `contradicts` | Both claims cannot be current |
+| `supersedes` | This fact is meant to replace that one |
 
-Drop the item when:
+Drop a fact when the quote is not an exact substring of its block. Drop an edge when:
 
-- `quote` is not an exact substring of the dirty heading’s stored `body`
-- `from_block` is not a heading on this dirty page
-- `to_doc` / `to_block` is not in the compact map
+- `from_fact` is not a fact of a block on this dirty page
+- `to_fact` is not in the compact map and not a fact this call just extracted
 - `type` is anything else, including `related`, `see_also`, `similar`
 - `confidence` is below the floor: `depends_on` 0.55, `defines` / `constrains` / `contradicts` 0.70, `supersedes` 0.85
 - it would duplicate a direct `links_to` (the link already exists; do not also emit `depends_on` unless the quote states a real dependency beyond the link)
 
 `supersedes` without wording like “replaces” in the quote is dropped even above 0.85. Prefer `constrains` and `contradicts`.
 
-Persist with `source = 'model'`. On each semantic pass for a heading, **delete that heading’s outbound edges where `source = 'model'`**, then insert the new set. Do not delete `source = 'link'`, `glossary`, or `symbol`.
+Persist facts with `contains` from the heading that owns the block, and edges with `source = 'model'`. On each semantic pass for a block, **delete that block’s facts and their outbound edges where `source = 'model'`**, then insert the new set. Do not delete `source = 'link'`, `glossary`, or `symbol`. Do not delete another block’s facts because they share a heading.
 
-Gist: the same call may return a one-paragraph gist per dirty heading. Store it on the heading. It is recall for the next compact map. It is not an edge and not a git message.
+The facts joined to a heading are the recall for the next compact map. They are not a gist of the heading, and they are not a git message.
 
 Tags (component / domain) may ride the same call, on the page row, as in [LifeIndexing — tags](../Agents/LifeIndexing.md#tags). They are filters, not the graph.
 
@@ -119,15 +128,16 @@ Tags (component / domain) may ride the same call, on the page row, as in [LifeIn
 
 | Case | Action |
 |---|---|
-| Heading `body_hash` unchanged | Leave model edges |
+| Heading `body_hash` unchanged, and every block hash under it unchanged | Leave facts and model edges |
+| One block’s text hash unchanged | Leave that block’s facts. Re-read the blocks that changed |
 | Extract failed for this `docId` | Do not call the model for it |
 | Model HTTP / JSON failure | Keep previous model edges. Record `semantic_error` on the page. Git stays valid. Retry the job. |
-| Incremental gist count ≥ 8, or the dirty hunk is ≳ half the file | Full re-gist from current `.md`, then replace model edges ([LifeIndexing — drift](../Agents/LifeIndexing.md#periodic-full-reindex-drift)) |
+| Incremental fact rewrites on one block ≥ 8, or the dirty hunk is ≳ half the file | Re-read the current blocks from the `.md`, then replace those facts and their model edges ([LifeIndexing — drift](../Agents/LifeIndexing.md#periodic-full-reindex-drift)) |
 | Edge-type enum or schema version changes | Full wiki semantic pass. Direct graph is a re-parse, not a model pass. |
 
 A nightly timer is a safety net. The snapshotter dirty set is the pulse.
 
-Inbound semantic edges to an unchanged heading appear by themselves when a dirty page emits them. Do not rebuild unchanged pages’ outbound model edges. Fan-out extra pages only when a **glossary term’s definition text** changed: enqueue pages that `mentions` that term (their assumption may have moved). That set comes from the graph, not from “every doc”.
+Inbound semantic edges to an unchanged fact appear by themselves when a dirty block emits them. Do not rebuild unchanged blocks’ outbound model edges. Fan-out extra pages only when a **glossary term’s definition text** changed: enqueue pages that `mentions` that term (their facts may have moved). That set comes from the graph, not from “every doc”.
 
 ## What a connection is not
 
@@ -138,7 +148,7 @@ Inbound semantic edges to an unchanged heading appear by themselves when a dirty
 | Same UUID on two pages | two `mention` rows, one normalized key | `depends_on` |
 | tree-sitter function in a fence | `symbol` + `defines_symbol` | a call edge |
 | NER “Ivan” | `mention` kind `person` | a page↔page bind |
-| Embedding neighbor | nothing, until a later slice uses it as a **candidate** | `related` |
+| Embedding neighbor | nothing. Not a candidate for a typed edge | `related` |
 
 ## Pack (for later AB2)
 
@@ -147,7 +157,7 @@ This folder does not ship chat. When [AB2](../Agents/agentic-binding.md#ab2--bou
 1. Containing heading + page
 2. `contains`, `links_to` / `transcludes` 1-hop, inbound
 3. `mentions` → glossary definition headings and same-page symbols
-4. Model `depends_on` / `constrains`; surface `contradicts`
+4. Facts joined to the heading, then model `depends_on` / `constrains` from those facts; surface `contradicts`
 5. Stop at a token budget
 
 AB4 adds `decided-in` later. Do not invent it from snapshot autocomments.
@@ -155,7 +165,7 @@ AB4 adds `decided-in` later. Do not invent it from snapshot autocomments.
 ## Do not
 
 - Ask the model to rediscover `venus:doc:` links.
-- Emit `related` because two gists are near each other.
+- Emit `related` because two headings are near each other. An edge needs two facts.
 - Put model sentences into the snapshot git message or the `.md` body.
 - Block Flush on the semantic call.
 - Re-run the model for every page when one page was edited.

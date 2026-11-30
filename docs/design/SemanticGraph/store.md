@@ -72,6 +72,7 @@ Ids:
 | Term | `term:[glossaryDocId, blockId]` |
 | Symbol | `symbol:[docId, lang, kind, name]` |
 | Mention | `mention:[docId, blockId, kind, start]` |
+| Fact | `fact:[docId, blockId, start]` |
 
 `person` / `org` / `team` are mention kinds joined on `norm`. They are not records of their own.
 
@@ -134,8 +135,8 @@ DEFINE FIELD lang         ON symbol TYPE string;
 DEFINE FIELD kind         ON symbol TYPE string;
 DEFINE FIELD name         ON symbol TYPE string;
 
--- outline + catalog
-DEFINE TABLE contains TYPE RELATION IN page|heading OUT page|heading SCHEMAFULL;
+-- outline + catalog. A fact hangs off the heading that contains its block.
+DEFINE TABLE contains TYPE RELATION IN page|heading OUT page|heading|fact SCHEMAFULL;
 -- direct citation
 DEFINE TABLE links_to TYPE RELATION IN page|heading OUT page|heading SCHEMAFULL;
 DEFINE FIELD resolved ON links_to TYPE bool;
@@ -151,12 +152,22 @@ DEFINE TABLE mentions TYPE RELATION IN heading OUT mention SCHEMAFULL;
 -- (email / phone / uuid / hash / endpoint / person / org / team have no out edge)
 DEFINE TABLE of TYPE RELATION IN mention OUT term|symbol SCHEMAFULL;
 
--- logical binds. source distinguishes glossary / model.
-DEFINE TABLE defines TYPE RELATION IN heading OUT heading|term|symbol SCHEMAFULL;
-DEFINE TABLE depends_on  TYPE RELATION IN heading OUT heading SCHEMAFULL;
-DEFINE TABLE constrains  TYPE RELATION IN heading OUT heading SCHEMAFULL;
-DEFINE TABLE contradicts TYPE RELATION IN heading OUT heading SCHEMAFULL;
-DEFINE TABLE supersedes  TYPE RELATION IN heading OUT heading SCHEMAFULL;
+-- a short claim read from one sidecar block. Joined to the heading that contains that block.
+DEFINE TABLE fact SCHEMAFULL;
+DEFINE FIELD doc_id     ON fact TYPE string;
+DEFINE FIELD block_id   ON fact TYPE string;
+DEFINE FIELD heading_id ON fact TYPE string;
+DEFINE FIELD text       ON fact TYPE string;
+DEFINE FIELD quote      ON fact TYPE string;
+
+-- logical binds. source distinguishes glossary / symbol / model.
+-- glossary and symbol stay heading → term or symbol.
+-- source = model is fact → fact. The heading is the group, not the endpoint.
+DEFINE TABLE defines TYPE RELATION IN heading|fact OUT heading|term|symbol|fact SCHEMAFULL;
+DEFINE TABLE depends_on  TYPE RELATION IN fact OUT fact SCHEMAFULL;
+DEFINE TABLE constrains  TYPE RELATION IN fact OUT fact SCHEMAFULL;
+DEFINE TABLE contradicts TYPE RELATION IN fact OUT fact SCHEMAFULL;
+DEFINE TABLE supersedes  TYPE RELATION IN fact OUT fact SCHEMAFULL;
 
 -- Repeat on each relation table (contains, links_to, transcludes, same_page,
 -- mentions, of, defines, depends_on, constrains, contradicts, supersedes):
@@ -166,7 +177,7 @@ DEFINE TABLE supersedes  TYPE RELATION IN heading OUT heading SCHEMAFULL;
 -- Logical tables also carry quote (option) and confidence (option).
 ```
 
-The block above is the shape. The migration is one `DEFINE FIELD` per table. `source = symbol` on `defines` is the fence definition (there is no separate `defines_symbol` table). `source = glossary` on `defines` points at a `term`. `source = model` points at a heading.
+The block above is the shape. The migration is one `DEFINE FIELD` per table. `source = symbol` on `defines` is the fence definition (there is no separate `defines_symbol` table). `source = glossary` on `defines` points at a `term`. `source = model` points at a `fact`. A fact’s `heading_id` is the heading that contains its block, so the facts of one heading sit together. The edge does not start or end on that heading.
 
 No full-text index in this namespace. `SEARCH` lives on the search projection ([search-scale — schema](./search-scale/README.md#schema)). HNSW lives on those same search shards ([vectors](./vectors/plan.md)), not here.
 
@@ -176,7 +187,7 @@ No full-text index in this namespace. `SEARCH` lives on the search projection ([
 |---|---|---|
 | Extract pass for `docId` | That doc’s `mention` rows with `pass != page.pass`. Extractor edges (`contains`, `same_page`, `mentions`, `of`, and `defines` where `source` is `glossary` or `symbol`) whose `from_doc` is this doc and `pass` is stale. | Model edges. Other docs. |
 | Direct pass | This doc’s outbound `links_to` / `transcludes` | Inbound edges from other docs (those writers refresh their own outbound) |
-| Semantic pass | Outbound `depends_on`, `constrains`, `contradicts`, `supersedes`, and `defines` **where `source = model`**, for dirty headings only | `source = glossary`, `source = link`, symbols |
+| Semantic pass | Facts of dirty blocks, and their outbound `depends_on`, `constrains`, `contradicts`, `supersedes`, and `defines` **where `source = model`** | `source = glossary`, `source = link`, symbols. Facts of an unchanged block |
 
 Implement delete-then-insert in one SurrealDB transaction per page. A crash mid-pass must not leave a page with zero edges and no `index_error`. Prefer: write the new pass, then delete the old pass, then bump `page.pass`.
 
@@ -193,10 +204,19 @@ SELECT
   ->links_to->(page, heading).{ id, git_path, text } AS out,
   <-links_to<-heading.{ id, text, doc_id } AS inbound,
   ->mentions->mention.{ kind, text, norm } AS hits,
-  ->depends_on->heading.{ id, text } AS depends,
-  ->constrains->heading.{ id, text } AS constrains,
-  ->contradicts->heading.{ id, text } AS contradicts
+  ->contains->fact.{ id, text, quote, block_id } AS facts
 FROM heading:[$doc, $block];
+```
+
+Facts of that heading, and the fact each one depends on, constrains, or contradicts:
+
+```surql
+SELECT
+  id, text, quote, block_id,
+  ->depends_on->fact.{ id, text, heading_id } AS depends,
+  ->constrains->fact.{ id, text, heading_id } AS constrains,
+  ->contradicts->fact.{ id, text, heading_id } AS contradicts
+FROM fact WHERE heading_id = $heading;
 ```
 
 Glossary definition for a word hit on this heading:

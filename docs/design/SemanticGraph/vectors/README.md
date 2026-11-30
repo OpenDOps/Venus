@@ -1,20 +1,19 @@
 # Vector search
 
-**Status:** not started. Step-by-step: [plan.md](./plan.md). Board 5 of the [semantic graph](../README.md#boards). Milestone: [M6 plan](../../M6/plan.md).
+**Status:** not started. Step-by-step: [plan.md](./plan.md). Board 5 of the [semantic graph](../README.md#boards). Milestone: [M6 plan](../../M6/plan.md). It is the vector sweep for [locate](../locate.md). It does not feed indexing, and it writes no edge.
 
-Search finds a heading that means the same thing without sharing a word or a `links_to` edge. The model is BGE-M3, in ONNX, in the graph process. It is the only model on this board. The index is HNSW on the search shard that already holds that heading. The same `hkey` places the vector. The graph that extraction wrote stays the structure: lexical hits and vector hits meet on shared heading ids, then one hop of `links_to`, `contains`, and mentions.
+Search embeds three texts. A heading line. Each paragraph and list, including the ones under a stop-list heading such as `Work` or `Do not`. Each fact board 6 stored, pointing back at its block. The model is BGE-M3, in ONNX, in the graph process. The indexes are HNSW on the search shard that already holds that row. The same id places the vector.
 
-A neighbor is a search hit. It is not a `related` edge. BERT-base is not the encoder. Its `[CLS]` vector was not trained so that cosine distance means “same meaning.” A fine-tuned classifier is not the gate for what gets stored.
+A neighbor is a search hit. It is not a `related` edge and not a fact. The light model in [locate](../locate.md) reads the blocks the hits name and drops the ones that only sound close. [Board 6](../../M6/plan.md#how-board-6-builds-the-graph) is indexing, a heavy model over paragraphs and lists. It does not read these indexes.
 
 ## What gets a vector
 
-BGE-M3 does not emit a store-or-drop label. The rule uses the outline, then the distance the model already computes.
+Three indexes. A hit from any of them is a block for the light model.
 
-1. A heading on the [stop list](../../M6/README.md#2-dictionary--daachorse) (`Status`, `Do not`, `Test scenarios`, and the rest of that list) has no vector.
-2. A heading’s own prose is the text before its first child heading. Each child heading is its own vector. The parent vector does not repeat the children.
-3. A heading with no own prose has no vector. Its children carry the vectors.
-4. Own prose of at most 512 tokens (BGE-M3’s tokenizer) is one vector: the heading `text` plus that prose. An unchanged `body_hash` skips the call.
-5. Own prose over 512 tokens and no child heading is split on sidecar paragraph and list blocks. Fences, blank blocks, and link-only blocks are skipped. Each remaining block is embedded and compared with the heading vector. Cosine at or above 0.85 is the same meaning, and that block is not stored. Cosine below 0.85 is a second topic: the vector is stored on the same heading id, with the sidecar `blockId` of that paragraph or list. The 0.85 floor is a constant of this board.
-6. A sentence is not a vector. The smallest extra block is the paragraph or list the sidecar already named.
+1. A heading line, except a heading on the [stop list](../../M6/README.md#2-dictionary--daachorse) (`Status`, `Do not`, `Test scenarios`, and the rest of that list). Those titles repeat, and a vector of the title is noise.
+2. Each paragraph and each list, including the ones under a stop-list heading. A fence, a blank block, and a link-only block are skipped. This is where a meaning under `Work` is found.
+3. Each fact board 6 stored. The vector points at the fact, and the fact points at its block. Fact vectors are written after the facts exist, and again when a fact’s text changes.
 
-This board starts once [extraction](../extraction/plan.md) writes real heading text and [search-scale step 8](../search-scale/plan.md#8-step-query) can merge a shard read. It does not wait on Tantivy or the graph view. The nearest headings it returns are candidates for [board 6](../../M6/plan.md#from-board-5-to-board-6). That board’s model may write a typed edge. This board does not.
+An unchanged text hash skips the call. A sentence is not a vector. BERT-base is not the encoder. Its `[CLS]` vector was not trained so that cosine distance means “same meaning.”
+
+This board starts once [extraction](../extraction/plan.md) writes real heading text and [search-scale step 8](../search-scale/plan.md#8-step-query) can merge a shard read. Fact vectors wait on [board 6](../../M6/plan.md#how-board-6-builds-the-graph). It does not wait on Tantivy or the graph view. It does not feed indexing. Search reads it at step 1 of [locate](../locate.md). It writes no edge.

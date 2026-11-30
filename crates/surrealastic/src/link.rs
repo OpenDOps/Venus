@@ -1,10 +1,10 @@
 //! One WebSocket per node. Writes go through the guarded script only.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "fault")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -26,6 +26,17 @@ pub struct Conn {
     /// statement as an empty copy (recover-5 H1).
     #[cfg(feature = "fault")]
     fail_state: AtomicBool,
+    /// Every `_repl:state` read throws until cleared. A claim then leaves the
+    /// copy unseen instead of hanging on a paused node (recover-5 H5).
+    #[cfg(feature = "fault")]
+    hold_state: AtomicBool,
+    /// `_repl:state` reads wait until cleared. A claim must not reach a node
+    /// Postgres already calls down (recover-5 M3).
+    #[cfg(feature = "fault")]
+    block_state: AtomicBool,
+    /// How many `_repl:state` reads entered the wait.
+    #[cfg(feature = "fault")]
+    block_hits: std::sync::atomic::AtomicU64,
 }
 
 /// Why a send to a copy failed. Classified from the `surrealdb::Error` variant
@@ -210,6 +221,12 @@ pub async fn cached(
         url: url.to_string(),
         #[cfg(feature = "fault")]
         fail_state: AtomicBool::new(false),
+        #[cfg(feature = "fault")]
+        hold_state: AtomicBool::new(false),
+        #[cfg(feature = "fault")]
+        block_state: AtomicBool::new(false),
+        #[cfg(feature = "fault")]
+        block_hits: std::sync::atomic::AtomicU64::new(0),
     });
     let mut guard = map.lock().await;
     if let Some(existing) = guard.get(node_id) {
@@ -223,6 +240,31 @@ pub async fn cached(
 
 fn quoted(name: &str) -> String {
     crate::guard::quote_ident(name)
+}
+
+/// Queries this process has sent to one database. Fault tests use it to show
+/// a repair did not read another shard.
+#[cfg(feature = "fault")]
+fn db_map() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static DB_MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    DB_MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "fault")]
+fn note_db(database: &str) {
+    let mut map = db_map().lock().unwrap_or_else(|err| err.into_inner());
+    *map.entry(database.to_string()).or_insert(0) += 1;
+}
+
+#[cfg(feature = "fault")]
+pub fn db_reads(database: &str) -> u64 {
+    db_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(database)
+        .copied()
+        .unwrap_or(0)
 }
 
 pub async fn ensure(conn: &Conn, namespace: &str, database: &str) -> anyhow::Result<()> {
@@ -253,6 +295,37 @@ UPSERT _repl:state SET fence = fence ?? 0, applied_lsn = applied_lsn ?? 0, appli
         .context("ensure schema")?
         .check()
         .context("ensure schema failed")?;
+    Ok(())
+}
+
+/// Statements of `body` on this database, with its parameters bound. No log
+/// row and no fence check: a shard refill writes the projection, then sets
+/// `_repl:state` itself.
+pub async fn run_body(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    body: &crate::body::Body,
+) -> anyhow::Result<()> {
+    accept_sql(&body.sql())?;
+    #[cfg(feature = "fault")]
+    note_db(database);
+    let sql = format!(
+        "USE NS {} DB {}; {}",
+        quoted(namespace),
+        quoted(database),
+        body.sql()
+    );
+    let _gate = conn.gate.lock().await;
+    let mut query = conn.db.query(sql);
+    for (key, value) in body.params() {
+        query = query.bind((key.clone(), value.clone()));
+    }
+    query
+        .await
+        .context("refill body")?
+        .check()
+        .context("refill body failed")?;
     Ok(())
 }
 
@@ -449,13 +522,22 @@ pub async fn repl_state_row(
     namespace: &str,
     database: &str,
 ) -> anyhow::Result<Option<(i64, i64, i64)>> {
+    #[cfg(feature = "fault")]
+    note_db(database);
     let sql = format!(
         "USE NS {} DB {}; SELECT applied_lsn, applied_fence, fence FROM ONLY _repl:state;",
         quoted(namespace),
         quoted(database)
     );
     #[cfg(feature = "fault")]
-    let sql = if conn.fail_state.swap(false, Ordering::Relaxed) {
+    while conn.block_state.load(Ordering::Relaxed) {
+        conn.block_hits.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    #[cfg(feature = "fault")]
+    let sql = if conn.hold_state.load(Ordering::Relaxed)
+        || conn.fail_state.swap(false, Ordering::Relaxed)
+    {
         format!("{sql} THROW \"state-fail\";")
     } else {
         sql
@@ -496,6 +578,24 @@ pub fn fail_next_state(conn: &Conn) {
     conn.fail_state.store(true, Ordering::Relaxed);
 }
 
+/// Hold or release `_repl:state` failures on this connection.
+#[cfg(feature = "fault")]
+pub fn hold_state(conn: &Conn, hold: bool) {
+    conn.hold_state.store(hold, Ordering::Relaxed);
+}
+
+/// Hold or release a wait at the start of every `_repl:state` read.
+#[cfg(feature = "fault")]
+pub fn block_state(conn: &Conn, block: bool) {
+    conn.block_state.store(block, Ordering::Relaxed);
+}
+
+/// How many `_repl:state` reads have waited on `block_state`.
+#[cfg(feature = "fault")]
+pub fn block_state_hits(conn: &Conn) -> u64 {
+    conn.block_hits.load(Ordering::Relaxed)
+}
+
 /// Store `fence` on `_repl:state` without moving `applied_lsn`. A copy whose
 /// position changed does not match the `WHERE`, so the caller re-reads it.
 pub async fn advance_fence(
@@ -520,27 +620,87 @@ pub async fn advance_fence(
     Ok(())
 }
 
-/// Fence of `_repl_log:{lsn}`, or `None` when that row is gone.
-pub async fn log_fence(
+/// `(lsn, fence)` of `_repl_log` from `from` through `to`, one range read.
+/// A statement error is `Err`. A missing row is absent from the map.
+pub async fn log_fences(
     conn: &Conn,
     namespace: &str,
     database: &str,
-    lsn: i64,
-) -> anyhow::Result<Option<i64>> {
+    from: i64,
+    to: i64,
+) -> anyhow::Result<BTreeMap<i64, i64>> {
     let sql = format!(
-        "USE NS {} DB {}; SELECT VALUE fence FROM ONLY _repl_log:{lsn};",
+        "USE NS {} DB {}; SELECT id, fence FROM _repl_log:{from}..={to};",
         quoted(namespace),
         quoted(database)
     );
     let _gate = conn.gate.lock().await;
-    let mut response = conn.db.query(sql).await.context("log fence")?;
-    let text = response_text(&mut response);
-    Ok(field_i64(&text, "fence").or_else(|| {
-        text.trim()
-            .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
-            .parse()
-            .ok()
-    }))
+    let mut response = conn
+        .db
+        .query(sql)
+        .await
+        .context("log fences")?
+        .check()
+        .context("log fences failed")?;
+    for index in 0usize..16 {
+        let Ok(value) = response.take::<surrealdb::Value>(index) else {
+            continue;
+        };
+        let text = value.to_string();
+        if text == "NONE" || text.is_empty() {
+            continue;
+        }
+        let json =
+            if let Ok(json) = surrealdb::value::from_value::<serde_json::Value>(value.clone()) {
+                json
+            } else if let Some(parsed) = surreal_display_json(&text) {
+                parsed
+            } else {
+                anyhow::bail!("log fences: {text}");
+            };
+        return Ok(fences_from_rows(&json));
+    }
+    Ok(BTreeMap::new())
+}
+
+fn fences_from_rows(value: &serde_json::Value) -> BTreeMap<i64, i64> {
+    let rows: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Array(rows) => rows.iter().collect(),
+        serde_json::Value::Object(_) => vec![value],
+        _ => return BTreeMap::new(),
+    };
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let Some(lsn) = fence_row_lsn(row.get("id")) else {
+            continue;
+        };
+        let Some(fence) = fence_row_i64(row.get("fence")) else {
+            continue;
+        };
+        out.insert(lsn, fence);
+    }
+    out
+}
+
+fn fence_row_lsn(id: Option<&serde_json::Value>) -> Option<i64> {
+    let id = id?;
+    if let Some(n) = id.as_i64() {
+        return Some(n);
+    }
+    if let Some(text) = id.as_str() {
+        let num = text.rsplit(':').next().unwrap_or("");
+        let num = num.trim_matches(|c: char| !c.is_ascii_digit() && c != '-');
+        return num.parse().ok();
+    }
+    fence_row_i64(id.get("id")).or_else(|| fence_row_i64(id.get("Number")))
+}
+
+fn fence_row_i64(value: Option<&serde_json::Value>) -> Option<i64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(text) => text.parse().ok(),
+        other => fence_row_lsn(Some(other)),
+    }
 }
 
 /// Like `query_json`, but a leading `LET` does not hide the `SELECT`.
@@ -615,6 +775,8 @@ pub async fn query_json(
     database: &str,
     sql: &str,
 ) -> anyhow::Result<serde_json::Value> {
+    #[cfg(feature = "fault")]
+    note_db(database);
     let script = format!(
         "USE NS {} DB {}; {sql}",
         quoted(namespace),
@@ -895,6 +1057,8 @@ pub async fn raw(
     database: &str,
     sql: &str,
 ) -> anyhow::Result<String> {
+    #[cfg(feature = "fault")]
+    note_db(database);
     let script = format!(
         "USE NS {} DB {}; {sql}",
         quoted(namespace),
@@ -974,12 +1138,26 @@ fn field_i64(text: &str, field: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{surreal_display_json, SendError};
+    use super::{fences_from_rows, surreal_display_json, SendError};
 
     #[test]
     fn record_ids_become_json_strings() {
         let parsed = surreal_display_json("[{ id: row:1, n: 1 }]").unwrap();
         assert_eq!(parsed, serde_json::json!([{"id": "row:1", "n": 1}]));
+    }
+
+    #[test]
+    fn a_log_range_keeps_each_fence() {
+        let rows = serde_json::json!([
+            {"id": "_repl_log:1", "fence": 1},
+            {"id": "_repl_log:2", "fence": 9},
+            {"id": {"tb": "_repl_log", "id": 3}, "fence": 1}
+        ]);
+        assert_eq!(
+            fences_from_rows(&rows),
+            std::collections::BTreeMap::from([(1, 1), (2, 9), (3, 1)])
+        );
+        assert!(fences_from_rows(&serde_json::json!([])).is_empty());
     }
 
     #[test]

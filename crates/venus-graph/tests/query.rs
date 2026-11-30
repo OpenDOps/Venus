@@ -1226,6 +1226,7 @@ fn config() -> Config {
     config.renew = Duration::from_secs(30);
     config.probe = Duration::from_secs(60);
     config.speculative = Speculative::Hedge;
+    config.retain_log = false;
     config
 }
 

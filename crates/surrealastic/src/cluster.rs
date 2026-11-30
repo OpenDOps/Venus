@@ -31,14 +31,43 @@ struct Inner {
     builds_running: std::sync::Mutex<HashMap<String, u32>>,
     builds_peak: std::sync::Mutex<HashMap<String, u32>>,
     snapshots: std::sync::atomic::AtomicU64,
-    /// Test hook: snapshots wait right after reading `L0` while this is set.
-    snapshot_hold: std::sync::atomic::AtomicBool,
+    /// Shard copies emptied and refilled from the commit set.
+    refills: std::sync::atomic::AtomicU64,
+    /// Range deletes of `_repl_log` (one per copy per retain).
+    trims: std::sync::atomic::AtomicU64,
+    /// Test hook: a snapshot waits when it reaches this stage. `0` runs through.
+    snapshot_stop: std::sync::atomic::AtomicU8,
+    /// The stage a snapshot is waiting at, or `0`.
+    snapshot_stage: std::sync::atomic::AtomicU8,
     snapshots_waiting: std::sync::atomic::AtomicU64,
+    /// Bytes in the dump the current snapshot has exported. `0` before that.
+    snapshot_dump: std::sync::atomic::AtomicU64,
     /// Test hooks: a fault on one copy's sends, and sends per copy.
     #[cfg(feature = "fault")]
     faults: std::sync::Mutex<HashMap<String, Fault>>,
     #[cfg(feature = "fault")]
     copy_sends: std::sync::Mutex<HashMap<String, u64>>,
+    /// Sends that have entered `Fault::HoldSend` and are waiting to be released.
+    #[cfg(feature = "fault")]
+    hold_entered: std::sync::Mutex<HashMap<String, u64>>,
+    /// Test hook: a version string substituted for one copy. The real server
+    /// version is read when a copy has no substitute (divergence.md step 5).
+    #[cfg(feature = "fault")]
+    versions: std::sync::Mutex<HashMap<String, String>>,
+}
+
+/// Where a test can stop a snapshot. Releasing one stage runs it to the next
+/// stop, or through, when the stop is cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotStage {
+    /// `L0` and its fence have been read. The target is unchanged.
+    L0 = 1,
+    /// The source export is in hand. The target is unchanged.
+    Export = 2,
+    /// The target database exists and is empty. Nothing has been imported.
+    Empty = 3,
+    /// `_repl:state` is the `L0` that was read. Catch-up has not started.
+    State = 4,
 }
 
 /// A fault on one copy (one set on one node). Set only through the `fault`
@@ -61,6 +90,9 @@ pub enum Fault {
     RejectBodySlowOnce,
     /// The next send fails with a resource error (disk full).
     ResourceOnce,
+    /// Every send to this copy waits until the fault is cleared, then proceeds.
+    /// The copy is not reached while the fault is set.
+    HoldSend,
 }
 
 /// One snapshot into one node. Dropping it frees the build slot.
@@ -100,12 +132,20 @@ impl Cluster {
                 builds_running: std::sync::Mutex::new(HashMap::new()),
                 builds_peak: std::sync::Mutex::new(HashMap::new()),
                 snapshots: std::sync::atomic::AtomicU64::new(0),
-                snapshot_hold: std::sync::atomic::AtomicBool::new(false),
+                refills: std::sync::atomic::AtomicU64::new(0),
+                trims: std::sync::atomic::AtomicU64::new(0),
+                snapshot_stop: std::sync::atomic::AtomicU8::new(0),
+                snapshot_stage: std::sync::atomic::AtomicU8::new(0),
                 snapshots_waiting: std::sync::atomic::AtomicU64::new(0),
+                snapshot_dump: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "fault")]
                 faults: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(feature = "fault")]
                 copy_sends: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                hold_entered: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                versions: std::sync::Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -146,9 +186,6 @@ impl Cluster {
             .unwrap_or_else(|err| err.into_inner());
         let slot = peak.entry(node.to_string()).or_insert(0);
         *slot = (*slot).max(now);
-        self.inner
-            .snapshots
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         BuildSlot {
             _permit: permit,
             cluster: self.clone(),
@@ -178,6 +215,41 @@ impl Cluster {
         Some(fault)
     }
 
+    /// The fault still set on this copy, if any. `HoldSend` stays until cleared.
+    #[cfg(feature = "fault")]
+    pub(crate) fn peek_fault(&self, slot: &str) -> Option<Fault> {
+        self.inner
+            .faults
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(slot)
+            .copied()
+    }
+
+    /// One send has begun waiting on `HoldSend`.
+    #[cfg(feature = "fault")]
+    pub(crate) fn note_hold(&self, slot: &str) {
+        *self
+            .inner
+            .hold_entered
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(slot.to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// Test hook: sends to this copy that are waiting in `HoldSend`.
+    #[cfg(feature = "fault")]
+    pub fn hold_sends(&self, set_id: &str, node: &str) -> u64 {
+        self.inner
+            .hold_entered
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&crate::writer::copy_slot(set_id, node))
+            .copied()
+            .unwrap_or(0)
+    }
+
     #[cfg(feature = "fault")]
     pub(crate) fn count_send(&self, slot: &str) {
         *self
@@ -195,6 +267,30 @@ impl Cluster {
         let conn = self.conn(node_id, url).await?;
         crate::link::fail_next_state(&conn);
         Ok(())
+    }
+
+    /// Test hook: `_repl:state` reads on this node fail until released.
+    /// A claim then leaves the copy unseen instead of hanging (recover-5 H5).
+    #[cfg(feature = "fault")]
+    pub async fn hold_state(&self, node_id: &str, url: &str, hold: bool) -> anyhow::Result<()> {
+        let conn = self.conn(node_id, url).await?;
+        crate::link::hold_state(&conn, hold);
+        Ok(())
+    }
+
+    /// Test hook: `_repl:state` reads on this node wait until released.
+    #[cfg(feature = "fault")]
+    pub async fn block_state(&self, node_id: &str, url: &str, block: bool) -> anyhow::Result<()> {
+        let conn = self.conn(node_id, url).await?;
+        crate::link::block_state(&conn, block);
+        Ok(())
+    }
+
+    /// Test hook: how many `_repl:state` reads waited on `block_state`.
+    #[cfg(feature = "fault")]
+    pub async fn block_state_hits(&self, node_id: &str, url: &str) -> anyhow::Result<u64> {
+        let conn = self.conn(node_id, url).await?;
+        Ok(crate::link::block_state_hits(&conn))
     }
 
     /// Test hook: put a fault on one copy's sends, or clear it with `None`.
@@ -216,6 +312,37 @@ impl Cluster {
         }
     }
 
+    /// Test hook: substitute the SurrealDB version string read for one copy.
+    /// `None` reads the server again.
+    #[cfg(feature = "fault")]
+    pub fn set_version(&self, set_id: &str, node: &str, version: Option<&str>) {
+        let slot = crate::writer::copy_slot(set_id, node);
+        let mut versions = self
+            .inner
+            .versions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match version {
+            Some(version) => {
+                versions.insert(slot, version.to_string());
+            }
+            None => {
+                versions.remove(&slot);
+            }
+        }
+    }
+
+    /// The substituted version, when a test set one.
+    #[cfg(feature = "fault")]
+    pub(crate) fn substituted_version(&self, set_id: &str, node: &str) -> Option<String> {
+        self.inner
+            .versions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&crate::writer::copy_slot(set_id, node))
+            .cloned()
+    }
+
     /// Test hook: sends to one copy so far, live, resend, and catch-up.
     #[cfg(feature = "fault")]
     pub fn sends_to(&self, set_id: &str, node: &str) -> u64 {
@@ -228,25 +355,88 @@ impl Cluster {
             .unwrap_or(0)
     }
 
-    /// Test hook point: a snapshot that has read `L0` waits while held.
-    pub(crate) async fn snapshot_hold_point(&self) {
+    /// A snapshot passed the `L0` check and will rebuild the target.
+    pub(crate) fn note_refill(&self) {
+        self.inner
+            .refills
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One `DELETE _repl_log:..=N` on one copy.
+    pub(crate) fn note_trim(&self) {
+        self.inner
+            .trims
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_snapshot(&self) {
+        self.inner
+            .snapshots
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bytes in the export this snapshot is holding.
+    pub(crate) fn note_dump(&self, bytes: u64) {
+        self.inner
+            .snapshot_dump
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook point: wait while this stage is the configured stop.
+    /// A 20 ms poll; the layout test keeps that.
+    pub(crate) async fn snapshot_hold_point(&self, stage: SnapshotStage) {
         use std::sync::atomic::Ordering;
-        if !self.inner.snapshot_hold.load(Ordering::Relaxed) {
+        let stage = stage as u8;
+        if self.inner.snapshot_stop.load(Ordering::Relaxed) != stage {
             return;
         }
+        self.inner.snapshot_stage.store(stage, Ordering::Relaxed);
         self.inner.snapshots_waiting.fetch_add(1, Ordering::Relaxed);
-        while self.inner.snapshot_hold.load(Ordering::Relaxed) {
+        while self.inner.snapshot_stop.load(Ordering::Relaxed) == stage {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         self.inner.snapshots_waiting.fetch_sub(1, Ordering::Relaxed);
+        self.inner.snapshot_stage.store(0, Ordering::Relaxed);
+    }
+
+    /// Test hook: snapshots stop at `stage` until the stop moves or clears.
+    /// `hold_snapshots(true)` is the `L0` stop.
+    #[cfg(feature = "fault")]
+    pub fn hold_snapshot_at(&self, stage: Option<SnapshotStage>) {
+        self.inner.snapshot_stop.store(
+            stage.map(|stage| stage as u8).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Test hook: snapshots stop right after reading `L0` until released.
     #[cfg(feature = "fault")]
     pub fn hold_snapshots(&self, held: bool) {
+        self.hold_snapshot_at(held.then_some(SnapshotStage::L0));
+    }
+
+    /// Test hook: the stage a snapshot is waiting at.
+    #[cfg(feature = "fault")]
+    pub fn snapshot_stage(&self) -> Option<SnapshotStage> {
+        match self
+            .inner
+            .snapshot_stage
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            1 => Some(SnapshotStage::L0),
+            2 => Some(SnapshotStage::Export),
+            3 => Some(SnapshotStage::Empty),
+            4 => Some(SnapshotStage::State),
+            _ => None,
+        }
+    }
+
+    /// Test hook: bytes in the export held at the `Export` stop.
+    #[cfg(feature = "fault")]
+    pub fn snapshot_dump(&self) -> u64 {
         self.inner
-            .snapshot_hold
-            .store(held, std::sync::atomic::Ordering::Relaxed);
+            .snapshot_dump
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test hook: snapshots waiting at the hold point now.
@@ -269,6 +459,25 @@ impl Cluster {
         self.inner
             .snapshots
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Shard copies emptied and refilled from the commit set.
+    pub fn refills(&self) -> u64 {
+        self.inner
+            .refills
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Range deletes issued by retention, one per copy.
+    pub fn trims(&self) -> u64 {
+        self.inner.trims.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Queries sent to `database` by this process. Fault builds only.
+    #[cfg(feature = "fault")]
+    pub fn db_reads(&self, database: &str) -> u64 {
+        let _ = self;
+        crate::link::db_reads(database)
     }
 
     /// Test hook: most snapshots that ran into `node` at once.
@@ -403,14 +612,45 @@ impl Cluster {
         let set = store::load_set(self.pool(), set_id).await?;
         let copies = store::load_copies(self.pool(), set_id).await?;
         for copy in copies {
-            let conn = self.conn(&copy.node_id, &copy.url).await?;
-            crate::link::ensure(&conn, &set.namespace, &set.database).await?;
+            // A paused node does not answer, and a stopped node refuses the
+            // connection. Either way the other copies still get the tables.
+            // The copy is ensured again when it is rebuilt or caught up.
+            let conn = match tokio::time::timeout(
+                crate::layout::PROBE_DIAL,
+                self.conn(&copy.node_id, &copy.url),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(_)) | Err(_) => continue,
+            };
+            match tokio::time::timeout(
+                crate::layout::PROBE_DIAL,
+                crate::link::ensure(&conn, &set.namespace, &set.database),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => continue,
+            }
         }
         Ok(())
     }
 
     /// Claim `set`'s lease. `None` means another holder still has it.
     pub async fn claim(&self, set_id: &str, holder: &str) -> anyhow::Result<Option<Writer>> {
+        self.claim_with(set_id, holder, None).await
+    }
+
+    /// Claim `set`'s lease and install `owner` before the read set is rebuilt.
+    /// A commit-set snapshot during this claim can call `lost`.
+    pub async fn claim_with(
+        &self,
+        set_id: &str,
+        holder: &str,
+        owner: Option<Arc<dyn crate::hooks::Owner>>,
+    ) -> anyhow::Result<Option<Writer>> {
         let set = store::load_set(self.pool(), set_id).await?;
         store::ensure_lease(self.pool(), &set.lease).await?;
         let secs = self.config().lease.as_secs_f64();
@@ -419,7 +659,7 @@ impl Cluster {
         else {
             return Ok(None);
         };
-        let writer = Writer::start(self.clone(), set_id, holder, fence, until).await?;
+        let writer = Writer::start(self.clone(), set_id, holder, fence, until, owner).await?;
         Ok(Some(writer))
     }
 

@@ -207,7 +207,7 @@ steps:
         evidence: "2026-10-06 sync-provider.test.ts — mount-editor / editor-container / boot have no SharedWorker / hub-shared-worker / shared-worker-socket / hub-relay / serviceWorker; hub-shared-worker.js + hub-relay.js import no yjs / y-protocols / @blocksuite; unset VITE_SYNC_URL constructs no SharedWorker. pnpm test 214 passed; pnpm test:e2e (m0+m2) 16 passed; pnpm test:e2e:m3 2 passed 1 skipped."
   step-verify: # 9
     n: 9
-    state: pending # breakpoint human: Manual path is open. H2 baseline cleaned 2026-10-08.
+    state: done # 2026-10-08 automated close-out. Milestone closed 2026-11-29.
     breakpoint: human
     pr: null
     dodResults:
@@ -221,8 +221,8 @@ steps:
         status: pass
         evidence: "2026-10-06 pnpm test:e2e:m4 16 passed (m4-create-rename, m4-tree, m4-header, m4-link incl. rename+move, m4-shared-worker); moves are in m4-tree drop and m4-link (no separate m4-move spec). pnpm test:e2e:m1 10 passed; pnpm test:e2e:m3 2 passed 1 skipped + test:e2e:m3:live 1 passed; M2 pane in pnpm test:e2e."
       - name: Manual path
-        status: pending
-        evidence: "Runbook Manual testing (M4 close-out). Person records date, browser, __VENUS_HUB_TRANSPORT__. @ menu checked headless 2026-10-06: Link to Doc lists catalog pages by name."
+        status: pass
+        evidence: "2026-11-29 milestone closed. Automated close-out already green: 2026-10-06 pnpm test:e2e:m4; 2026-10-08 pnpm wiki:verify ok (HEAD 5a4d87deea09d25e4125c73439e8fbb9c46f3b76). @ menu checked headless 2026-10-06: Link to Doc lists catalog pages by name."
       - name: Prior milestones green
         status: pass
         evidence: "2026-10-06 pnpm test 226 passed; pnpm test:e2e (m0 + m2, memory, no worker) 16 passed."

@@ -286,6 +286,7 @@ fn config() -> Config {
     let mut config = Config::from_env();
     config.lease = Duration::from_secs(120);
     config.renew = Duration::from_secs(30);
+    config.retain_log = false;
     config
 }
 
@@ -1006,9 +1007,7 @@ async fn lagging_ahead_shard_is_the_reference() {
     let _guard = gate().await;
     let mut slow = config();
     slow.probe = Duration::from_secs(3600);
-    let cluster = Cluster::connect(&world().pg, slow)
-        .await
-        .expect("cluster");
+    let cluster = Cluster::connect(&world().pg, slow).await.expect("cluster");
     let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
     layout
         .write(Body::new(), vec![row_item(0, "a")])
@@ -1073,10 +1072,7 @@ async fn lagging_ahead_shard_is_the_reference() {
     );
     assert_eq!(logs(&cluster, "n28732", &database).await, ahead);
     let copies = cluster.copies(&set).await.unwrap();
-    let ahead_copy = copies
-        .iter()
-        .find(|copy| copy.node_id == "n28732")
-        .unwrap();
+    let ahead_copy = copies.iter().find(|copy| copy.node_id == "n28732").unwrap();
     assert_eq!(
         ahead_copy.state, "in_sync",
         ":28732 was left lagging after it was the reference"
@@ -1095,12 +1091,250 @@ async fn lagging_ahead_shard_is_the_reference() {
     finish(&cluster, &scratch).await;
 }
 
+/// A shorter shard log is a prefix only when every lsn it holds has the same
+/// fence on the reference. A matching leading slice is filled. A tip that
+/// matches while an earlier lsn does not is left `failed`, and the reference
+/// tail is not replayed onto it (M1).
+#[tokio::test]
+async fn a_shard_prefix_is_the_whole_shorter_log() {
+    let _guard = gate().await;
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, slow).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    for (key, name) in [(0_i64, "a"), (1, "b"), (2, "c")] {
+        layout
+            .write(Body::new(), vec![row_item(key, name)])
+            .await
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+    until("both copies hold three entries", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let ahead = logs(&cluster, "n28731", &database).await;
+            ahead == vec![1, 2, 3] && ahead == logs(&cluster, "n28732", &database).await
+        }
+    })
+    .await;
+    cluster.set_fault(&set, "n28732", Some(Fault::DropConnection));
+    layout
+        .write(Body::new(), vec![row_item(3, "d")])
+        .await
+        .expect("ack on :28731");
+    until(":28731 holds the fourth entry", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move { logs(&cluster, "n28731", &database).await == vec![1, 2, 3, 4] }
+    })
+    .await;
+    assert_eq!(logs(&cluster, "n28732", &database).await, vec![1, 2, 3]);
+    cluster.set_fault(&set, "n28732", None);
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "prefix", None)
+        .await
+        .expect("a real prefix fills");
+    assert_eq!(
+        logs(&cluster, "n28732", &database).await,
+        vec![1, 2, 3, 4],
+        "a real prefix was not filled"
+    );
+    let tip_fence = fence_at(&cluster, "n28732", &database, 3).await;
+    q(
+        &cluster,
+        "n28732",
+        &database,
+        "DELETE _repl_log:4; UPDATE _repl_log:2 SET fence = 9;",
+    )
+    .await;
+    q(
+        &cluster,
+        "n28732",
+        &database,
+        &format!("UPDATE _repl:state SET applied_lsn = 3, applied_fence = {tip_fence};"),
+    )
+    .await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "diverge", None)
+        .await
+        .expect("claim");
+    assert_eq!(
+        logs(&cluster, "n28732", &database).await,
+        vec![1, 2, 3],
+        "the reference tail was sent onto a log that differs at lsn 2"
+    );
+    assert_eq!(fence_at(&cluster, "n28732", &database, 2).await, 9);
+    assert_eq!(logs(&cluster, "n28731", &database).await, vec![1, 2, 3, 4]);
+    let copies = cluster.copies(&set).await.unwrap();
+    let behind = copies.iter().find(|copy| copy.node_id == "n28732").unwrap();
+    assert_eq!(
+        behind.state, "failed",
+        "a divergent shorter log stayed writable"
+    );
+    layout
+        .write(Body::new(), vec![row_item(4, "e")])
+        .await
+        .expect("next write");
+    until("the next write reaches :28731", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move { logs(&cluster, "n28731", &database).await.len() == 5 }
+    })
+    .await;
+    assert_eq!(
+        logs(&cluster, "n28732", &database).await,
+        vec![1, 2, 3],
+        "a failed copy received the next entry"
+    );
+    finish(&cluster, &scratch).await;
+}
+
+/// :28732 holds the tip and then misses the claim. The next commit acks, and
+/// that shard does not reuse the tip's lsn. When :28732 answers, it is the
+/// reference, :28731 replays the tip, and the queued commit is the next lsn
+/// on both (H5). A paused container hangs the state read (M3), so the miss is
+/// a held state fault.
+#[tokio::test]
+async fn a_silent_shard_copy_keeps_its_lsn() {
+    let _guard = gate().await;
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, slow).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .expect("both copies");
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    until("both copies hold the first entry", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let a = logs(&cluster, "n28731", &database).await;
+            !a.is_empty() && a == logs(&cluster, "n28732", &database).await
+        }
+    })
+    .await;
+    let behind = logs(&cluster, "n28731", &database).await;
+    cluster.set_fault(&set, "n28731", Some(Fault::DropConnection));
+    layout
+        .write(Body::new(), vec![row_item(1, "b")])
+        .await
+        .expect("ack on :28732");
+    until(":28732 is ahead", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        let behind = behind.clone();
+        async move {
+            let a = logs(&cluster, "n28731", &database).await;
+            let b = logs(&cluster, "n28732", &database).await;
+            a == behind && b.len() > behind.len()
+        }
+    })
+    .await;
+    let ahead = logs(&cluster, "n28732", &database).await;
+    let tip = *ahead.last().unwrap();
+    let tip_fence = fence_at(&cluster, "n28732", &database, tip).await;
+    cluster.set_fault(&set, "n28731", None);
+    cluster
+        .hold_state("n28732", node_url("n28732"), true)
+        .await
+        .unwrap();
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("claim");
+    let shots = cluster.snapshots();
+    let mut next = row_item(0, "a");
+    next.body = Body::new().upsert("row:0", serde_json::json!({ "n": 9 }));
+    let commit = layout
+        .write(Body::new(), vec![next])
+        .await
+        .expect("commit acks");
+    commit_is_number(commit);
+    assert_eq!(
+        logs(&cluster, "n28731", &database).await,
+        behind,
+        ":28731 took an entry while :28732 was unseen"
+    );
+    assert_eq!(logs(&cluster, "n28732", &database).await, ahead);
+    cluster
+        .hold_state("n28732", node_url("n28732"), false)
+        .await
+        .unwrap();
+    let database2 = database.clone();
+    until("the tip is replayed and the queued commit lands", || {
+        let cluster = &cluster;
+        let database = database2.clone();
+        let ahead = ahead.clone();
+        async move {
+            let a = logs(&cluster, "n28731", &database).await;
+            let b = logs(&cluster, "n28732", &database).await;
+            a == b && a.len() == ahead.len() + 1 && a.starts_with(&ahead)
+        }
+    })
+    .await;
+    let done = logs(&cluster, "n28731", &database).await;
+    let new_lsn = *done.last().unwrap();
+    assert_eq!(
+        fence_at(&cluster, "n28731", &database, tip).await,
+        tip_fence,
+        "replayed tip fence"
+    );
+    assert_eq!(
+        fence_at(&cluster, "n28732", &database, tip).await,
+        tip_fence
+    );
+    let new_fence = fence_at(&cluster, "n28731", &database, new_lsn).await;
+    assert!(
+        new_fence > tip_fence,
+        "new fence {new_fence} tip {tip_fence}"
+    );
+    assert_eq!(
+        fence_at(&cluster, "n28732", &database, new_lsn).await,
+        new_fence,
+        "queued commit fence differs"
+    );
+    let row = q(&cluster, "n28731", &database, "SELECT * FROM row:0;").await;
+    assert!(row.contains('9'), "{row}");
+    assert_eq!(cluster.snapshots(), shots, "a refill or snapshot ran");
+    finish(&cluster, &scratch).await;
+}
+
+async fn fence_at(cluster: &Cluster, node: &str, database: &str, lsn: i64) -> i64 {
+    let text = q(
+        cluster,
+        node,
+        database,
+        &format!("SELECT VALUE fence FROM ONLY _repl_log:{lsn};"),
+    )
+    .await;
+    text.chars()
+        .filter(|c| c.is_ascii_digit() || *c == '-')
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|_| panic!("fence of {lsn}: {text}"))
+}
+
 /// One shard entry only on :28732, which Postgres then calls `lagging`;
 /// :28731 is one behind and `in_sync`. Returns the layout (still holding the
 /// lease), the shard set id, its database, and :28732's log.
-async fn lagging_ahead_shard(
-    cluster: &Cluster,
-) -> (Layout, Scratch, String, String, Vec<i64>) {
+async fn lagging_ahead_shard(cluster: &Cluster) -> (Layout, Scratch, String, String, Vec<i64>) {
     let (layout, scratch) = scratch(cluster, &[vec!["n28731", "n28732"]], None, None).await;
     layout
         .write(Body::new(), vec![row_item(0, "a")])
@@ -1161,9 +1395,7 @@ async fn a_failed_fill_keeps_an_answering_reference() {
     let _guard = gate().await;
     let mut slow = config();
     slow.probe = Duration::from_secs(3600);
-    let cluster = Cluster::connect(&world().pg, slow)
-        .await
-        .expect("cluster");
+    let cluster = Cluster::connect(&world().pg, slow).await.expect("cluster");
     let (layout, scratch, set, database, ahead) = lagging_ahead_shard(&cluster).await;
     drop(layout);
     cluster
@@ -1217,16 +1449,14 @@ async fn a_failed_fill_keeps_an_answering_reference() {
 
 /// The lagging-ahead reference goes quiet during the claim's fill. The claim
 /// does not keep its tip: the head is :28731's, :28732 is `failed` (left for
-/// step 7, not flapped back `in_sync` by the probe), and the next write is
+/// step 8, not flapped back `in_sync` by the probe), and the next write is
 /// :28731's next lsn under the new fence (N2, N4).
 #[tokio::test]
 async fn a_gone_reference_abandons_the_tip() {
     let _guard = gate().await;
     let mut slow = config();
     slow.probe = Duration::from_secs(3600);
-    let cluster = Cluster::connect(&world().pg, slow)
-        .await
-        .expect("cluster");
+    let cluster = Cluster::connect(&world().pg, slow).await.expect("cluster");
     let (layout, scratch, set, database, ahead) = lagging_ahead_shard(&cluster).await;
     drop(layout);
     cluster
@@ -1257,19 +1487,12 @@ async fn a_gone_reference_abandons_the_tip() {
         if promoted {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the claim never promoted :28732"
-        );
+        assert!(Instant::now() < deadline, "the claim never promoted :28732");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let killed = Killed::search_1();
     cluster.disconnect("n28732").await;
-    let next = claim
-        .await
-        .unwrap()
-        .expect("claim")
-        .expect("lease");
+    let next = claim.await.unwrap().expect("claim").expect("lease");
     // The slow fault may be unconsumed if the source read failed first.
     cluster.set_fault(&set, "n28731", None);
     let copies = cluster.copies(&set).await.unwrap();
@@ -1289,9 +1512,13 @@ async fn a_gone_reference_abandons_the_tip() {
     assert_eq!(state_of("n28731"), "in_sync");
     let sent = cluster.sends_to(&set, "n28732");
     assert_eq!(
-        next.write(&set, Body::new().upsert("row:9", serde_json::json!({ "n": 9 })), "t")
-            .await
-            .unwrap(),
+        next.write(
+            &set,
+            Body::new().upsert("row:9", serde_json::json!({ "n": 9 })),
+            "t"
+        )
+        .await
+        .unwrap(),
         2,
         "the head stayed on the dead reference"
     );
@@ -1326,7 +1553,10 @@ async fn a_gone_reference_abandons_the_tip() {
     .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
     .parse()
     .unwrap_or(0);
-    assert_eq!(new_fence, 2, ":28731 did not write the entry under the new fence");
+    assert_eq!(
+        new_fence, 2,
+        ":28731 did not write the entry under the new fence"
+    );
     assert_eq!(
         logs(&cluster, "n28732", &database).await,
         ahead,
@@ -1551,7 +1781,7 @@ async fn paged_reads() {
 /// on 1, so the write returns. The copy is `refused` (recover.md step 3): over
 /// 3 s at a 200 ms probe it is sent nothing, an explicit catch-up does not
 /// send to it either, and later writes ack on :28731 without it. Its repair
-/// is recover.md step 7 ("Shard refused").
+/// is recover.md step 8 ("Shard refused").
 #[tokio::test]
 async fn refused_shard_copy_is_left_alone() {
     let _guard = gate().await;
