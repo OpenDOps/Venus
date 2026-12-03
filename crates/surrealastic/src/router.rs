@@ -457,13 +457,17 @@ impl Router {
                     .get(&set_id)
                     .context("unknown set")
                     .map_err(|e| e.to_string())?;
-                let url = snap
+                let copy = snap
                     .copies
                     .get(&set_id)
                     .and_then(|copies| copies.iter().find(|c| c.node_id == node))
-                    .map(|c| c.url.clone())
                     .ok_or_else(|| "unknown copy".to_string())?;
-                (url, set.namespace.clone(), set.database.clone())
+                let database = if copy.database.is_empty() {
+                    set.database.clone()
+                } else {
+                    copy.database.clone()
+                };
+                (copy.url.clone(), set.namespace.clone(), database)
             };
             let previous = map.dialed.lock().await.insert(node.clone(), url.clone());
             if previous.is_some_and(|open| open != url) {
@@ -870,12 +874,12 @@ fn guarded(query: &str, min_commit: Option<i64>, min_lsn: Option<i64>) -> String
     let mut prelude = String::new();
     if let Some(min) = min_commit {
         prelude.push_str(&format!(
-            "LET $commit = (SELECT VALUE commit FROM ONLY _layout:cursor) ?? 0; IF type::int($commit) < {min} {{ THROW \"behind\"; }}; "
+            "LET $commit = (SELECT VALUE commit FROM _layout:cursor)[0] ?? 0; IF type::int($commit) < {min} {{ THROW \"behind\"; }}; "
         ));
     }
     if let Some(lsn) = min_lsn {
         prelude.push_str(&format!(
-            "LET $applied = (SELECT VALUE applied_lsn FROM ONLY _repl:state) ?? 0; IF type::int($applied) < {lsn} {{ THROW \"behind\"; }}; "
+            "LET $applied = (SELECT VALUE applied_lsn FROM _repl:state)[0] ?? 0; IF type::int($applied) < {lsn} {{ THROW \"behind\"; }}; "
         ));
     }
     prelude.push_str(query);
@@ -1034,9 +1038,12 @@ async fn load_map(pool: &sqlx::PgPool) -> anyhow::Result<MapSnap> {
     .fetch_all(pool)
     .await
     .context("load sets")?;
-    let copies = sqlx::query_as::<_, (String, String, String, String, String, i64)>(
-        "SELECT c.set_id, c.node_id, n.url, n.state, c.state, c.applied_lsn
-         FROM repl_copy c JOIN repl_node n ON n.node_id = c.node_id",
+    let copies = sqlx::query_as::<_, (String, String, String, String, String, i64, String, Option<String>)>(
+        "SELECT c.set_id, c.node_id, n.url, n.state, c.state, c.applied_lsn,
+                COALESCE(c.database, s.database), c.reason
+         FROM repl_copy c
+         JOIN repl_node n ON n.node_id = c.node_id
+         JOIN repl_set s ON s.set_id = c.set_id",
     )
     .fetch_all(pool)
     .await
@@ -1063,13 +1070,15 @@ async fn load_map(pool: &sqlx::PgPool) -> anyhow::Result<MapSnap> {
             },
         );
     }
-    for (set_id, node_id, url, node_state, state, applied_lsn) in copies {
+    for (set_id, node_id, url, node_state, state, applied_lsn, database, reason) in copies {
         snap.copies.entry(set_id).or_default().push(CopyRow {
             node_id,
             url,
             node_state,
             state,
             applied_lsn,
+            database,
+            reason,
         });
     }
     for (db_id, commit_set, epoch, shard_count, shard_count_next, replica_count, shard_ack) in

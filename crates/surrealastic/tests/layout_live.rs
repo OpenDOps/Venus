@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use surrealastic::{
-    log_ids, raw, remove_database, shard_set_id, Body, BoxFut, Cluster, Config, Fault, Health,
+    built_databases, log_ids, raw, remove_database, shard_set_id, Body, BoxFut, Cluster, Config, Fault, Health,
     Item, Layout, LayoutRow, Owner, SetRow,
 };
 use tokio::task::JoinHandle;
@@ -65,6 +65,42 @@ fn compose(args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stdout)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `compose up --wait` for both search nodes. A container an earlier run
+/// paused or killed can still report `unhealthy` until Docker's next check
+/// (every 2 s), and `--wait` fails at once on that, so it is tried again for
+/// up to 30 s. Any other failure stops the run.
+fn compose_up_search() {
+    let full = [
+        "compose",
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "300",
+        "surreal-search-0",
+        "surreal-search-1",
+    ];
+    for attempt in 0.. {
+        let out = docker(&full);
+        if out.status.success() {
+            return;
+        }
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            attempt < 15 && text.contains("is unhealthy"),
+            "docker {}\n{text}",
+            full.join(" ")
+        );
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 fn surreal_on(port: u16) -> bool {
@@ -142,17 +178,7 @@ fn world() -> &'static World {
         for id in String::from_utf8_lossy(&listed.stdout).split_whitespace() {
             let _ = docker(&["rm", "-f", id]);
         }
-        compose(&[
-            "--profile",
-            "graph",
-            "up",
-            "-d",
-            "--wait",
-            "--wait-timeout",
-            "300",
-            "surreal-search-0",
-            "surreal-search-1",
-        ]);
+        compose_up_search();
         for port in [28731_u16, 28732] {
             wait_port(port);
         }
@@ -258,13 +284,22 @@ impl Killed {
     }
 }
 
+/// Starts the container and waits until it answers, so the next test (or
+/// the next run's `compose up --wait`) does not meet a node still booting.
 impl Drop for Killed {
     fn drop(&mut self) {
         let _ = docker(&["start", &self.0]);
+        // No panic here: a drop during unwinding would abort the run.
+        let _ = port_ready(28732);
     }
 }
 
 fn wait_port(port: u16) {
+    assert!(port_ready(port), ":{port} did not become healthy");
+}
+
+/// Up to 30 s for `/health` on `port` to answer.
+fn port_ready(port: u16) -> bool {
     for _ in 0..60 {
         let out = Command::new("curl")
             .args([
@@ -275,11 +310,11 @@ fn wait_port(port: u16) {
             ])
             .output();
         if out.map(|o| o.status.success()).unwrap_or(false) {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    panic!(":{port} did not become healthy");
+    false
 }
 
 fn config() -> Config {
@@ -360,6 +395,17 @@ async fn scratch(
     next: Option<i32>,
     owner: Option<Arc<dyn Owner>>,
 ) -> (Layout, Scratch) {
+    scratch_with(cluster, &["g8000"], homes, next, owner).await
+}
+
+/// `scratch`, with the commit set's copies on `commit_nodes`.
+async fn scratch_with(
+    cluster: &Cluster,
+    commit_nodes: &[&'static str],
+    homes: &[Vec<&'static str>],
+    next: Option<i32>,
+    owner: Option<Arc<dyn Owner>>,
+) -> (Layout, Scratch) {
     for (node, url, pool, zone) in [
         ("g8000", node_url("g8000"), "graph", "z0"),
         ("n28731", "http://127.0.0.1:28731", "search", "z1"),
@@ -381,16 +427,18 @@ async fn scratch(
             pool: "graph".into(),
             namespace: NS.into(),
             database: commit_db.clone(),
-            copies: 1,
+            copies: commit_nodes.len() as i32,
             ack: 1,
             lease: lease.clone(),
         })
         .await
         .unwrap();
-    cluster
-        .upsert_copy(&commit_set, "g8000", "in_sync")
-        .await
-        .unwrap();
+    for node in commit_nodes {
+        cluster
+            .upsert_copy(&commit_set, node, "in_sync")
+            .await
+            .unwrap();
+    }
     let mut shards = Vec::new();
     let span = homes.len() as i32;
     let shard_count = if next.is_some() { 2 } else { span };
@@ -445,10 +493,18 @@ async fn scratch(
 }
 
 async fn finish(cluster: &Cluster, scratch: &Scratch) {
-    let _ = remove_database(cluster, "g8000", node_url("g8000"), NS, &scratch.commit_db).await;
+    for node in ["g8000", "n28731", "n28732"] {
+        let _ = remove_database(cluster, node, node_url(node), NS, &scratch.commit_db).await;
+    }
     for shard in &scratch.shards {
         for node in &shard.nodes {
             let _ = remove_database(cluster, node, node_url(node), NS, &shard.database).await;
+            for name in built_databases(cluster, node, node_url(node), NS, &shard.database)
+                .await
+                .unwrap_or_default()
+            {
+                let _ = remove_database(cluster, node, node_url(node), NS, &name).await;
+            }
         }
     }
 }
@@ -478,14 +534,18 @@ fn heading_item(text: &str) -> Item {
     }
 }
 
+/// `database` is the set's name. A refill builds a copy in its second
+/// database and switches to it, so the query goes to the one that copy serves.
 async fn q(cluster: &Cluster, node: &str, database: &str, sql: &str) -> String {
-    raw(cluster, node, node_url(node), NS, database, sql)
+    let database = cluster.live_database(node, database).await;
+    raw(cluster, node, node_url(node), NS, &database, sql)
         .await
         .unwrap_or_else(|err| panic!("{sql}: {err}"))
 }
 
 async fn logs(cluster: &Cluster, node: &str, database: &str) -> Vec<i64> {
-    log_ids(cluster, node, node_url(node), NS, database, 1, 500)
+    let database = cluster.live_database(node, database).await;
+    log_ids(cluster, node, node_url(node), NS, &database, 1, 500)
         .await
         .unwrap()
 }
@@ -1093,8 +1153,9 @@ async fn lagging_ahead_shard_is_the_reference() {
 
 /// A shorter shard log is a prefix only when every lsn it holds has the same
 /// fence on the reference. A matching leading slice is filled. A tip that
-/// matches while an earlier lsn does not is left `failed`, and the reference
-/// tail is not replayed onto it (M1).
+/// matches while an earlier lsn does not is `failed`, and the reference tail
+/// is not replayed onto it (M1). It is then refilled from the commit set
+/// after the claim returns (H1, review H9).
 #[tokio::test]
 async fn a_shard_prefix_is_the_whole_shorter_log() {
     let _guard = gate().await;
@@ -1165,9 +1226,17 @@ async fn a_shard_prefix_is_the_whole_shorter_log() {
         .expire_lease(&format!("writer:{}", scratch.db_id))
         .await
         .unwrap();
+    // Hold the refill the claim queues for the divergent copy, so the copy
+    // can be read as the claim left it.
+    cluster.hold_switch(true);
     let layout = Layout::open(cluster.clone(), &scratch.db_id, "diverge", None)
         .await
         .expect("claim");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !cluster.switch_waiting() {
+        assert!(Instant::now() < deadline, "the divergent copy was not refilled");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         logs(&cluster, "n28732", &database).await,
         vec![1, 2, 3],
@@ -1181,21 +1250,46 @@ async fn a_shard_prefix_is_the_whole_shorter_log() {
         behind.state, "failed",
         "a divergent shorter log stayed writable"
     );
+    assert_eq!(behind.reason.as_deref(), Some("divergent"), "review D7");
+    // H1: the divergent copy is refilled from the commit set, not from the
+    // reference's log. It keeps only the `base` checkpoint at the head.
+    cluster.hold_switch(false);
+    until(":28732 is refilled", || {
+        let cluster = &cluster;
+        let set = set.clone();
+        let database = database.clone();
+        async move {
+            let in_sync = cluster
+                .copies(&set)
+                .await
+                .map(|copies| {
+                    copies
+                        .iter()
+                        .any(|c| c.node_id == "n28732" && c.state == "in_sync")
+                })
+                .unwrap_or(false);
+            in_sync && logs(cluster, "n28732", &database).await == vec![4]
+        }
+    })
+    .await;
+    let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
+    for key in 0..4 {
+        assert!(rows.contains(&format!("row:{key}")), ":28732 lacks row:{key}: {rows}");
+    }
+    assert_eq!(logs(&cluster, "n28731", &database).await, vec![1, 2, 3, 4]);
     layout
         .write(Body::new(), vec![row_item(4, "e")])
         .await
         .expect("next write");
-    until("the next write reaches :28731", || {
+    until("the next write reaches both copies", || {
         let cluster = &cluster;
         let database = database.clone();
-        async move { logs(&cluster, "n28731", &database).await.len() == 5 }
+        async move {
+            logs(cluster, "n28731", &database).await.last() == Some(&5)
+                && logs(cluster, "n28732", &database).await == vec![4, 5]
+        }
     })
     .await;
-    assert_eq!(
-        logs(&cluster, "n28732", &database).await,
-        vec![1, 2, 3],
-        "a failed copy received the next entry"
-    );
     finish(&cluster, &scratch).await;
 }
 
@@ -1312,6 +1406,13 @@ async fn a_silent_shard_copy_keeps_its_lsn() {
     );
     let row = q(&cluster, "n28731", &database, "SELECT * FROM row:0;").await;
     assert!(row.contains('9'), "{row}");
+    // Commit 2 reached the shard only on :28732. The queue starts after the
+    // highest cursor, so :28731 has it only if it replayed :28732's tip.
+    let tip_row = q(&cluster, "n28731", &database, "SELECT * FROM row:1;").await;
+    assert!(
+        tip_row.contains("row:1"),
+        ":28731 lost the commit only :28732 held: {tip_row}"
+    );
     assert_eq!(cluster.snapshots(), shots, "a refill or snapshot ran");
     finish(&cluster, &scratch).await;
 }
@@ -1444,6 +1545,75 @@ async fn a_failed_fill_keeps_an_answering_reference() {
         logs(&cluster, "n28732", &database).await,
         ":28731 was not filled once it answered again"
     );
+    finish(&cluster, &scratch).await;
+}
+
+/// review M12: the first fill pass keeps the lagging-ahead reference's tip,
+/// because :28731 itself refused the fill while :28732 still answered (N1).
+/// :28732 then dies before the recheck. The claim abandons that tip the same
+/// way the first pass would: it returns, the head is :28731's, :28732 is
+/// `failed`, and the next write is :28731's next lsn.
+#[tokio::test]
+async fn a_reference_gone_before_the_recheck_abandons_the_tip() {
+    let _guard = gate().await;
+    let mut slow = config();
+    slow.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, slow).await.expect("cluster");
+    let (layout, scratch, set, database, ahead) = lagging_ahead_shard(&cluster).await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    let behind = logs(&cluster, "n28731", &database).await;
+    assert!(behind.len() < ahead.len(), "{behind:?} {ahead:?}");
+    cluster.set_fault(&set, "n28731", Some(Fault::DropConnection));
+    cluster.hold_recheck(true);
+    let claim = {
+        let cluster = cluster.clone();
+        let set = set.clone();
+        tokio::spawn(async move { cluster.claim(&set, "next").await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !cluster.recheck_waiting() {
+        assert!(Instant::now() < deadline, "the claim never reached its recheck");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let killed = Killed::search_1();
+    cluster.disconnect("n28732").await;
+    cluster.set_fault(&set, "n28731", None);
+    cluster.hold_recheck(false);
+    let next = claim
+        .await
+        .unwrap()
+        .expect("claim after the reference died")
+        .expect("lease");
+    let copies = cluster.copies(&set).await.unwrap();
+    let state_of = |node: &str| {
+        copies
+            .iter()
+            .find(|copy| copy.node_id == node)
+            .unwrap()
+            .state
+            .clone()
+    };
+    assert_eq!(state_of("n28732"), "failed", "the abandoned tip was not quarantined");
+    assert_eq!(state_of("n28731"), "in_sync");
+    let lsn = next
+        .write(
+            &set,
+            Body::new().upsert("row:9", serde_json::json!({ "n": 9 })),
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lsn,
+        *behind.last().unwrap() + 1,
+        "the head stayed on the dead reference"
+    );
+    drop(next);
+    drop(killed);
     finish(&cluster, &scratch).await;
 }
 
@@ -1713,6 +1883,13 @@ async fn paged_reads() {
         .unwrap();
     }
     layout.refill(0).await.expect("refill");
+    // review L5: the refill writes each key page before it reads the next, so
+    // it never holds more than one page (2 rows), not the shard's 5 items.
+    assert!(
+        cluster.refill_page_peak() <= 2,
+        "a refill held {} items at once",
+        cluster.refill_page_peak()
+    );
     for node in ["n28731", "n28732"] {
         let rows = q(
             &cluster,
@@ -1778,12 +1955,13 @@ async fn paged_reads() {
 
 /// Refused shard copy: :28732's copy of shard 0 rejects a body :28731
 /// committed (its database has a field assertion the body breaks). Shards ack
-/// on 1, so the write returns. The copy is `refused` (recover.md step 3): over
-/// 3 s at a 200 ms probe it is sent nothing, an explicit catch-up does not
-/// send to it either, and later writes ack on :28731 without it. Its repair
-/// is recover.md step 8 ("Shard refused").
+/// on 1, so the write returns. The copy is `refused` and then repaired by
+/// recover.md step 8 ("Shard refused"): refilled once from the commit set into
+/// a second database, never snapshotted and never from :28731's log. The
+/// refilled copy has the set's schema, not the assertion, holds the refused
+/// row, is `in_sync`, and takes the next writes. :28731 is not rolled back.
 #[tokio::test]
-async fn refused_shard_copy_is_left_alone() {
+async fn refused_shard_copy_is_refilled() {
     let _guard = gate().await;
     let mut fast = config();
     fast.probe = Duration::from_millis(200);
@@ -1808,6 +1986,8 @@ async fn refused_shard_copy_is_left_alone() {
         "DEFINE FIELD OVERWRITE n ON row TYPE int ASSERT $value < 100;",
     )
     .await;
+    let refills = cluster.refills();
+    let snapshots = cluster.snapshots();
 
     let mut big = row_item(0, "k0");
     big.body = Body::new().upsert("row:0", serde_json::json!({ "n": 500 }));
@@ -1815,7 +1995,763 @@ async fn refused_shard_copy_is_left_alone() {
         .write(Body::new(), vec![big])
         .await
         .expect("acked on :28731");
-    until("n28732 refused", || {
+    until("n28732 refilled", || {
+        let cluster = &cluster;
+        let set = set.clone();
+        let database = database.clone();
+        async move {
+            let in_sync = cluster
+                .copies(&set)
+                .await
+                .map(|copies| {
+                    copies
+                        .iter()
+                        .any(|c| c.node_id == "n28732" && c.state == "in_sync")
+                })
+                .unwrap_or(false);
+            in_sync
+                && cluster.live_database("n28732", &database).await != database
+                && q(cluster, "n28732", &database, "SELECT VALUE n FROM row;")
+                    .await
+                    .contains("500")
+        }
+    })
+    .await;
+    assert_eq!(cluster.refills(), refills + 1, "refilled more than once");
+    assert_eq!(cluster.snapshots(), snapshots, "a shard copy was snapshotted");
+    let schema = q(&cluster, "n28732", &database, "INFO FOR TABLE row;").await;
+    assert!(!schema.contains("< 100"), "the assertion survived the refill: {schema}");
+
+    let ok = layout
+        .write(Body::new(), vec![row_item(2, "k2")])
+        .await
+        .expect("writes continue");
+    assert!(ok > 0);
+    for node in ["n28731", "n28732"] {
+        let database = database.clone();
+        until(&format!("{node} has the next write"), || {
+            let cluster = &cluster;
+            let database = database.clone();
+            async move {
+                let rows = q(cluster, node, &database, "SELECT VALUE n FROM row;").await;
+                rows.contains("500") && rows.contains('2') && rows.contains('4')
+            }
+        })
+        .await;
+    }
+    until("health is green", || {
+        let cluster = &cluster;
+        let set = set.clone();
+        async move { cluster.health(&set).await.ok() == Some(Health::Green) }
+    })
+    .await;
+    assert_eq!(cluster.refills(), refills + 1, "a later write refilled again");
+    finish(&cluster, &scratch).await;
+}
+
+/// review H6: the next writer finds :28732's copy of shard 0 divergent (a
+/// different fence at its tip), marks it `failed`, and refills it from the
+/// commit set after the claim returns, off the shard apply lock. While that
+/// refill waits before its switch, a new commit lands on :28731 only. The
+/// refilled copy is aligned to the shard position read before its fill, so
+/// it is behind that entry: it goes `lagging` and catches up from :28731's
+/// log without another write. It is never `in_sync` with the commit missing.
+#[tokio::test]
+async fn a_commit_during_a_refill_reaches_the_refilled_copy() {
+    let _guard = gate().await;
+    let mut fast = config();
+    fast.probe = Duration::from_millis(200);
+    let cluster = Cluster::connect(&world().pg, fast).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    for key in [0_i64, 2, 4] {
+        layout
+            .write(Body::new(), vec![row_item(key, &format!("k{key}"))])
+            .await
+            .unwrap();
+    }
+    until("both copies hold every entry", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let a = logs(cluster, "n28731", &database).await;
+            a.len() >= 3 && a == logs(cluster, "n28732", &database).await
+        }
+    })
+    .await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    // :28732 is one entry behind, and its tip has another fence: divergent.
+    let tip = *logs(&cluster, "n28732", &database).await.last().unwrap();
+    q(
+        &cluster,
+        "n28732",
+        &database,
+        &format!(
+            "DELETE _repl_log:{tip}; UPDATE _repl_log:{} SET fence = 0; UPDATE _repl:state SET applied_lsn = {}, applied_fence = 0;",
+            tip - 1,
+            tip - 1
+        ),
+    )
+    .await;
+    let refills = cluster.refills();
+    cluster.hold_switch(true);
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("claim");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !cluster.switch_waiting() {
+        assert!(Instant::now() < deadline, "the claim's refill never reached its switch");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut late = row_item(2, "k2");
+    late.body = Body::new().upsert("row:2", serde_json::json!({ "n": 22 }));
+    layout
+        .write(Body::new(), vec![late])
+        .await
+        .expect("a commit during the refill");
+    until(":28731 has the commit made during the refill", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            q(cluster, "n28731", &database, "SELECT VALUE n FROM row:2;")
+                .await
+                .contains("22")
+        }
+    })
+    .await;
+    cluster.hold_switch(false);
+    until(":28732 catches up the commit made during its refill", || {
+        let cluster = &cluster;
+        let set = set.clone();
+        let database = database.clone();
+        async move {
+            let in_sync = cluster
+                .copies(&set)
+                .await
+                .map(|copies| {
+                    copies
+                        .iter()
+                        .any(|c| c.node_id == "n28732" && c.state == "in_sync")
+                })
+                .unwrap_or(false);
+            let a = logs(cluster, "n28731", &database).await;
+            let b = logs(cluster, "n28732", &database).await;
+            in_sync
+                && a.last() == b.last()
+                && q(cluster, "n28732", &database, "SELECT VALUE n FROM row:2;")
+                    .await
+                    .contains("22")
+        }
+    })
+    .await;
+    assert_eq!(cluster.refills(), refills + 1, "refilled more than once");
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review M2: a previous writer left :28732's copy of shard 0 `failed`
+/// because it was divergent, and stopped before the refill. The next writer
+/// refills it from the commit set after the claim, and it ends `in_sync` with
+/// every row.
+#[tokio::test]
+async fn an_inherited_divergent_shard_copy_is_refilled() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    for key in [0_i64, 2, 4] {
+        layout
+            .write(Body::new(), vec![row_item(key, &format!("k{key}"))])
+            .await
+            .unwrap();
+    }
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    q(&cluster, "n28732", &database, "DELETE row;").await;
+    cluster.mark_failed(&set, "n28732", "divergent").await.unwrap();
+    let refills = cluster.refills();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("claim");
+    until(":28732 is refilled", || {
+        let cluster = &cluster;
+        let set = set.clone();
+        let database = database.clone();
+        async move {
+            let in_sync = cluster
+                .copies(&set)
+                .await
+                .map(|copies| {
+                    copies
+                        .iter()
+                        .any(|c| c.node_id == "n28732" && c.state == "in_sync" && c.reason.is_none())
+                })
+                .unwrap_or(false);
+            let rows = q(cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
+            in_sync && ["row:0", "row:2", "row:4"].iter().all(|id| rows.contains(id))
+        }
+    })
+    .await;
+    assert_eq!(cluster.refills(), refills + 1);
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// Two rebuilds of one shard copy in one process take turns. The first holds
+/// the copy's build lock from choosing its second database to removing the
+/// previous one. The second waits, then reads the name the copy now serves
+/// and builds under the other name. Without the lock both chose one name,
+/// and one's `REMOVE DATABASE` could wipe the other's build.
+#[tokio::test]
+async fn two_rebuilds_of_one_copy_take_turns() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    for key in [0_i64, 2, 4] {
+        layout
+            .write(Body::new(), vec![row_item(key, &format!("k{key}"))])
+            .await
+            .unwrap();
+    }
+    cluster.hold_switch(true);
+    let first = layout.refill_copy_now(&set, "n28732");
+    let second = async {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cluster.switch_waiting() {
+            assert!(Instant::now() < deadline, "the first refill never reached its switch");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        layout.refill_copy_now(&set, "n28732").await
+    };
+    let release = async {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cluster.switch_waiting() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The second refill has had time to start its build.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            cluster.copy_builds_peak(&set, "n28732"),
+            1,
+            "two rebuilds of one copy ran at once"
+        );
+        cluster.hold_switch(false);
+    };
+    let (first, second, ()) = tokio::join!(first, second, release);
+    first.expect("first refill");
+    second.expect("second refill");
+    assert_eq!(cluster.copy_builds_peak(&set, "n28732"), 1);
+    let live = cluster.live_database("n28732", &database).await;
+    assert!(live.ends_with('b'), "the second refill did not take the other name: {live}");
+    let names = built_databases(&cluster, "n28732", node_url("n28732"), NS, &database)
+        .await
+        .unwrap();
+    assert_eq!(names, vec![live.clone()], "a previous database was left behind");
+    let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
+    for id in ["row:0", "row:2", "row:4"] {
+        assert!(rows.contains(id), ":28732 lacks {id}: {rows}");
+    }
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review L8: after a Postgres restore, a shard copy stores a higher fence
+/// than the lease hands out. `Layout::open` raises its fence past it and
+/// opens, instead of failing on that shard.
+#[tokio::test]
+async fn open_after_a_postgres_restore_raises_its_fence() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    let database = scratch.shards[0].database.clone();
+    for node in ["n28731", "n28732"] {
+        q(&cluster, node, &database, "UPDATE _repl:state SET fence = 40;").await;
+    }
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("open after a restore");
+    layout
+        .write(Body::new(), vec![row_item(2, "b")])
+        .await
+        .expect("a write after the open");
+    until("the shard takes the write under the raised fence", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let fence = q(cluster, "n28731", &database, "SELECT VALUE fence FROM ONLY _repl:state;").await;
+            fence
+                .trim()
+                .trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<i64>()
+                .is_ok_and(|fence| fence > 40)
+        }
+    })
+    .await;
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review M3: every copy of the wiki's search shards is silent when the
+/// next writer opens the layout. `Layout::open` does not wait for them: it
+/// returns after `down`, commits ack on the commit set, and the shard applies
+/// wait in the queue. Once the search pool answers, the shards take them.
+#[tokio::test]
+async fn open_while_the_search_pool_is_down() {
+    let _guard = gate().await;
+    let mut quick = config();
+    quick.down = Duration::from_secs(1);
+    quick.probe = Duration::from_millis(200);
+    let cluster = Cluster::connect(&world().pg, quick).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    for node in ["n28731", "n28732"] {
+        cluster.hold_state(node, node_url(node), true).await.unwrap();
+    }
+    let layout = tokio::time::timeout(
+        Duration::from_secs(20),
+        Layout::open(cluster.clone(), &scratch.db_id, "next", None),
+    )
+    .await
+    .expect("open must not wait for a silent search pool")
+    .expect("open");
+    let mut next = row_item(2, "b");
+    next.body = Body::new().upsert("row:2", serde_json::json!({ "n": 22 }));
+    layout
+        .write(Body::new(), vec![next])
+        .await
+        .expect("the commit acks while the search pool is silent");
+    for node in ["n28731", "n28732"] {
+        cluster.hold_state(node, node_url(node), false).await.unwrap();
+    }
+    let database = scratch.shards[0].database.clone();
+    until("both shard copies take the queued commit", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let mut all = true;
+            for node in ["n28731", "n28732"] {
+                all &= q(cluster, node, &database, "SELECT VALUE n FROM row:2;")
+                    .await
+                    .contains("22");
+            }
+            all
+        }
+    })
+    .await;
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review H7 / D6: every copy of the commit set is wiped, so its history
+/// restarts from lsn 0 while the shards' cursors still name the old commits.
+/// The next open moves the shards to a new epoch: new, empty shard sets on
+/// the same nodes, and the old epoch's sets and databases are removed. The
+/// old rows (which the rebuilt history may have deleted) are not searchable,
+/// a token from before reads as `behind`, and new commits fill the new epoch.
+#[tokio::test]
+async fn a_restarted_commit_set_moves_the_shards_to_a_new_epoch() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let mut last = 0;
+    for key in 0..4_i64 {
+        last = layout
+            .write(Body::new(), vec![row_item(key, &format!("k{key}"))])
+            .await
+            .unwrap();
+    }
+    let before = layout.read("SELECT * FROM row", None).await.unwrap();
+    assert!(before.rows.contains("row:3"), "{before:?}");
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    remove_database(&cluster, "g8000", node_url("g8000"), NS, &scratch.commit_db)
+        .await
+        .unwrap();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("open after the commit set restarted");
+    for (index, shard) in scratch.shards.iter().enumerate() {
+        let next = shard_set_id(&scratch.db_id, 2, index as i32);
+        assert_eq!(cluster.copies(&next).await.unwrap().len(), 2, "{next} has no copies");
+        assert!(
+            cluster.copies(&shard.set_id).await.unwrap().is_empty(),
+            "the old epoch's {} stayed",
+            shard.set_id
+        );
+        for node in &shard.nodes {
+            let old = raw(&cluster, node, node_url(node), NS, &shard.database, "SELECT * FROM row;")
+                .await
+                .unwrap_or_default();
+            assert!(!old.contains("row:"), "{node} kept {}: {old}", shard.database);
+        }
+    }
+    let after = layout.read("SELECT * FROM row", None).await.unwrap();
+    assert!(!after.rows.contains("row:"), "old rows are still searchable: {after:?}");
+    let stale = layout.read("SELECT * FROM row", Some(last)).await.unwrap();
+    assert!(
+        stale.partial.iter().any(|p| p.reason == "behind"),
+        "a token from before the restart passed: {stale:?}"
+    );
+    layout
+        .write(Body::new(), vec![row_item(9, "fresh")])
+        .await
+        .unwrap();
+    until("the new epoch takes the new commit", || {
+        let layout = &layout;
+        async move {
+            layout
+                .read("SELECT * FROM row", None)
+                .await
+                .is_ok_and(|read| read.rows.contains("row:9"))
+        }
+    })
+    .await;
+    for shard in &scratch.shards {
+        for node in &shard.nodes {
+            let _ = remove_database(
+                &cluster,
+                node,
+                node_url(node),
+                NS,
+                &format!("{}__e2", shard.database),
+            )
+            .await;
+        }
+    }
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// A read with `min_commit` past every copy's cursor is `behind`, though
+/// every copy is in sync and answers. The check used to be swallowed:
+/// `Layout::read` skipped the statement that threw, and both scripts read the
+/// cursor with `FROM ONLY`, so it reported nothing on a shard without one.
+#[tokio::test]
+async fn a_fresh_read_past_the_cursor_is_behind() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let last = layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    let database = scratch.shards[0].database.clone();
+    let last_s = last.to_string();
+    until("both copies of shard 0 hold the cursor", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        let last_s = last_s.clone();
+        async move {
+            let mut all = true;
+            for node in ["n28731", "n28732"] {
+                all &= q(cluster, node, &database, "SELECT VALUE commit FROM _layout:cursor;")
+                    .await
+                    .contains(&last_s);
+            }
+            all
+        }
+    })
+    .await;
+    let fresh = layout.read("SELECT * FROM row", Some(last)).await.unwrap();
+    assert!(fresh.partial.is_empty(), "{fresh:?}");
+    let ahead = layout.read("SELECT * FROM row", Some(last + 10)).await.unwrap();
+    assert!(
+        ahead.partial.iter().any(|p| p.shard == 0 && p.reason == "behind"),
+        "a read past the cursor passed: {ahead:?}"
+    );
+    let router = surrealastic::Router::start(cluster.clone()).await.unwrap();
+    let set = scratch.shards[0].set_id.clone();
+    let routed = router
+        .read_set(&set, "SELECT * FROM row", Some(last + 10), None, Duration::from_secs(2))
+        .await;
+    assert_eq!(routed, Err("behind".to_string()), "the router passed a read past the cursor");
+    let routed = router
+        .read_set(&set, "SELECT * FROM row", Some(last), None, Duration::from_secs(2))
+        .await;
+    assert!(routed.is_ok_and(|rows| rows.contains("row:0")));
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// Graph commit sets trimmed, as step 14 will run them.
+fn trimming() -> Config {
+    let mut config = config();
+    config.retain_log = true;
+    config.trim_graph = true;
+    config
+}
+
+/// Every shard copy drops its sends, so the shard applies of the next commits
+/// wait in the queue.
+fn search_down(cluster: &Cluster, scratch: &Scratch, down: bool) {
+    for shard in &scratch.shards {
+        for node in &shard.nodes {
+            cluster.set_fault(&shard.set_id, node, down.then_some(Fault::DropConnection));
+        }
+    }
+}
+
+/// Commit lsns `_layout_commit` still holds on the commit set.
+async fn queue_rows(cluster: &Cluster, scratch: &Scratch) -> String {
+    q(cluster, "g8000", &scratch.commit_db, "SELECT VALUE id FROM _layout_commit;").await
+}
+
+/// Both copies of every shard hold `row:{key}`.
+async fn until_rows(cluster: &Cluster, scratch: &Scratch, keys: &[i64]) {
+    for shard in &scratch.shards {
+        for node in &shard.nodes {
+            let database = shard.database.clone();
+            let label = format!("{node} {} has rows {keys:?}", shard.set_id);
+            until(&label, || {
+                let cluster = cluster;
+                let database = database.clone();
+                async move {
+                    let rows = q(cluster, node, &database, "SELECT VALUE id FROM row;").await;
+                    keys.iter()
+                        .filter(|key| *key % 2 == i64::from(database.ends_with('1')))
+                        .all(|key| rows.contains(&format!("row:{key}")))
+                }
+            })
+            .await;
+        }
+    }
+}
+
+/// review H4 / D4: the search pool misses three commits, and commit-set
+/// retention runs meanwhile. `_layout_commit` is the shards' queue, so it
+/// keeps every commit after the lowest shard cursor, though the graph copy
+/// has applied them all. When the search pool answers again, the shards
+/// replay the queue: nothing is refilled.
+#[tokio::test]
+async fn a_short_search_outage_keeps_the_queue() {
+    let _guard = gate().await;
+    let cluster = Cluster::connect(&world().pg, trimming()).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    search_down(&cluster, &scratch, true);
+    let mut missed = Vec::new();
+    for key in 1..=3_i64 {
+        missed.push(layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap());
+    }
+    layout.retain().await.unwrap();
+    let rows = queue_rows(&cluster, &scratch).await;
+    for commit in &missed {
+        assert!(
+            rows.contains(&format!("_layout_commit:{commit}")),
+            "retention deleted commit {commit} the shards still need: {rows}"
+        );
+    }
+    let refills = cluster.refills();
+    search_down(&cluster, &scratch, false);
+    until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
+    assert_eq!(cluster.refills(), refills, "a short outage refilled a shard");
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review H4 / D4: the same outage with `REPL_LOG_RETAIN` of 1. The limit
+/// passes the shards' cursor, so those queue rows go, and the shards are
+/// refilled from the item table: they still end with every row.
+#[tokio::test]
+async fn a_shard_past_the_retain_limit_is_refilled() {
+    let _guard = gate().await;
+    let mut short = trimming();
+    short.log_retain_entries = 1;
+    short.probe = Duration::from_millis(200);
+    let cluster = Cluster::connect(&world().pg, short).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    search_down(&cluster, &scratch, true);
+    let mut missed = Vec::new();
+    for key in 1..=3_i64 {
+        missed.push(layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap());
+    }
+    layout.retain().await.unwrap();
+    let rows = queue_rows(&cluster, &scratch).await;
+    assert!(
+        !rows.contains(&format!("_layout_commit:{}", missed[0])),
+        "the limit did not trim the queue: {rows}"
+    );
+    let refills = cluster.refills();
+    search_down(&cluster, &scratch, false);
+    until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
+    assert!(cluster.refills() > refills, "a shard past the limit was not refilled");
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review H4: the writer restarts during a search outage. The claim of the
+/// commit set runs retention before the layout knows any shard cursor, so it
+/// trims `_layout_commit` only by the limits, and the next writer replays the
+/// queue instead of refilling every shard.
+#[tokio::test]
+async fn a_writer_restart_during_a_search_outage_replays_the_queue() {
+    let _guard = gate().await;
+    let cluster = Cluster::connect(&world().pg, trimming()).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    search_down(&cluster, &scratch, true);
+    let mut missed = Vec::new();
+    for key in 1..=3_i64 {
+        missed.push(layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap());
+    }
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    search_down(&cluster, &scratch, false);
+    let refills = cluster.refills();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("reopen");
+    let rows = queue_rows(&cluster, &scratch).await;
+    for commit in &missed {
+        assert!(
+            rows.contains(&format!("_layout_commit:{commit}")),
+            "the claim's retention deleted commit {commit}: {rows}"
+        );
+    }
+    until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
+    assert_eq!(cluster.refills(), refills, "a writer restart refilled a shard");
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review L1 / D13: :28732's copy of a shard is only behind, and :28731's
+/// shard log no longer reaches it (`REPL_LOG_RETAIN` of 2). It is snapshotted
+/// from :28731, its other copy, which holds the same projection: one export
+/// and import, not a refill from the commit set. A divergent shard copy is
+/// still refilled (`refilled_shard_is_caught_up`, `shard_divergent`).
+#[tokio::test]
+async fn a_behind_shard_copy_past_the_log_is_snapshotted() {
+    let _guard = gate().await;
+    let mut short = config();
+    short.retain_log = true;
+    short.log_retain_entries = 2;
+    let cluster = Cluster::connect(&world().pg, short).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    for key in 0..2_i64 {
+        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+    }
+    until("both copies hold the first entries", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            let a = logs(cluster, "n28731", &database).await;
+            !a.is_empty() && a.last() == logs(cluster, "n28732", &database).await.last()
+        }
+    })
+    .await;
+    cluster.set_fault(&set, "n28732", Some(Fault::DropConnection));
+    for key in 2..8_i64 {
+        layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap();
+    }
+    layout.retain_set(&set).await.unwrap();
+    let behind = logs(&cluster, "n28732", &database).await;
+    let kept = logs(&cluster, "n28731", &database).await;
+    assert!(
+        kept.first().copied().unwrap_or(0) > behind.last().copied().unwrap_or(0) + 1,
+        ":28731's log still reaches :28732: {kept:?} vs {behind:?}"
+    );
+    cluster.set_fault(&set, "n28732", None);
+    let (snapshots, refills) = (cluster.snapshots(), cluster.refills());
+    layout.catch_up(&set).await.expect("catch up :28732");
+    until(":28732 is back in sync", || {
         let cluster = &cluster;
         let set = set.clone();
         async move {
@@ -1825,39 +2761,255 @@ async fn refused_shard_copy_is_left_alone() {
                 .map(|copies| {
                     copies
                         .iter()
-                        .any(|c| c.node_id == "n28732" && c.state == "refused")
+                        .any(|c| c.node_id == "n28732" && c.state == "in_sync")
                 })
                 .unwrap_or(false)
         }
     })
     .await;
-
-    let sent = cluster.sends_to(&set, "n28732");
-    let rejected = layout.rejected_replays();
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    layout.catch_up(&set).await.unwrap();
-    let ok = layout
-        .write(Body::new(), vec![row_item(2, "k2")])
-        .await
-        .expect("writes continue on :28731");
-    assert!(ok > 0);
-    assert_eq!(
-        cluster.sends_to(&set, "n28732"),
-        sent,
-        "a refused copy got a resend, a catch-up, or a live entry"
-    );
-    assert_eq!(layout.rejected_replays(), rejected, "no retry loop");
-    let copies = cluster.copies(&set).await.unwrap();
-    assert!(
-        copies
-            .iter()
-            .any(|c| c.node_id == "n28732" && c.state == "refused"),
-        "{copies:?}"
-    );
-    assert_eq!(cluster.health(&set).await.unwrap(), Health::Yellow);
-    let rows = q(&cluster, "n28731", &database, "SELECT VALUE n FROM row;").await;
-    assert!(rows.contains("500") && rows.contains('2'), "n28731 {rows}");
+    assert_eq!(cluster.snapshots(), snapshots + 1, "not snapshotted from its other copy");
+    assert_eq!(cluster.refills(), refills, "a behind shard copy was refilled");
+    let rows_a = q(&cluster, "n28731", &database, "SELECT VALUE id FROM row ORDER BY id;").await;
+    let rows_b = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row ORDER BY id;").await;
+    assert_eq!(rows_a, rows_b);
     finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review L7: with graph trimming on, every probe tick reads the shard
+/// cursors. :28731 answers those reads slower than the 400 ms bound. The read
+/// is cancelled on its own maintenance connection: the socket that carries
+/// :28731's live writes is not dropped and redialed, and writes go on.
+#[tokio::test]
+async fn a_slow_maintenance_read_keeps_the_write_socket() {
+    let _guard = gate().await;
+    let mut quiet = trimming();
+    quiet.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    for key in 0..3_i64 {
+        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+    }
+    layout.retain().await.unwrap();
+    let dials = cluster.dials();
+    let maint = cluster.maint_dials();
+    cluster.slow_maintenance("n28731", Some(Duration::from_millis(600)));
+    layout.probe_now().await;
+    layout.probe_now().await;
+    assert_eq!(
+        cluster.dials(),
+        dials,
+        "a slow maintenance read dropped the socket live writes use"
+    );
+    assert!(
+        cluster.maint_dials() > maint,
+        "the probe did not read the cursors on the maintenance connection"
+    );
+    cluster.slow_maintenance("n28731", None);
+    layout
+        .write(Body::new(), vec![row_item(4, "b")])
+        .await
+        .expect("a write after the slow reads");
+    until_rows(&cluster, &scratch, &[0, 1, 2, 4]).await;
+    assert_eq!(cluster.dials(), dials, "the write redialed :28731");
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// The shard copy on `node` holds a cursor and a stray row from a commit the
+/// commit set does not hold.
+async fn stale_cursor(cluster: &Cluster, node: &str, database: &str, commit: i64, fence: i64) {
+    q(
+        cluster,
+        node,
+        database,
+        &format!(
+            "UPSERT _layout:cursor SET commit = {commit}, fence = {fence}; UPSERT row:77 CONTENT {{ n: 77 }};"
+        ),
+    )
+    .await;
+}
+
+/// review H5 / D5: :28732's copy of shard 0 says it applied commit 99, which
+/// the commit set does not hold (a tip the claim discarded), and holds a row
+/// from it. The next open refills that copy from the commit set: the row is
+/// gone, the cursor is the head, and the other copy is untouched.
+#[tokio::test]
+async fn a_cursor_past_the_head_is_refilled() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let database = scratch.shards[0].database.clone();
+    let mut head = 0;
+    for key in 0..3_i64 {
+        head = layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+    }
+    until_rows(&cluster, &scratch, &[0, 1, 2]).await;
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    stale_cursor(&cluster, "n28732", &database, 99, 1).await;
+    let refills = cluster.refills();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("open");
+    assert_eq!(cluster.refills(), refills + 1, "the copy past the head was not refilled");
+    let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
+    assert!(!rows.contains("row:77"), "the discarded commit's row stayed: {rows}");
+    let cursor = q(&cluster, "n28732", &database, "SELECT VALUE commit FROM _layout:cursor;").await;
+    assert!(cursor.contains(&head.to_string()), "cursor {cursor}, head {head}");
+    until_rows(&cluster, &scratch, &[0, 1, 2]).await;
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review H5 / D5: the cursor names the head's lsn under another fence: a
+/// commit a later writer reissued at that lsn. Compared by lsn alone it would
+/// pass; by `(commit, fence)` it is refilled.
+#[tokio::test]
+async fn a_cursor_with_another_fence_is_refilled() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let database = scratch.shards[0].database.clone();
+    let mut head = 0;
+    for key in 0..3_i64 {
+        head = layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+    }
+    until_rows(&cluster, &scratch, &[0, 1, 2]).await;
+    // Every cursor names the commit's fence, as `_layout_commit` holds it.
+    let held = q(&cluster, "g8000", &scratch.commit_db, &format!("SELECT VALUE fence FROM _layout_commit:{head};")).await;
+    let named = q(&cluster, "n28731", &database, "SELECT VALUE fence FROM _layout:cursor;").await;
+    assert_eq!(named.trim(), held.trim(), "the cursor does not name the commit's fence");
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    stale_cursor(&cluster, "n28732", &database, head, 999).await;
+    let refills = cluster.refills();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("open");
+    assert_eq!(cluster.refills(), refills + 1, "a reissued commit passed as the same one");
+    let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
+    assert!(!rows.contains("row:77"), "the discarded commit's row stayed: {rows}");
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review H5: the commit set has two copies, and :28731's (first in node
+/// order) is still `in_sync` but behind: its sends are held. A refill reads
+/// `L0`, the items, and the tail from one copy at the writer's head, :28732,
+/// so the refilled shard copy has every commit. Before, it took `L0` from the
+/// highest copy and the items and tail from the first in-sync one, and lost
+/// the commits in between.
+#[tokio::test]
+async fn a_refill_reads_one_commit_copy_at_the_head() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch_with(
+        &cluster,
+        &["n28731", "n28732"],
+        &[vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let commit_set = format!("{}:commit", scratch.db_id);
+    let set = scratch.shards[0].set_id.clone();
+    let database = scratch.shards[0].database.clone();
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    until_rows(&cluster, &scratch, &[0]).await;
+    cluster.set_fault(&commit_set, "n28731", Some(Fault::HoldSend));
+    for key in 1..4_i64 {
+        layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap();
+    }
+    until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
+    layout.refill_copy_now(&set, "n28732").await.expect("refill");
+    let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
+    for key in 0..4 {
+        assert!(rows.contains(&format!("row:{key}")), "the refill lost row:{key}: {rows}");
+    }
+    cluster.set_fault(&commit_set, "n28731", None);
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// review M11: a replay of the commit set onto shard copies skips a copy that
+/// is `failed`; its repair owns its rows. Both shard copies miss a commit,
+/// :28732 is `failed` when the next writer opens the layout, and the replay
+/// after the cursor reaches :28731 only.
+#[tokio::test]
+async fn replay_skips_a_failed_copy() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["g8000"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let database = scratch.shards[1].database.clone();
+    let set = scratch.shards[1].set_id.clone();
+    layout
+        .write(Body::new(), vec![row_item(1, "first")])
+        .await
+        .unwrap();
+    until("both copies hold row:1", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            q(cluster, "n28731", &database, "SELECT * FROM row:1;").await.contains("row:1")
+                && q(cluster, "n28732", &database, "SELECT * FROM row:1;")
+                    .await
+                    .contains("row:1")
+        }
+    })
+    .await;
+    // Both shard copies drop the send, so the commit is only queued. (A
+    // paused node would take the old writer's in-flight send on unpause.)
+    cluster.set_fault(&set, "n28731", Some(Fault::DropConnection));
+    cluster.set_fault(&set, "n28732", Some(Fault::DropConnection));
+    let mut next = row_item(1, "first");
+    next.body = Body::new().upsert("row:1", serde_json::json!({ "n": 77 }));
+    layout.write(Body::new(), vec![next]).await.unwrap();
+    let db_id = scratch.db_id.clone();
+    drop(layout);
+    cluster.set_fault(&set, "n28731", None);
+    cluster.set_fault(&set, "n28732", None);
+    for node in ["n28731", "n28732"] {
+        let n = q(&cluster, node, &database, "SELECT VALUE n FROM row:1;").await;
+        assert!(!n.contains("77"), "{node} took the commit before the replay: {n}");
+    }
+    cluster.upsert_copy(&set, "n28732", "failed").await.unwrap();
+    let layout = Layout::open(cluster.clone(), &db_id, "holder", None)
+        .await
+        .expect("reopen");
+    until(":28731 takes the replayed commit", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move {
+            q(cluster, "n28731", &database, "SELECT VALUE n FROM row:1;")
+                .await
+                .contains("77")
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let failed = q(&cluster, "n28732", &database, "SELECT VALUE n FROM row:1;").await;
+    assert!(!failed.contains("77"), "a failed copy took the replay: {failed}");
+    finish(&cluster, &scratch).await;
+    drop(layout);
 }
 
 /// Lease before schema: a second process that cannot claim the commit set's
@@ -1917,6 +3069,9 @@ async fn read_timeout() {
     let _guard = gate().await;
     let mut short = config();
     short.shard_timeout = Duration::from_millis(500);
+    // A probe tick during the pause would mark the copies down, and a shard
+    // read after it answers `behind` instead of timing out.
+    short.probe = Duration::from_secs(3600);
     let cluster = Cluster::connect(&world().pg, short).await.expect("cluster");
     let (layout, scratch) = scratch(
         &cluster,
@@ -2083,10 +3238,18 @@ async fn refill_applies_commits_after_l0() {
         }
         let mut item = row_item(2, "k2");
         item.body = Body::new().upsert("row:2", serde_json::json!({ "n": 222 }));
+        // The refill holds shard 0's apply lock (H6). The write queues its
+        // commit for that shard instead of waiting for the refill.
+        let started = Instant::now();
         let commit = layout
             .write(Body::new(), vec![item])
             .await
             .expect("late commit");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the write waited for the refill: {:?}",
+            started.elapsed()
+        );
         layout.hold_refill(false);
         commit
     };
@@ -2587,6 +3750,89 @@ async fn empty_shard_refills_from_the_commit_set() {
     assert_eq!(sibling_before, sibling_after);
     assert_eq!(hooks.rebuilds.load(Ordering::SeqCst), 0);
     assert_eq!(hooks.lost.load(Ordering::SeqCst), 0);
+    finish(&cluster, &scratch).await;
+}
+
+/// review H3 / D3: a whole-shard refill builds every copy in its second
+/// database. Until the switch, Postgres and readers keep the live databases,
+/// which are never filled in place. The switch moves both copies together, and
+/// the previous databases are removed.
+#[tokio::test]
+async fn refill_switches_every_copy_together() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout
+        .write(Body::new(), vec![row_item(0, "k0"), row_item(2, "k2")])
+        .await
+        .unwrap();
+    let database = scratch.shards[0].database.clone();
+    for node in ["n28731", "n28732"] {
+        remove_database(&cluster, node, node_url(node), NS, &database)
+            .await
+            .unwrap();
+    }
+    layout.hold_switch(true);
+    let refill = layout.refill(0);
+    let held = async {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !layout.switch_waiting() {
+            assert!(Instant::now() < deadline, "refill never reached its switch");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for node in ["n28731", "n28732"] {
+            assert_eq!(
+                cluster.live_database(node, &database).await,
+                database,
+                "{node} switched before every copy was built"
+            );
+            let live = raw(&cluster, node, node_url(node), NS, &database, "SELECT * FROM row;")
+                .await
+                .unwrap();
+            assert!(!live.contains("k0"), "{node} live database was filled in place: {live}");
+            let built = built_databases(&cluster, node, node_url(node), NS, &database)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{node} has no second database"));
+            assert!(
+                built.starts_with(&format!("{database}__{node}__f")),
+                "{node} built {built}: the name carries no fence"
+            );
+            let side = raw(&cluster, node, node_url(node), NS, &built, "SELECT * FROM row;")
+                .await
+                .unwrap();
+            assert!(side.contains("row:0"), "{node} second database is not filled: {side}");
+        }
+        layout.hold_switch(false);
+    };
+    let (filled, ()) = tokio::join!(refill, held);
+    filled.expect("refill");
+    for node in ["n28731", "n28732"] {
+        let live = cluster.live_database(node, &database).await;
+        assert!(
+            live.starts_with(&format!("{database}__{node}__f")),
+            "{node} serves {live}"
+        );
+        let rows = q(&cluster, node, &database, "SELECT * FROM row;").await;
+        assert!(rows.contains("row:0"), "{node} {rows}");
+        let cursor = q(&cluster, node, &database, "SELECT VALUE commit FROM _layout:cursor;").await;
+        assert!(!cursor.trim_matches(|c| c == '[' || c == ']').is_empty(), "{node} cursor {cursor}");
+        let gone = raw(&cluster, node, node_url(node), NS, &database, "INFO FOR DB;").await;
+        assert!(
+            gone.is_err() || !gone.as_deref().unwrap_or("").contains("row"),
+            "{node} previous database stayed: {gone:?}"
+        );
+    }
+    let read = layout.read("SELECT * FROM row;", None).await.expect("read");
+    assert!(read.rows.contains("row:0"), "{read:?}");
     finish(&cluster, &scratch).await;
 }
 

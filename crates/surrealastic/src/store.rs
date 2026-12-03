@@ -52,6 +52,34 @@ ALTER TABLE repl_copy DROP CONSTRAINT IF EXISTS repl_copy_state_check;
 ALTER TABLE repl_copy ADD CONSTRAINT repl_copy_state_check
     CHECK (state IN ('joining', 'in_sync', 'lagging', 'refused', 'failed'));
 
+-- NULL means this copy still serves repl_set.database. A rebuild writes a
+-- second database and stores its name here only while this process holds the
+-- lease fence. Readers follow the column. The previous database stays until
+-- that update commits.
+ALTER TABLE repl_copy ADD COLUMN IF NOT EXISTS database TEXT;
+
+-- Why a copy is `failed` (review D7). The next writer repairs `divergent`
+-- (refill or snapshot). It leaves `version` and `refused_again` for the
+-- monitor and placement. NULL for any other state, and for a `failed` row
+-- written before this column existed. No semicolons here: the DDL is split on them.
+ALTER TABLE repl_copy ADD COLUMN IF NOT EXISTS reason TEXT;
+ALTER TABLE repl_copy DROP CONSTRAINT IF EXISTS repl_copy_reason_check;
+ALTER TABLE repl_copy ADD CONSTRAINT repl_copy_reason_check
+    CHECK (reason IS NULL OR reason IN ('divergent', 'version', 'refused_again'));
+
+-- Build slots per node, shared by every process (review M8, D11). A snapshot
+-- or a refill into a node holds one row while it imports. At most
+-- REPL_MAX_BUILDS_PER_NODE slots exist per node. A row past `expires` is free:
+-- a crashed holder's slot comes back after one lease.
+CREATE TABLE IF NOT EXISTS repl_build (
+    node_id TEXT NOT NULL,
+    slot INT NOT NULL,
+    holder TEXT NOT NULL,
+    token BIGINT NOT NULL,
+    expires TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (node_id, slot)
+);
+
 CREATE TABLE IF NOT EXISTS layout_db (
     db_id TEXT PRIMARY KEY,
     commit_set TEXT NOT NULL,
@@ -162,6 +190,117 @@ pub async fn claim_lease(
     Ok(row)
 }
 
+/// Raise this holder's fence past `stored`, a fence a copy already holds
+/// (review L8: Postgres was restored from an older backup). Only while this
+/// holder still holds `fence` and the lease. Returns the new fence and expiry.
+pub async fn raise_fence(
+    pool: &PgPool,
+    name: &str,
+    holder: &str,
+    fence: i64,
+    stored: i64,
+) -> anyhow::Result<Option<(i64, f64)>> {
+    let row = sqlx::query_as::<_, (i64, f64)>(
+        "UPDATE repl_lease SET fence = GREATEST(fence, $4) + 1
+          WHERE name = $1 AND holder = $2 AND fence = $3 AND lease_until > now()
+          RETURNING fence, EXTRACT(EPOCH FROM lease_until)::float8",
+    )
+    .bind(name)
+    .bind(holder)
+    .bind(fence)
+    .bind(stored)
+    .fetch_optional(pool)
+    .await
+    .context("raise fence")?;
+    Ok(row)
+}
+
+/// Take a free or expired build slot on `node_id` (review M8). `None` when
+/// all `slots` are held.
+pub async fn take_build_slot(
+    pool: &PgPool,
+    node_id: &str,
+    slots: i32,
+    holder: &str,
+    token: i64,
+    ttl_secs: f64,
+) -> anyhow::Result<Option<i32>> {
+    for slot in 0..slots.max(1) {
+        let taken = sqlx::query_scalar::<_, i32>(
+            "INSERT INTO repl_build (node_id, slot, holder, token, expires)
+             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+             ON CONFLICT (node_id, slot) DO UPDATE
+                SET holder = EXCLUDED.holder, token = EXCLUDED.token, expires = EXCLUDED.expires
+              WHERE repl_build.expires <= now()
+             RETURNING slot",
+        )
+        .bind(node_id)
+        .bind(slot)
+        .bind(holder)
+        .bind(token)
+        .bind(ttl_secs)
+        .fetch_optional(pool)
+        .await
+        .context("take build slot")?;
+        if taken.is_some() {
+            return Ok(taken);
+        }
+    }
+    Ok(None)
+}
+
+/// Keep a held build slot. `false` when it is no longer this holder's.
+pub async fn renew_build_slot(
+    pool: &PgPool,
+    node_id: &str,
+    slot: i32,
+    token: i64,
+    ttl_secs: f64,
+) -> anyhow::Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE repl_build SET expires = now() + make_interval(secs => $4)
+          WHERE node_id = $1 AND slot = $2 AND token = $3",
+    )
+    .bind(node_id)
+    .bind(slot)
+    .bind(token)
+    .bind(ttl_secs)
+    .execute(pool)
+    .await
+    .context("renew build slot")?
+    .rows_affected();
+    Ok(changed == 1)
+}
+
+/// Free a build slot this holder still has.
+pub async fn release_build_slot(pool: &PgPool, node_id: &str, slot: i32, token: i64) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM repl_build WHERE node_id = $1 AND slot = $2 AND token = $3")
+        .bind(node_id)
+        .bind(slot)
+        .bind(token)
+        .execute(pool)
+        .await
+        .context("release build slot")?;
+    Ok(())
+}
+
+/// Give the lease up at once: this holder took it back with a fence it does
+/// not use (another holder had it in between). Only while it still holds
+/// that fence.
+pub async fn release_lease(pool: &PgPool, name: &str, holder: &str, fence: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE repl_lease SET lease_until = now() - interval '1 second'
+          WHERE name = $1 AND holder = $2 AND fence = $3",
+    )
+    .bind(name)
+    .bind(holder)
+    .bind(fence)
+    .execute(pool)
+    .await
+    .context("release lease")?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct SetRow {
     pub set_id: String,
@@ -203,13 +342,19 @@ pub struct CopyRow {
     pub node_state: String,
     pub state: String,
     pub applied_lsn: i64,
+    /// Database this copy serves. `repl_set.database` when the column is NULL.
+    pub database: String,
+    /// Why a `failed` copy failed (`divergent`, `version`, `refused_again`).
+    pub reason: Option<String>,
 }
 
 pub async fn load_copies(pool: &PgPool, set_id: &str) -> anyhow::Result<Vec<CopyRow>> {
-    let rows = sqlx::query_as::<_, (String, String, String, String, i64)>(
-        "SELECT c.node_id, n.url, n.state, c.state, c.applied_lsn
+    let rows = sqlx::query_as::<_, (String, String, String, String, i64, String, Option<String>)>(
+        "SELECT c.node_id, n.url, n.state, c.state, c.applied_lsn,
+                COALESCE(c.database, s.database), c.reason
          FROM repl_copy c
          JOIN repl_node n ON n.node_id = c.node_id
+         JOIN repl_set s ON s.set_id = c.set_id
          WHERE c.set_id = $1
          ORDER BY c.node_id",
     )
@@ -219,17 +364,68 @@ pub async fn load_copies(pool: &PgPool, set_id: &str) -> anyhow::Result<Vec<Copy
     .context("load copies")?;
     Ok(rows
         .into_iter()
-        .map(|(node_id, url, node_state, state, applied_lsn)| CopyRow {
-            node_id,
-            url,
-            node_state,
-            state,
-            applied_lsn,
-        })
+        .map(
+            |(node_id, url, node_state, state, applied_lsn, database, reason)| CopyRow {
+                node_id,
+                url,
+                node_state,
+                state,
+                applied_lsn,
+                database,
+                reason,
+            },
+        )
         .collect())
 }
 
+/// Why a copy is `failed` (review D7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailReason {
+    /// Its log or rows disagree with the reference. The next writer refills
+    /// a shard copy and snapshots any other copy.
+    Divergent,
+    /// It runs another engine version than the copy that committed.
+    Version,
+    /// It refused the same entry again after it was rebuilt.
+    RefusedAgain,
+}
+
+impl FailReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailReason::Divergent => "divergent",
+            FailReason::Version => "version",
+            FailReason::RefusedAgain => "refused_again",
+        }
+    }
+}
+
+/// `failed`, with the reason. Writes only when the state or the reason changes.
+pub async fn fail_copy(
+    pool: &PgPool,
+    set_id: &str,
+    node_id: &str,
+    reason: FailReason,
+) -> anyhow::Result<bool> {
+    #[cfg(feature = "fault")]
+    COPY_STATE_WRITES.fetch_add(1, Ordering::Relaxed);
+    let changed = sqlx::query(
+        "UPDATE repl_copy SET state = 'failed', reason = $3
+          WHERE set_id = $1 AND node_id = $2
+            AND (state <> 'failed' OR reason IS DISTINCT FROM $3)",
+    )
+    .bind(set_id)
+    .bind(node_id)
+    .bind(reason.as_str())
+    .execute(pool)
+    .await
+    .context("fail copy")?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
 /// Writes `repl_copy` only when `state` changes. Positions stay on the copy.
+/// A copy that leaves `failed` loses its reason.
 pub async fn set_copy_state(
     pool: &PgPool,
     set_id: &str,
@@ -239,7 +435,7 @@ pub async fn set_copy_state(
     #[cfg(feature = "fault")]
     COPY_STATE_WRITES.fetch_add(1, Ordering::Relaxed);
     let changed = sqlx::query(
-        "UPDATE repl_copy SET state = $3
+        "UPDATE repl_copy SET state = $3, reason = NULL
           WHERE set_id = $1 AND node_id = $2 AND state <> $3",
     )
     .bind(set_id)
@@ -250,6 +446,101 @@ pub async fn set_copy_state(
     .context("set copy state")?
     .rows_affected();
     Ok(changed > 0)
+}
+
+/// Point `node` at `database` only while `holder` still owns `fence` and the
+/// lease has not expired. Zero rows means the lease moved: the caller drops
+/// the new database and leaves the live one in place.
+pub async fn switch_copy_database(
+    pool: &PgPool,
+    set_id: &str,
+    node_id: &str,
+    database: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<bool> {
+    switch_copy_databases(
+        pool,
+        set_id,
+        &[(node_id.to_string(), database.to_string())],
+        holder,
+        fence,
+    )
+    .await
+}
+
+/// Point every `(node, database)` pair at its database in one transaction,
+/// or none of them. The lease row is locked for share first, so a claim that
+/// raises the fence waits for this switch, or this switch sees the new holder
+/// and changes nothing.
+pub async fn switch_copy_databases(
+    pool: &PgPool,
+    set_id: &str,
+    targets: &[(String, String)],
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await.context("switch begin")?;
+    let held = sqlx::query_scalar::<_, i32>(
+        "SELECT 1
+         FROM repl_set AS s
+         JOIN repl_lease AS l ON l.name = s.lease
+         WHERE s.set_id = $1
+           AND l.holder = $2
+           AND l.fence = $3
+           AND l.lease_until > now()
+         FOR SHARE OF l",
+    )
+    .bind(set_id)
+    .bind(holder)
+    .bind(fence)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("switch lease")?;
+    if held.is_none() {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
+    let mut changed = 0;
+    for (node_id, database) in targets {
+        changed += sqlx::query(
+            "UPDATE repl_copy SET database = $3 WHERE set_id = $1 AND node_id = $2",
+        )
+        .bind(set_id)
+        .bind(node_id)
+        .bind(database)
+        .execute(&mut *tx)
+        .await
+        .context("switch copy database")?
+        .rows_affected();
+    }
+    if changed != targets.len() as u64 {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
+    tx.commit().await.context("switch commit")?;
+    Ok(true)
+}
+
+/// Database `node` serves for the set whose `repl_set.database` is `set_database`.
+pub async fn live_database(
+    pool: &PgPool,
+    node_id: &str,
+    set_database: &str,
+) -> anyhow::Result<Option<String>> {
+    let name = sqlx::query_scalar::<_, String>(
+        "SELECT COALESCE(c.database, s.database)
+         FROM repl_copy c
+         JOIN repl_set s ON s.set_id = c.set_id
+         WHERE c.node_id = $1 AND s.database = $2
+         LIMIT 1",
+    )
+    .bind(node_id)
+    .bind(set_database)
+    .fetch_optional(pool)
+    .await
+    .context("live database")?;
+    Ok(name)
 }
 
 /// Test hook: Postgres round trips `set_copy_state` has made in this process.
@@ -307,6 +598,54 @@ pub async fn upsert_layout(pool: &PgPool, row: &LayoutRow) -> anyhow::Result<()>
     .execute(pool)
     .await
     .context("upsert layout")?;
+    Ok(())
+}
+
+/// Move the layout to epoch `to`, only while it is still at `from` (review H7).
+pub async fn set_layout_epoch(pool: &PgPool, db_id: &str, from: i32, to: i32) -> anyhow::Result<bool> {
+    let changed = sqlx::query("UPDATE layout_db SET epoch = $3 WHERE db_id = $1 AND epoch = $2")
+        .bind(db_id)
+        .bind(from)
+        .bind(to)
+        .execute(pool)
+        .await
+        .context("set layout epoch")?
+        .rows_affected();
+    Ok(changed == 1)
+}
+
+/// Every set id that starts with `{db_id}:` (the commit set and the shard
+/// sets of every epoch).
+pub async fn layout_sets(pool: &PgPool, db_id: &str) -> anyhow::Result<Vec<String>> {
+    let prefix = format!("{db_id}:");
+    let ids = sqlx::query_scalar::<_, String>(
+        "SELECT set_id FROM repl_set WHERE left(set_id, length($1)) = $1 ORDER BY set_id",
+    )
+    .bind(&prefix)
+    .fetch_all(pool)
+    .await
+    .context("layout sets")?;
+    Ok(ids)
+}
+
+/// Forget one copy of a set whose databases are gone, and the set once it
+/// has no copy left.
+pub async fn drop_copy_row(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM repl_copy WHERE set_id = $1 AND node_id = $2")
+        .bind(set_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .context("drop copy row")?;
+    sqlx::query(
+        "DELETE FROM repl_set s
+          WHERE s.set_id = $1
+            AND NOT EXISTS (SELECT 1 FROM repl_copy c WHERE c.set_id = s.set_id)",
+    )
+    .bind(set_id)
+    .execute(pool)
+    .await
+    .context("drop set row")?;
     Ok(())
 }
 

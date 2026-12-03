@@ -100,10 +100,39 @@ pub(crate) async fn import(
     .await
     .context("import task")??;
     let text = lossy(&body);
-    if status != 200 || text.contains("\"status\":\"ERR\"") {
+    if status != 200 || import_failed(&text) {
         anyhow::bail!("import {url}: HTTP {status}: {}", clip(&text));
     }
     Ok(())
+}
+
+/// Whether an import response holds a statement that failed. One error is
+/// SurrealDB's own: an export declares a field `f` of an array type, which
+/// also declares `f[*]`, and then declares `f[*]` again, so importing that
+/// export into an empty database fails on "The field 'f[*]' already exists".
+/// That one is not a failure. Any other error is. An answer that is not the
+/// usual JSON list fails on any `ERR`.
+fn import_failed(text: &str) -> bool {
+    let Ok(serde_json::Value::Array(results)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return text.contains("\"status\":\"ERR\"");
+    };
+    results.iter().any(|result| {
+        if result.get("status").and_then(|s| s.as_str()) != Some("ERR") {
+            return false;
+        }
+        let message = result.get("result").and_then(|r| r.as_str()).unwrap_or("");
+        !implied_element_field(message)
+    })
+}
+
+/// "The field '<name>[*]' already exists": the element field an array field
+/// already declared.
+fn implied_element_field(message: &str) -> bool {
+    message
+        .strip_prefix("The field '")
+        .and_then(|rest| rest.strip_suffix("' already exists"))
+        .is_some_and(|name| name.ends_with("[*]"))
 }
 
 struct Request {
@@ -332,6 +361,20 @@ fn base64(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_import_fails_on_any_error_but_an_implied_element_field() {
+        let ok = r#"[{"result":null,"status":"OK","time":"1µs"}]"#;
+        assert!(!super::import_failed(ok));
+        let element = r#"[{"result":null,"status":"OK","time":"1µs"},{"result":"The field 'rids[*]' already exists","status":"ERR","time":"1µs"}]"#;
+        assert!(!super::import_failed(element), "SurrealDB's own re-declared element field");
+        let field = r#"[{"result":"The field 'rids' already exists","status":"ERR","time":"1µs"}]"#;
+        assert!(super::import_failed(field));
+        let data = r#"[{"result":"Database record `row:1` already exists","status":"ERR","time":"1µs"}]"#;
+        assert!(super::import_failed(data));
+        assert!(super::import_failed(r#"not json "status":"ERR""#));
+    }
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;

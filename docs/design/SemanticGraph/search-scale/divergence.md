@@ -38,9 +38,9 @@ Mark **status** here and on the step together. Steps 1 through 5 are done (2026-
 1. Take a build slot on the target node (`REPL_MAX_BUILDS_PER_NODE` stays 2).
 2. **`l0`.** On the source, read `L0 = applied_lsn` and `applied_fence`. When `L0` is below the entry the copy needs, return before the target is touched.
 3. **`export`.** `GET /export` from the source URL. The dump is in hand. The target database is unchanged.
-4. **`empty`.** `REMOVE DATABASE` and `DEFINE DATABASE` on the target. No import yet. The new database has no rows and no `_repl_log`.
-5. `POST /import` of that dump onto the target.
-6. **`state`.** `UPSERT _repl:state` to `applied_lsn = L0`, `applied_fence` from stage 2, `fence` equal to the writer's fence. The import may have brought a later `_repl:state`; this write puts it back to the `L0` that was read. Catch-up has not started.
+4. **`empty`.** `DEFINE DATABASE` of a second database on the target node. No import yet. That database has no rows and no `_repl_log`. The live database is still the one readers use.
+5. `POST /import` of that dump into the new database.
+6. **`state`.** `UPSERT _repl:state` on the new database to `applied_lsn = L0`, `applied_fence` from stage 2, `fence` equal to the writer's fence. The import may have brought a later `_repl:state`; this write puts it back to the `L0` that was read. A fenced update of `repl_copy.database` then publishes the new database, and the previous one on that node is removed. Catch-up has not started.
 7. Catch up from `L0`. The first range read is `L0 + 1`. A body the export already applied answers `already`.
 
 The tests in this step use the trimmed-log rebuild from recover step 2 (the copy's database is already gone, the source log no longer starts at 1). They check the machine. The extra-row cases are step [3](#3-plain-rebuild), which uses the same stops.
@@ -63,7 +63,7 @@ Tests in `tests/recover.rs`: `l0_before_export`, `empty_database`, `state_is_l0`
 | Name | Pass |
 | --- | --- |
 | L0 before export | Hold at `l0` on a trimmed-log rebuild. Record the source's `applied_lsn` and `applied_fence`. The target has not been imported. Release to `export`: the dump exists, and those two numbers are the ones stage 6 will write. |
-| Empty database | Hold at `empty`. The target database exists and has no user row and no `_repl_log`. The source still has its rows. Release, and the import then runs. |
+| Empty database | Hold at `empty`. The new database exists and has no user row and no `_repl_log`. The source still has its rows. The live copy has not been removed. Release, and the import then runs. |
 | State is L0 | Hold at `l0`, then write more entries on the source, as Fuzzy export does. Hold at `state`. The target's `applied_lsn` and `applied_fence` are the pair recorded at `l0`, and `fence` is the writer's fence, while the source is already past that `L0`. Release. Both copies end at the same head, with the same rows and the same log. |
 | Source too low | The writer's view of the source is ahead of the source's real `applied_lsn`, and that `applied_lsn` is below the entry the copy needs. The call fails before `REMOVE DATABASE`. The target's rows are unchanged. `snapshots` does not count a finished rebuild. |
 | Catch-up from L0 | After `state`, the catch-up reads are only ranges at or above `L0 + 1`. No read starts at 1. |
@@ -83,7 +83,7 @@ Tests in `tests/recover.rs`: `l0_before_export`, `empty_database`, `state_is_l0`
 
 On a set that is not a layout shard, compare the copy with the reference at claim and on a `divergent` reply.
 
-The common point is the highest `lsn` from 1 through the shorter tip at which both `_repl_log` rows carry the same `fence`. A copy with `applied_lsn` above the reference, or a different fence at a shared `lsn`, has an extra tail. That copy is `failed`: no live entries, no resend, not a catch-up source. The reference does not gain the extra tail, and its `applied_lsn` does not move back.
+The common point is the highest `lsn` through the shorter tip at which both `_repl_log` rows carry the same `fence`, found walking down from that tip: two logs that agree on `(lsn, fence)` agree below it, so rows retention already deleted do not matter (review M1). Logs that share rows but agree on none part just below the lowest shared `lsn`. Logs that share no row cannot be compared: the claim does not call either tail extra (the copy is caught up, or snapshotted past the log), and a `divergent` reply takes the reference's tip as the common point, so `lost` receives only what the copy holds above it. A copy with `applied_lsn` above the reference, or a different fence at a shared `lsn`, has an extra tail. That copy is `failed`: no live entries, no resend, not a catch-up source. The reference does not gain the extra tail, and its `applied_lsn` does not move back.
 
 A copy that is only behind has no extra tail. It is caught up from the reference's `_repl_log`. No snapshot runs.
 
@@ -126,7 +126,7 @@ Tests in `tests/recover.rs`: `behind_is_catch_up`, `common_point`. `a_divergent_
 
 A `failed` copy of a set that is not a layout shard, whose log has an extra tail, is rebuilt by the step [1](#1-snapshot-stages) snapshot. The source is the reference. The writer's fence is the one already stored on the read set.
 
-The extra tail is still on the target when the snapshot starts. The `empty` stop is the check that those rows are gone before the import. The `state` stop is the check that the target is put back to the reference's `L0` before catch-up. After catch-up the copy is `in_sync`, the extra row is absent on both copies, and a write that was waiting on `ack` returns `Ok` at that same lsn.
+The extra tail is still on the live database when the snapshot starts, and it stays there through the `empty` stop. The new database is empty at that stop. The `state` stop is after the switch: the copy now serves the reference's `L0`, and the previous database, extra row included, has been removed. After catch-up the copy is `in_sync`, the extra row is absent on both copies, and a write that was waiting on `ack` returns `Ok` at that same lsn.
 
 A plain set does not call the owner. A layout shard is left `failed` and is not snapshotted.
 
@@ -147,7 +147,7 @@ Tests in `tests/recover.rs`: `extra_row_gone`, `divergent_write_rebuilds`, `a_sh
 
 | Name | Pass |
 | --- | --- |
-| Extra row gone | Plain set, copies 2, `ack` 2. :28732 holds a row and a log entry the reference does not. Hold at `empty`. That row and that `_repl_log` entry are gone on :28732, and the reference still has its own rows and the same `applied_lsn` it had at `l0`. Hold at `state`. :28732's `(applied_lsn, applied_fence)` is that `L0`, and `fence` is the writer's fence. Release. Both copies end with the same rows and the same log, and the extra row is on neither. |
+| Extra row gone | Plain set, copies 2, `ack` 2. :28732 holds a row and a log entry the reference does not. Hold at `empty`. The new database has neither, the live copy still has both, and the reference still has its own rows and the same `applied_lsn` it had at `l0`. Hold at `state`. :28732's `(applied_lsn, applied_fence)` is that `L0`, and `fence` is the writer's fence. Release. Both copies end with the same rows and the same log, and the extra row is on neither. |
 | Divergent | Plain set, copies 2, `ack` 2. Commit an entry on :28732 only, under the old fence (not acked). Pause :28732 and take over (read set and reference :28731). Write one entry; it waits for ack. Resume :28732. Its next write replies `divergent`. :28732 is rebuilt by snapshot from :28731, and the waiting write acks. The owner hook is not called. :28731's `applied_lsn` never goes back. Exactly one snapshot runs. |
 | Not a shard | One copy of a layout shard holds a different fence at the tip. Take over. That copy stays `failed`. `snapshots` stays 0. Its other copy is not emptied. Step 8 does the refill. |
 
@@ -164,15 +164,15 @@ Tests in `tests/recover.rs`: `extra_row_gone`, `divergent_write_rebuilds`, `a_sh
 
 #### Adds
 
-On a commit set, before `REMOVE DATABASE`, read the copy's `_repl_log` after the common point and call `lost(set, tags)`. Skip the tag `hole`. Then run the same snapshot as step [3](#3-plain-rebuild).
+On a commit set, while the extra tail is still on the live database, read the copy's `_repl_log` after the common point and call `lost(set, tags)`. Skip the tag `hole`. Then run the same snapshot as step [3](#3-plain-rebuild). The live database is removed only after the switch.
 
-The call happens while the extra tail is still on the copy. A crash after `lost` and before the remove can call `lost` again with the same tags; the owner sees a repeat of tags it already has. A crash after the remove cannot read the tags, so the call is not delayed until after the import.
+The call happens while the extra tail is still on the copy. A crash after `lost` and before the switch can call `lost` again with the same tags; the owner sees a repeat of tags it already has. A crash after the switch cannot read the tags, so the call is not delayed until after the import.
 
 A plain set is its own source of truth. The owner is not called. The Venus `lost` hook and the three-copy re-run stay in [plan step 13](./plan.md#13-step-graph-copies). Here the owner is a recording owner on a scratch commit set.
 
 #### Done
 
-A commit-set rebuild reads the copy's `_repl_log` after the common point and calls `lost(set, tags)` after the export is in hand and before `REMOVE DATABASE`. The tag `hole` is left out. A later snapshot of the same tail calls `lost` again. A plain set does not call the owner.
+A commit-set rebuild reads the copy's `_repl_log` after the common point and calls `lost(set, tags)` after the export is in hand and before the live database is removed. The tag `hole` is left out. A later snapshot of the same tail calls `lost` again. A plain set does not call the owner.
 
 Tests in `tests/recover.rs`: `lost_before_remove`, `hole_skipped`. `divergent_write_rebuilds` is the plain-owner case: a recording owner, and `lost` is not called.
 

@@ -17,6 +17,13 @@ pub struct Config {
     pub catchup_batch: u32,
     pub log_retain: Duration,
     pub log_retain_entries: u64,
+    /// `REPL_LOG_ALERT`: a set whose log holds more entries than this logs an
+    /// alert on its retention schedule (review L2). Graph logs are kept whole
+    /// until step 14 archives them, so this is how an operator learns. `0`: off.
+    pub log_alert: u64,
+    /// `REPL_VERIFY_MS`: how often the layout's probe compares rows between a
+    /// set's copies (review L3). `0`: never.
+    pub verify: Duration,
     /// Claim, a catch-up that reaches the head, and every `REPL_CATCHUP_BATCH`
     /// writes run retention. `Writer::retain` runs either way. Recover tests
     /// that still read a fully applied log leave this off.
@@ -58,6 +65,8 @@ impl Config {
             catchup_batch: env_u64("REPL_CATCHUP_BATCH", 500) as u32,
             log_retain: Duration::from_secs(env_u64("REPL_LOG_RETAIN_SECS", 24 * 60 * 60)),
             log_retain_entries: env_u64("REPL_LOG_RETAIN", 1_000_000),
+            log_alert: env_u64("REPL_LOG_ALERT", 5_000_000),
+            verify: Duration::from_millis(env_u64("REPL_VERIFY_MS", 30_000)),
             retain_log: true,
             trim_graph: false,
             probe: Duration::from_millis(env_u64("REPL_PROBE_MS", 1_000)),

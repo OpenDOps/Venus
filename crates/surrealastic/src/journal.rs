@@ -296,10 +296,15 @@ fn decode(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
 mod tests {
     use super::*;
 
+    /// A directory no other test in this process shares. The clock alone is
+    /// not enough: on macOS it ticks in microseconds, so two tests running in
+    /// parallel can read the same value.
     fn scratch() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "venus-journal-{}-{}",
+            "venus-journal-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

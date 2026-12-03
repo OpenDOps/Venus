@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::link::Conn;
@@ -23,6 +24,14 @@ struct Inner {
     pool: PgPool,
     config: Config,
     conns: Mutex<HashMap<String, Arc<Conn>>>,
+    /// One more connection per node, for maintenance reads and writes
+    /// (cursors, oldest log rows, retention): a slow one is cancelled on its
+    /// own socket, never on the one that carries live writes (review L7).
+    maint_conns: Mutex<HashMap<String, Arc<Conn>>>,
+    maint_dials: std::sync::atomic::AtomicU64,
+    /// Test hook: maintenance queries to these nodes wait this long first.
+    #[cfg(feature = "fault")]
+    slow_maintenance: std::sync::Mutex<HashMap<String, std::time::Duration>>,
     /// WebSocket connections opened by this process, all nodes together.
     dials: std::sync::atomic::AtomicU64,
     /// Snapshots into each node, at most `REPL_MAX_BUILDS_PER_NODE` at once,
@@ -54,6 +63,48 @@ struct Inner {
     /// version is read when a copy has no substitute (divergence.md step 5).
     #[cfg(feature = "fault")]
     versions: std::sync::Mutex<HashMap<String, String>>,
+    /// Nodes whose `_repl:state` reads fail. Kept per node, not per socket, so
+    /// a redial (the claim's `refused_host`) gets the same fault.
+    #[cfg(feature = "fault")]
+    held_states: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Test hooks: a claim waits between its first fill pass and the recheck
+    /// while `recheck_held` is set, and raises `recheck_waiting` while it does.
+    #[cfg(feature = "fault")]
+    recheck_held: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "fault")]
+    recheck_waiting: std::sync::atomic::AtomicBool,
+    /// Test hooks: a refill waits after it built its copies and before the
+    /// switch while `switch_held` is set, and raises `switch_waiting` while it
+    /// does. On the cluster, so a refill a claim queues can be held too.
+    #[cfg(feature = "fault")]
+    switch_held: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "fault")]
+    switch_waiting: std::sync::atomic::AtomicBool,
+    /// Test hook: this many lease renews fail with an injected error.
+    #[cfg(feature = "fault")]
+    renew_failures: std::sync::atomic::AtomicU32,
+    /// One lock per copy (`set|node`). A rebuild holds it from choosing its
+    /// second database name through the switch and the removal of the
+    /// previous one, so two rebuilds of one copy in this process never share
+    /// a name.
+    copy_builds: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Test hooks: rebuilds inside the copy lock now, and the most at once.
+    #[cfg(feature = "fault")]
+    copy_builds_running: std::sync::Mutex<HashMap<String, u32>>,
+    #[cfg(feature = "fault")]
+    copy_builds_peak: std::sync::Mutex<HashMap<String, u32>>,
+    /// Test hook: an entry a copy rejected once and rejects once more (the
+    /// resend that confirms a refusal), keyed by copy slot.
+    #[cfg(feature = "fault")]
+    reject_again: std::sync::Mutex<HashMap<String, i64>>,
+    /// Test hook: the most `_layout_item` rows one refill held at once.
+    #[cfg(feature = "fault")]
+    refill_page_peak: std::sync::atomic::AtomicUsize,
+    /// Test hooks: log size alerts, and row checks that found copies differ.
+    #[cfg(feature = "fault")]
+    log_alerts: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "fault")]
+    row_mismatches: std::sync::atomic::AtomicU64,
 }
 
 /// Where a test can stop a snapshot. Releasing one stage runs it to the next
@@ -81,8 +132,19 @@ pub enum Fault {
     /// The next send fails as a transport error after 300 ms, so a newer lsn
     /// can be issued while it is in flight. The copy is not reached.
     DropConnectionSlowOnce,
-    /// The copy rejects the next body (an error that is not a guard reply).
+    /// The copy rejects the next body once (an error that is not a guard
+    /// reply). The resend that confirms a refusal applies it: a transient
+    /// error, not a refusal (review M7).
     RejectBodyOnce,
+    /// The copy refuses the next entry, as a real refusal does: it rejects
+    /// that body and every later send of the same lsn (the resend that
+    /// confirms the refusal, a catch-up replay) until the copy is rebuilt
+    /// (a snapshot or a refill switches its database). The repair's resend
+    /// after the rebuild applies.
+    RejectEntry,
+    /// `RejectEntry`, with the first rejection after 300 ms, so a newer lsn
+    /// can be issued while it is in flight.
+    RejectEntrySlow,
     /// The copy rejects every body.
     RejectBodyAlways,
     /// The copy rejects the next body after 300 ms, so a newer lsn can be
@@ -95,15 +157,53 @@ pub enum Fault {
     HoldSend,
 }
 
-/// One snapshot into one node. Dropping it frees the build slot.
+/// Held while one copy is rebuilt. Dropping it lets the next rebuild of that
+/// copy choose its name.
+pub(crate) struct CopyBuild {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    #[cfg(feature = "fault")]
+    cluster: Cluster,
+    #[cfg(feature = "fault")]
+    key: String,
+}
+
+#[cfg(feature = "fault")]
+impl Drop for CopyBuild {
+    fn drop(&mut self) {
+        let mut running = self
+            .cluster
+            .inner
+            .copy_builds_running
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(n) = running.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+/// One snapshot or refill into one node. Dropping it frees the build slot:
+/// the process permit, and the Postgres slot every process shares.
 pub(crate) struct BuildSlot {
     _permit: tokio::sync::OwnedSemaphorePermit,
     cluster: Cluster,
     node: String,
+    /// `(slot, token)` in `repl_build`, and the task that renews it.
+    shared: Option<(i32, i64, JoinHandle<()>)>,
 }
 
 impl Drop for BuildSlot {
     fn drop(&mut self) {
+        if let Some((slot, token, renew)) = self.shared.take() {
+            renew.abort();
+            let pool = self.cluster.pool().clone();
+            let node = self.node.clone();
+            tokio::spawn(async move {
+                if let Err(err) = store::release_build_slot(&pool, &node, slot, token).await {
+                    eprintln!("surrealastic: release build slot {node}/{slot}: {err:#}");
+                }
+            });
+        }
         let mut running = self
             .cluster
             .inner
@@ -127,6 +227,10 @@ impl Cluster {
                 pool,
                 config,
                 conns: Mutex::new(HashMap::new()),
+                maint_conns: Mutex::new(HashMap::new()),
+                maint_dials: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "fault")]
+                slow_maintenance: std::sync::Mutex::new(HashMap::new()),
                 dials: std::sync::atomic::AtomicU64::new(0),
                 builds: std::sync::Mutex::new(HashMap::new()),
                 builds_running: std::sync::Mutex::new(HashMap::new()),
@@ -140,6 +244,31 @@ impl Cluster {
                 snapshot_dump: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "fault")]
                 faults: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                held_states: std::sync::Mutex::new(std::collections::HashSet::new()),
+                #[cfg(feature = "fault")]
+                recheck_held: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "fault")]
+                recheck_waiting: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "fault")]
+                switch_held: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "fault")]
+                switch_waiting: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "fault")]
+                renew_failures: std::sync::atomic::AtomicU32::new(0),
+                copy_builds: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                copy_builds_running: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                copy_builds_peak: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                reject_again: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                refill_page_peak: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(feature = "fault")]
+                log_alerts: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "fault")]
+                row_mismatches: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "fault")]
                 copy_sends: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(feature = "fault")]
@@ -169,6 +298,7 @@ impl Cluster {
             .acquire_owned()
             .await
             .expect("build semaphore is never closed");
+        let shared = self.shared_build_slot(node).await;
         let now = {
             let mut running = self
                 .inner
@@ -190,7 +320,60 @@ impl Cluster {
             _permit: permit,
             cluster: self.clone(),
             node: node.to_string(),
+            shared,
         }
+    }
+
+    /// A slot in `repl_build` for `node`, waited for while every slot is held
+    /// by some process, and renewed until the `BuildSlot` drops (review M8,
+    /// D11). A Postgres error does not stop the build: it runs on this
+    /// process's cap alone, and the error is logged.
+    async fn shared_build_slot(&self, node: &str) -> Option<(i32, i64, JoinHandle<()>)> {
+        let slots = i32::try_from(self.inner.config.max_builds_per_node.max(1)).unwrap_or(1);
+        // A held slot is renewed every third of this, so it can be short: a
+        // slot whose holder crashed, or whose release did not run because its
+        // runtime was shutting down, frees itself within 10 s.
+        let ttl = self.inner.config.lease.min(std::time::Duration::from_secs(10));
+        let holder = format!("pid-{}", std::process::id());
+        let token = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                % (i64::MAX as u128),
+        )
+        .unwrap_or(1)
+            ^ i64::from(std::process::id());
+        let mut wait = std::time::Duration::from_millis(100);
+        let slot = loop {
+            match store::take_build_slot(self.pool(), node, slots, &holder, token, ttl.as_secs_f64()).await {
+                Ok(Some(slot)) => break slot,
+                Ok(None) => {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(std::time::Duration::from_secs(2));
+                }
+                Err(err) => {
+                    eprintln!("surrealastic: build slot {node}: {err:#}; building on this process's cap");
+                    return None;
+                }
+            }
+        };
+        let pool = self.pool().clone();
+        let node_id = node.to_string();
+        let renew = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ttl / 3).await;
+                match store::renew_build_slot(&pool, &node_id, slot, token, ttl.as_secs_f64()).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        eprintln!("surrealastic: build slot {node_id}/{slot} expired while held");
+                        return;
+                    }
+                    Err(err) => eprintln!("surrealastic: renew build slot {node_id}/{slot}: {err:#}"),
+                }
+            }
+        });
+        Some((slot, token, renew))
     }
 
     /// The fault on this copy's next send, if any. A one-shot fault is used up.
@@ -208,6 +391,8 @@ impl Cluster {
                 | Fault::DropConnectionSlowOnce
                 | Fault::RejectBodyOnce
                 | Fault::RejectBodySlowOnce
+                | Fault::RejectEntry
+                | Fault::RejectEntrySlow
                 | Fault::ResourceOnce
         ) {
             faults.remove(slot);
@@ -269,10 +454,23 @@ impl Cluster {
         Ok(())
     }
 
-    /// Test hook: `_repl:state` reads on this node fail until released.
-    /// A claim then leaves the copy unseen instead of hanging (recover-5 H5).
+    /// Test hook: `_repl:state` reads on this node fail until released, on
+    /// every socket to it, including one dialed after a failed read. A claim
+    /// then leaves the copy unseen instead of hanging (recover-5 H5).
     #[cfg(feature = "fault")]
     pub async fn hold_state(&self, node_id: &str, url: &str, hold: bool) -> anyhow::Result<()> {
+        {
+            let mut held = self
+                .inner
+                .held_states
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if hold {
+                held.insert(node_id.to_string());
+            } else {
+                held.remove(node_id);
+            }
+        }
         let conn = self.conn(node_id, url).await?;
         crate::link::hold_state(&conn, hold);
         Ok(())
@@ -384,19 +582,166 @@ impl Cluster {
 
     /// Test hook point: wait while this stage is the configured stop.
     /// A 20 ms poll; the layout test keeps that.
-    pub(crate) async fn snapshot_hold_point(&self, stage: SnapshotStage) {
+    pub(crate) async fn snapshot_hold_point(
+        &self,
+        stage: SnapshotStage,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) -> bool {
         use std::sync::atomic::Ordering;
         let stage = stage as u8;
         if self.inner.snapshot_stop.load(Ordering::Relaxed) != stage {
-            return;
+            return true;
         }
         self.inner.snapshot_stage.store(stage, Ordering::Relaxed);
         self.inner.snapshots_waiting.fetch_add(1, Ordering::Relaxed);
+        // A writer dropped while its snapshot is held stops here: the job
+        // must not keep its build slot (review M8) for a test that is gone.
+        let mut released = true;
         while self.inner.snapshot_stop.load(Ordering::Relaxed) == stage {
+            if stopped.load(Ordering::Relaxed) {
+                released = false;
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         self.inner.snapshots_waiting.fetch_sub(1, Ordering::Relaxed);
         self.inner.snapshot_stage.store(0, Ordering::Relaxed);
+        released
+    }
+
+    /// Test hook: leave a copy `failed` with `reason` (`divergent`, `version`,
+    /// `refused_again`), as a previous writer would.
+    #[cfg(feature = "fault")]
+    pub async fn mark_failed(&self, set_id: &str, node_id: &str, reason: &str) -> anyhow::Result<()> {
+        let reason = match reason {
+            "divergent" => store::FailReason::Divergent,
+            "version" => store::FailReason::Version,
+            "refused_again" => store::FailReason::RefusedAgain,
+            other => anyhow::bail!("unknown fail reason {other}"),
+        };
+        store::fail_copy(self.pool(), set_id, node_id, reason).await?;
+        Ok(())
+    }
+
+    /// Test hook: the next `count` lease renews fail as a Postgres error would.
+    #[cfg(feature = "fault")]
+    pub fn fail_renews(&self, count: u32) {
+        self.inner
+            .renew_failures
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook point: `true` when this renew should fail.
+    #[cfg(feature = "fault")]
+    pub(crate) fn take_renew_failure(&self) -> bool {
+        self.inner
+            .renew_failures
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+    }
+
+    /// Test hook point: a log size alert was logged.
+    #[cfg(feature = "fault")]
+    pub(crate) fn note_log_alert(&self) {
+        self.inner
+            .log_alerts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook point: a row check found a copy that differs.
+    #[cfg(feature = "fault")]
+    pub(crate) fn note_row_mismatch(&self) {
+        self.inner
+            .row_mismatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook: row checks that found a copy differing.
+    #[cfg(feature = "fault")]
+    pub fn row_mismatches(&self) -> u64 {
+        self.inner.row_mismatches.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook: log size alerts logged.
+    #[cfg(feature = "fault")]
+    pub fn log_alerts(&self) -> u64 {
+        self.inner.log_alerts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook point: a refill holds `rows` items of one page.
+    #[cfg(feature = "fault")]
+    pub(crate) fn note_refill_page(&self, rows: usize) {
+        self.inner
+            .refill_page_peak
+            .fetch_max(rows, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook: the most `_layout_item` rows a refill held at once.
+    #[cfg(feature = "fault")]
+    pub fn refill_page_peak(&self) -> usize {
+        self.inner
+            .refill_page_peak
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook point: a claim between its first fill pass and the recheck.
+    #[cfg(feature = "fault")]
+    pub(crate) async fn recheck_hold_point(&self) {
+        use std::sync::atomic::Ordering;
+        while self.inner.recheck_held.load(Ordering::Relaxed) {
+            self.inner.recheck_waiting.store(true, Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.inner.recheck_waiting.store(false, Ordering::Relaxed);
+    }
+
+    /// Test hook: the next claim stops after its first fill pass, before the
+    /// recheck, until released.
+    #[cfg(feature = "fault")]
+    pub fn hold_recheck(&self, held: bool) {
+        self.inner
+            .recheck_held
+            .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook: a claim is waiting before its recheck.
+    #[cfg(feature = "fault")]
+    pub fn recheck_waiting(&self) -> bool {
+        self.inner
+            .recheck_waiting
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook point: a refill with its copies built, before the switch.
+    #[cfg(feature = "fault")]
+    pub(crate) async fn switch_hold_point(&self) {
+        use std::sync::atomic::Ordering;
+        while self.inner.switch_held.load(Ordering::Relaxed) {
+            self.inner.switch_waiting.store(true, Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.inner.switch_waiting.store(false, Ordering::Relaxed);
+    }
+
+    /// Test hook: the next refill stops after it built its copies, before the
+    /// switch, until released.
+    #[cfg(feature = "fault")]
+    pub fn hold_switch(&self, held: bool) {
+        self.inner
+            .switch_held
+            .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test hook: a refill is waiting before its switch.
+    #[cfg(feature = "fault")]
+    pub fn switch_waiting(&self) -> bool {
+        self.inner
+            .switch_waiting
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test hook: snapshots stop at `stage` until the stop moves or clears.
@@ -518,15 +863,231 @@ impl Cluster {
         &self.inner.pool
     }
 
+    /// Wait until no other rebuild of this copy runs in this process, and hold
+    /// that until the guard drops (review: two rebuilds of one copy). A
+    /// rebuild reads the name the copy serves only after it holds this.
+    pub(crate) async fn copy_build(&self, set_id: &str, node_id: &str) -> CopyBuild {
+        let key = crate::writer::copy_slot(set_id, node_id);
+        let lock = {
+            let mut locks = self
+                .inner
+                .copy_builds
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            Arc::clone(
+                locks
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let guard = lock.lock_owned().await;
+        #[cfg(feature = "fault")]
+        {
+            let now = {
+                let mut running = self
+                    .inner
+                    .copy_builds_running
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let n = running.entry(key.clone()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            let mut peak = self
+                .inner
+                .copy_builds_peak
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let top = peak.entry(key.clone()).or_insert(0);
+            *top = (*top).max(now);
+        }
+        CopyBuild {
+            _guard: guard,
+            #[cfg(feature = "fault")]
+            cluster: self.clone(),
+            #[cfg(feature = "fault")]
+            key,
+        }
+    }
+
+    /// Test hook: the most rebuilds of one copy that ran at once.
+    #[cfg(feature = "fault")]
+    pub fn copy_builds_peak(&self, set_id: &str, node_id: &str) -> u32 {
+        self.inner
+            .copy_builds_peak
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&crate::writer::copy_slot(set_id, node_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Test hook point: the first rejection of `lsn` on this copy, so the
+    /// resend that confirms the refusal is rejected too.
+    #[cfg(feature = "fault")]
+    pub(crate) fn note_rejected_entry(&self, slot: &str, lsn: i64) {
+        self.inner
+            .reject_again
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(slot.to_string(), lsn);
+    }
+
+    /// Test hook point: `true` for every send of the entry
+    /// `note_rejected_entry` recorded on this copy, until it is rebuilt.
+    #[cfg(feature = "fault")]
+    pub(crate) fn take_rejected_entry(&self, slot: &str, lsn: i64) -> bool {
+        self.inner
+            .reject_again
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(slot)
+            == Some(&lsn)
+    }
+
+    /// Test hook point: this copy was rebuilt, so the entry it refused applies.
+    #[cfg(feature = "fault")]
+    pub(crate) fn clear_rejected_entry(&self, slot: &str) {
+        self.inner
+            .reject_again
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(slot);
+    }
+
     pub async fn conn(&self, node_id: &str, url: &str) -> anyhow::Result<Arc<Conn>> {
-        crate::link::cached(
+        let conn = crate::link::cached(
             &self.inner.conns,
             node_id,
             url,
             &self.inner.config,
             &self.inner.dials,
         )
-        .await
+        .await?;
+        #[cfg(feature = "fault")]
+        if self
+            .inner
+            .held_states
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(node_id)
+        {
+            crate::link::hold_state(&conn, true);
+        }
+        Ok(conn)
+    }
+
+    /// A maintenance query (`query_json`) on its own connection to `node_id`,
+    /// bounded to the probe's 400 ms. Any failure or timeout drops that
+    /// connection: a cancelled query must not leave a socket mid-query. The
+    /// socket that carries live writes is not touched (review L7).
+    pub(crate) async fn maint_json(
+        &self,
+        node_id: &str,
+        url: &str,
+        namespace: &str,
+        database: &str,
+        sql: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let run = async {
+            let conn = crate::link::cached(
+                &self.inner.maint_conns,
+                node_id,
+                url,
+                &self.inner.config,
+                &self.inner.maint_dials,
+            )
+            .await?;
+            #[cfg(feature = "fault")]
+            self.maintenance_delay(node_id).await;
+            crate::link::query_json(&conn, namespace, database, sql).await
+        };
+        match tokio::time::timeout(crate::layout::PROBE_DIAL, run).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => {
+                self.inner.maint_conns.lock().await.remove(node_id);
+                Err(err)
+            }
+            Err(_) => {
+                self.inner.maint_conns.lock().await.remove(node_id);
+                anyhow::bail!("maintenance read on {node_id} timed out")
+            }
+        }
+    }
+
+    /// A maintenance statement (`raw`, checked) on the maintenance
+    /// connection, with the same bound and the same drop on failure.
+    pub(crate) async fn maint_raw(
+        &self,
+        node_id: &str,
+        url: &str,
+        namespace: &str,
+        database: &str,
+        sql: &str,
+    ) -> anyhow::Result<String> {
+        let run = async {
+            let conn = crate::link::cached(
+                &self.inner.maint_conns,
+                node_id,
+                url,
+                &self.inner.config,
+                &self.inner.maint_dials,
+            )
+            .await?;
+            #[cfg(feature = "fault")]
+            self.maintenance_delay(node_id).await;
+            crate::link::raw(&conn, namespace, database, sql).await
+        };
+        match tokio::time::timeout(crate::layout::PROBE_DIAL, run).await {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(err)) => {
+                self.inner.maint_conns.lock().await.remove(node_id);
+                Err(err)
+            }
+            Err(_) => {
+                self.inner.maint_conns.lock().await.remove(node_id);
+                anyhow::bail!("maintenance statement on {node_id} timed out")
+            }
+        }
+    }
+
+    #[cfg(feature = "fault")]
+    async fn maintenance_delay(&self, node_id: &str) {
+        let delay = self
+            .inner
+            .slow_maintenance
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(node_id)
+            .copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Test hook: maintenance queries to `node_id` wait `delay` first (past
+    /// the 400 ms bound, they time out), or not at all with `None`.
+    #[cfg(feature = "fault")]
+    pub fn slow_maintenance(&self, node_id: &str, delay: Option<std::time::Duration>) {
+        let mut slow = self
+            .inner
+            .slow_maintenance
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match delay {
+            Some(delay) => {
+                slow.insert(node_id.to_string(), delay);
+            }
+            None => {
+                slow.remove(node_id);
+            }
+        }
+    }
+
+    /// Test hook: dials of maintenance connections.
+    #[cfg(feature = "fault")]
+    pub fn maint_dials(&self) -> u64 {
+        self.inner.maint_dials.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub async fn disconnect(&self, node_id: &str) {
@@ -654,13 +1215,51 @@ impl Cluster {
         let set = store::load_set(self.pool(), set_id).await?;
         store::ensure_lease(self.pool(), &set.lease).await?;
         let secs = self.config().lease.as_secs_f64();
-        let Some((fence, until)) =
+        let Some((mut fence, mut until)) =
             store::claim_lease(self.pool(), &set.lease, holder, secs).await?
         else {
             return Ok(None);
         };
-        let writer = Writer::start(self.clone(), set_id, holder, fence, until, owner).await?;
-        Ok(Some(writer))
+        let mut tries = 0;
+        loop {
+            match Writer::start(self.clone(), set_id, holder, fence, until, owner.clone()).await {
+                Ok(writer) => return Ok(Some(writer)),
+                Err(err) => {
+                    (fence, until) = self
+                        .fence_past(&set.lease, holder, fence, &err, &mut tries)
+                        .await
+                        .ok_or(err)?;
+                }
+            }
+        }
+    }
+
+    /// A claim failed because a copy stores a higher fence than the lease
+    /// gave it: Postgres was restored from an older backup (review L8). The
+    /// stored fence is only a high-water mark. Raise this holder's fence past
+    /// it and claim again; every holder the copies remember has a lower fence,
+    /// so the next write fences it out. `None` when the error is anything
+    /// else, the tries are spent, or the lease moved meanwhile.
+    pub(crate) async fn fence_past(
+        &self,
+        lease: &str,
+        holder: &str,
+        fence: i64,
+        err: &anyhow::Error,
+        tries: &mut usize,
+    ) -> Option<(i64, f64)> {
+        let stored = crate::writer::stored_fence(err)?;
+        *tries += 1;
+        if *tries > crate::writer::FENCE_CATCH_UP_TRIES {
+            return None;
+        }
+        eprintln!(
+            "surrealastic: {lease}: a copy stores fence {stored}, above {fence}; raising it (Postgres restored?)"
+        );
+        store::raise_fence(self.pool(), lease, holder, fence, stored)
+            .await
+            .ok()
+            .flatten()
     }
 
     pub async fn health(&self, set_id: &str) -> anyhow::Result<Health> {
@@ -671,6 +1270,29 @@ impl Cluster {
 
     pub async fn copies(&self, set_id: &str) -> anyhow::Result<Vec<CopyRow>> {
         store::load_copies(self.pool(), set_id).await
+    }
+
+    /// Database this node serves for the set stored under `set_database`.
+    /// The set name itself when the copy has not been switched.
+    pub async fn live_database(&self, node: &str, set_database: &str) -> String {
+        store::live_database(self.pool(), node, set_database)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| set_database.to_string())
+    }
+
+    /// Lease-fenced `repl_copy.database` update. `false` when this holder no
+    /// longer owns the fence: the live database is unchanged.
+    pub async fn switch_copy_database(
+        &self,
+        set_id: &str,
+        node: &str,
+        database: &str,
+        holder: &str,
+        fence: i64,
+    ) -> anyhow::Result<bool> {
+        store::switch_copy_database(self.pool(), set_id, node, database, holder, fence).await
     }
 
     pub async fn fingerprint(&self, set_id: &str) -> anyhow::Result<Vec<String>> {

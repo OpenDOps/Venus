@@ -22,14 +22,14 @@ pub use config::{Config, Speculative};
 pub use guard::{ApplyReply, ApplyStatus, Entry};
 pub use hooks::{BoxFut, Owner};
 pub use layout::{
-    log_tail_start, pack_items, remove_database, shard_for, shard_set_id, shards_for, Item, Layout,
-    PartialShard, ReadOut, ShardLag,
+    built_databases, log_tail_start, pack_items, remove_database, shard_for, shard_set_id,
+    shards_for, Item, Layout, PartialShard, ReadOut, ShardLag,
 };
 pub use link::dial_wss;
 pub use place::{homes, set_health, Health, Member, NodeState};
 pub use router::Router;
 pub use store::{LayoutRow, SetRow};
-pub use writer::{Writer, HOLE_TAG};
+pub use writer::{built_database, Writer, BASE_TAG, HOLE_TAG};
 
 /// Guarded write against one copy. The writer fans this out. Tests use it for
 /// the replies a single copy gives: `already`, `gap`, `divergent`.

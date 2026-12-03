@@ -222,6 +222,7 @@ The app can exist as a collab wiki and still be skippable. To make Venus **the**
 | Header shows the **gate** (who holds the lease, what is waiting to accept), not a kanban. | People live on a board. |
 | **Environment is agentic-native.** Human chrome **aims** the agent (bind, accept). Agents do not fake the human UI. | You bolted a copilot onto Notion/Linear. They already won that. |
 | **Cursor CLI implements. Aider / CodeGraph CLI review the PR or branch against the spec** (landed ↔ plan ↔ docs). The **IDE is optional.** | You sold a second IDE, or review is a bug-hunt with no specification. |
+| **Every change implements a sentence already in the spec.** The sentence is the purpose of the change. A bugfix of an accepted sentence does not move the spec. | The diff is the only rule, and review cannot say what the change was for. |
 
 Data-model invariants (CRDT, freeze, two git classes) stay in [venus-design.md](../design/venus-design.md). These are **flow** invariants. Product: [below](#add-this--first-class-gap). v1 documenting the product: [implementation plan](../design/venus-implementation-plan.md#v1-dogfood--document-the-product).
 
@@ -278,6 +279,18 @@ The review **must validate code against the specification**. Ordinary bug-hunt (
 | Should related **docs** ship (wiki / Hugo)? | “Update Confluence later” | Flag: new behavior with no spec/wiki (or Hugo) page to publish |
 
 `implements` (heading → path/symbol at `productSha`) is how the landed feature stays tied to the clause. Drift is a **contradiction for a human** (another implement pass or a spec lease) — not CodeSpeak (update the spec from HEAD) and not Notion (agent types the page).
+
+#### Review process
+
+Every change in the diff implements a sentence already in the spec at `wikiSha`. That sentence is why the change exists. The review checks the code against it. It does not invent the rule from the diff, and it does not accept a change whose only description is the diff.
+
+A function the diff adds or edits names the sentence it implements. Tests that already pass name the cases that sentence covers. The review takes a branch those tests do not take and says whether that branch still follows the sentence.
+
+When the sentence is about a value a caller stores, the review reads the arm where that caller matches on the return. A caller that only forwards the result stays out. The review does not walk every caller of every function.
+
+A change with no sentence in the spec is a finding. The code adds a behavior the spec does not have. The review flags it and does not publish a sentence. A human accepts the spec, or another implement pass changes the code. A bugfix of a sentence already accepted does not move the spec and does not need a new accept.
+
+This is the revalidation. The spec holds the rule. The diff holds the change. The model reads both and says whether the change follows the rule.
 
 **Select CodeGraph CLI, Aider, or both** before that kick. Lean default (**both, split jobs**): [code-bind — select](../design/Agents/code-bind.md#select-codegraph-cli-or-aider-or-both).
 

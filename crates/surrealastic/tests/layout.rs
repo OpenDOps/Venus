@@ -175,6 +175,28 @@ fn layout_tables_read_by_key_range() {
     assert!(source.contains("_layout_commit:{next}..={end}"));
 }
 
+/// review L6: retention's age cutoff is taken on the copy, in the query, not
+/// built from the writer's clock.
+#[test]
+fn age_retention_reads_the_copys_clock() {
+    let writer =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/writer.rs")).unwrap();
+    let aged = writer
+        .split("async fn aged_through(")
+        .nth(1)
+        .expect("aged_through")
+        .split("\n    }\n")
+        .next()
+        .unwrap();
+    assert!(
+        aged.contains("at < time::now()"),
+        "the age cutoff must be the copy's time::now()"
+    );
+    for clock in ["SystemTime", "iso_secs(", "epoch()"] {
+        assert!(!aged.contains(clock), "the age cutoff reads the writer's clock: {clock}");
+    }
+}
+
 /// Snapshot export writes the HTTP body to a temp file as it arrives. Import
 /// sends from that file and deletes it. The dump is never a `String`.
 #[test]

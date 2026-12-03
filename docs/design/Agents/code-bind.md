@@ -85,7 +85,7 @@ implement (Cursor on product repo → branch / PR)
 The runner **kicks** the selected analyzer(s) the same way it kicks CI. Venus does not host Aider’s REPL or CodeGraph MCP as wiki chat. Checkout is the product submodule/remote at the step’s SHAs.
 
 - Review is **read**. It does not `git commit` the product and does not `putHunks` on the wiki.
-- **Validate code against the specification.** Bug-hunt alone is Cursor’s review. “Looks fine” while the plan’s goal is unmet is a fail of this feature.
+- **Validate code against the specification.** Every change implements a sentence already in the spec. That sentence is the purpose of the change. The review checks a branch the passing tests do not take against that sentence, and reads a caller only when the sentence is about the value the caller stores. A change with no sentence is a finding, not a new spec. Process: [review process](../../product/product-plan.md#review-process). Bug-hunt alone is Cursor’s review. “Looks fine” while the plan’s goal is unmet is a fail of this feature.
 - If the analyzer says the code drifted from a bound heading, that is a **contradiction for a human** (spec lease or another implement pass) — not CodeSpeak (silently update the spec from HEAD) and not Notion (agent types the page).
 - v1: always **run** the selected analyzer; a bad review is a **warning** on the step (same softness as two-agent DoD). Later: may fail the step. Do not add a human click that makes the loop longer than Notion + a PR. Merge check stays **spec current or skip**, not “analyzer approved.”
 

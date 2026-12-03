@@ -59,7 +59,7 @@ impl SendError {
 
     fn from_query(msg: impl std::fmt::Display) -> Self {
         let msg = msg.to_string();
-        if resource_message(&msg) {
+        if resource_message(&msg) || transient_message(&msg) {
             Self::Resource(anyhow::anyhow!(msg))
         } else {
             Self::Body(anyhow::anyhow!(msg))
@@ -99,6 +99,27 @@ impl From<surrealdb::Error> for SendError {
             surrealdb::Error::Db(db) => Self::from_query(db),
         }
     }
+}
+
+/// A state of the engine, not of the body, that passes on its own: a
+/// transaction conflict, a cancelled transaction, a server starting or
+/// stopping, a timeout (review M7). Resent like a resource error, so a copy is
+/// not `refused` for it.
+fn transient_message(msg: &str) -> bool {
+    let text = msg.to_ascii_lowercase();
+    [
+        "can be retried",
+        "read or write conflict",
+        "transaction conflict",
+        "cancelled",
+        "canceled",
+        "shutting down",
+        "not ready",
+        "timed out",
+        "exceeded the timeout",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 /// Disk, memory, or transaction size. Only applied to a query/database error.
@@ -1138,6 +1159,28 @@ fn field_i64(text: &str, field: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_transient_engine_error_is_resent_not_refused() {
+        for msg in [
+            "Failed to commit transaction due to a read or write conflict. This transaction can be retried",
+            "The query was not executed due to a cancelled transaction",
+            "The query was not executed because it exceeded the timeout",
+            "The datastore is shutting down",
+        ] {
+            assert!(
+                matches!(SendError::from_query(msg), SendError::Resource(_)),
+                "{msg}"
+            );
+        }
+        for msg in [
+            "Found 500 for field `n`, with record `row:0`, but field must conform to: $value < 100",
+            "Couldn't coerce value for field `n`",
+        ] {
+            assert!(matches!(SendError::from_query(msg), SendError::Body(_)), "{msg}");
+        }
+    }
+
     use super::{fences_from_rows, surreal_display_json, SendError};
 
     #[test]
