@@ -1,5 +1,5 @@
 //! `venus-graph serve` migrates, then holds `writer:{ws}` for each workspace
-//! in `VENUS_GRAPH_WORKSPACES`. Postgres is `DATABASE_URL`.
+//! in `VENUS_GRAPH_WORKSPACES`, and runs the monitor while it holds `monitor`. Postgres is `DATABASE_URL`.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::env;
@@ -22,13 +22,16 @@ async fn main() -> anyhow::Result<()> {
         .filter(|ws| !ws.is_empty())
         .map(str::to_string)
         .collect();
-    let holder = format!("venus-graph-{}", std::process::id());
+    let holder = venus_graph::holder_name(
+        env::var("VENUS_GRAPH_HOLDER").ok().as_deref(),
+        env::var("HOSTNAME").ok().as_deref(),
+    );
     let served = venus_graph::serve(&database_url, &list, &holder, Config::from_env()).await?;
     let held = served.layouts;
     let _router = served.router;
-    if held.iter().all(Option::is_none) {
-        return Ok(());
-    }
+    let _monitor = served.monitor;
+    // A process that holds no writer lease still routes reads and can take
+    // the monitor lease over (step 11), so it keeps running.
     let pool = sqlx::PgPool::connect(&database_url)
         .await
         .context("graph_jobs postgres")?;

@@ -91,6 +91,34 @@ struct Inner {
     /// Each shard set's row and its copies `(node, url)`, loaded at open, so a
     /// read does not query Postgres. Copies move only from step 12 on.
     homes: HashMap<String, (store::SetRow, Vec<(String, String)>)>,
+    /// `repl_node.state` as the monitor last wrote it (step 11). Reloaded on
+    /// `NOTIFY repl_map`. A copy on a `down` node gets no entries and no
+    /// catch-up, even when this process's own probe still reaches it.
+    node_states: tokio::sync::Mutex<HashMap<String, String>>,
+    /// When each node went `down`, from `repl_node.state_at`, for the
+    /// replacement delay (step 12). Postgres's time, not this process's, so a
+    /// writer takeover does not restart the delay (monitor review M4).
+    down_since: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// Since when this process's own probe has reached each node without a
+    /// miss. A node whose row stays `down` while this has run for
+    /// `REPL_DOWN_MS` is treated as up: no monitor is correcting the row
+    /// (monitor review M6).
+    /// Per node: `(first, last)` probe that reached it with no miss between.
+    /// Only a recent `last` counts: a probe that has not run lately says
+    /// nothing about the node now.
+    reach_since: std::sync::Mutex<HashMap<String, (std::time::Instant, std::time::Instant)>>,
+    /// Wakes the probe task for a round now. The node watch only signals: a
+    /// round can run a whole refill, and the watch must stay free to see the
+    /// next `down` (monitor review M3).
+    kick: tokio::sync::Notify,
+    /// Wakes the placement task (step 12): on every node snapshot.
+    place_kick: tokio::sync::Notify,
+    /// Test hooks: a probe round waits at its start while `probe_held` is
+    /// set, standing in for a long refill, and raises `probe_waiting`.
+    #[cfg(feature = "fault")]
+    probe_held: AtomicBool,
+    #[cfg(feature = "fault")]
+    probe_waiting: AtomicBool,
 }
 
 /// Longest wait between recovery attempts of one copy that keeps failing.
@@ -187,12 +215,10 @@ pub async fn is_shard_set(pool: &sqlx::PgPool, set_id: &str) -> anyhow::Result<b
     Ok(shard_index_matches(row_epoch, count, next, epoch, shard))
 }
 
-/// True when `set_id` is some database's commit set (`{db_id}:commit`).
-/// Any other id returns false without reading `layout_db`.
+/// True when `set_id` is some database's commit set: `layout_db.commit_set`.
+/// The id says nothing: Venus names its commit sets `graph:{ws}` (step 13
+/// found `lost` never called because of a name check here).
 pub async fn is_commit_set(pool: &sqlx::PgPool, set_id: &str) -> anyhow::Result<bool> {
-    if !set_id.ends_with(":commit") {
-        return Ok(false);
-    }
     let found: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM layout_db WHERE commit_set = $1 LIMIT 1")
             .bind(set_id)
@@ -384,7 +410,17 @@ impl Layout {
             #[cfg(feature = "fault")]
             tcp_probes: tokio::sync::Mutex::new(HashMap::new()),
             homes,
+            node_states: tokio::sync::Mutex::new(HashMap::new()),
+            down_since: std::sync::Mutex::new(HashMap::new()),
+            reach_since: std::sync::Mutex::new(HashMap::new()),
+            kick: tokio::sync::Notify::new(),
+            place_kick: tokio::sync::Notify::new(),
+            #[cfg(feature = "fault")]
+            probe_held: AtomicBool::new(false),
+            #[cfg(feature = "fault")]
+            probe_waiting: AtomicBool::new(false),
         });
+        inner.reload_nodes().await;
         let fix: Arc<dyn crate::writer::ShardFix> = inner.clone();
         inner.writer.set_shard_fix(Arc::downgrade(&fix));
         drop(fix);
@@ -417,7 +453,10 @@ impl Layout {
             tokio::spawn(async move {
                 let mut verified = std::time::Instant::now();
                 while !stop.load(Ordering::Relaxed) {
-                    tokio::time::sleep(inner.cluster.config().probe).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(inner.cluster.config().probe) => {}
+                        _ = inner.kick.notified() => {}
+                    }
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -431,10 +470,66 @@ impl Layout {
                 }
             })
         };
+        // Position sweep (step 11), on its own task so its reads never hold
+        // up a probe tick (step 11 review, issue 3).
+        let sweep = {
+            let inner = Arc::clone(&inner);
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let every = inner.cluster.config().sweep;
+                if every.is_zero() {
+                    return;
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(every).await;
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(err) = inner.sweep().await {
+                        eprintln!("surrealastic: position sweep: {err:#}");
+                    }
+                }
+            })
+        };
+        // Placement (step 12): on every node snapshot, and on the probe timer
+        // while a node is `down`, so a replacement starts once the delay ends.
+        let place = {
+            let inner = Arc::clone(&inner);
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                if !inner.cluster.config().place {
+                    return;
+                }
+                inner.place_all().await;
+                while !stop.load(Ordering::Relaxed) {
+                    let timed = tokio::select! {
+                        _ = tokio::time::sleep(inner.cluster.config().probe.max(Duration::from_millis(200))) => true,
+                        _ = inner.place_kick.notified() => false,
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let anyone_down = !inner
+                        .down_since
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .is_empty();
+                    if timed && !anyone_down {
+                        continue;
+                    }
+                    inner.place_all().await;
+                }
+            })
+        };
+        let watch = {
+            let inner = Arc::clone(&inner);
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move { watch_nodes(inner, stop).await })
+        };
         Ok(Self {
             inner,
             stop,
-            tasks: vec![pump, probe],
+            tasks: vec![pump, probe, sweep, place, watch],
         })
     }
 
@@ -537,7 +632,8 @@ impl Layout {
         let nodes = self.inner.writer.copy_nodes(set_id).await;
         let mut first = None;
         for node in nodes {
-            let ready = self.inner.probes.lock().await.get(&node).copied() != Some(false);
+            let ready = self.inner.probes.lock().await.get(&node).copied() != Some(false)
+                && !self.inner.node_down(&node).await;
             if !ready {
                 self.inner.mark_down(set_id, &node).await;
                 continue;
@@ -625,6 +721,40 @@ impl Layout {
     #[cfg(feature = "fault")]
     pub async fn lock_apply(&self, shard: i32) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.shard_apply(shard).lock_owned().await
+    }
+
+    /// How long `node` has been `down` as this layout last read it, for the
+    /// replacement delay. `None` when it is not `down`.
+    pub fn down_for(&self, node: &str) -> Option<Duration> {
+        self.inner
+            .down_since
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(node)
+            .map(|at| at.elapsed())
+    }
+
+    /// Store copy positions in `repl_copy` now (the sweep's work).
+    pub async fn sweep_now(&self) -> anyhow::Result<usize> {
+        self.inner.sweep().await
+    }
+
+    /// Test hook: copies the position sweep remembers.
+    #[cfg(feature = "fault")]
+    pub fn swept_copies(&self) -> usize {
+        self.inner.writer.swept_copies()
+    }
+
+    /// Test hook: hold every probe round at its start.
+    #[cfg(feature = "fault")]
+    pub fn hold_probe(&self, held: bool) {
+        self.inner.probe_held.store(held, Ordering::Relaxed);
+    }
+
+    /// Test hook: a probe round is waiting on `hold_probe`.
+    #[cfg(feature = "fault")]
+    pub fn probe_waiting(&self) -> bool {
+        self.inner.probe_waiting.load(Ordering::Relaxed)
     }
 
     /// Test hook: run one probe tick now (nodes concurrently, then each set).
@@ -914,7 +1044,8 @@ impl Inner {
         // A copy the last probe found down leaves the live stream here. A
         // copy that is only behind is caught up by the probe, not by a write.
         for node in self.writer.copy_nodes(set_id).await {
-            let down = self.probes.lock().await.get(&node).copied() == Some(false);
+            let down = self.probes.lock().await.get(&node).copied() == Some(false)
+                || self.node_down(&node).await;
             let lagging = self.writer.copy_state(set_id, &node).await.as_deref() == Some("lagging");
             if down && !lagging {
                 self.mark_down(set_id, &node).await;
@@ -939,6 +1070,15 @@ impl Inner {
             let Ok((node, ready)) = joined else {
                 continue;
             };
+            {
+                let mut reach = self.reach_since.lock().unwrap_or_else(|err| err.into_inner());
+                if ready {
+                    let now = std::time::Instant::now();
+                    reach.entry(node.clone()).or_insert((now, now)).1 = now;
+                } else {
+                    reach.remove(&node);
+                }
+            }
             self.probes.lock().await.insert(node, ready);
         }
     }
@@ -985,7 +1125,7 @@ impl Inner {
         let copies = self.writer.copy_urls(set_id).await;
         for (node, _) in copies {
             let ready = self.probes.lock().await.get(&node).copied() == Some(true);
-            if !ready {
+            if !ready || self.node_down(&node).await {
                 self.mark_down(set_id, &node).await;
                 continue;
             }
@@ -1037,6 +1177,253 @@ impl Inner {
         }
     }
 
+    /// The position sweep, leaving out nodes the monitor calls `down`.
+    async fn sweep(&self) -> anyhow::Result<usize> {
+        let rows: Vec<String> = self
+            .node_states
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, state)| state.as_str() == "down")
+            .map(|(node, _)| node.clone())
+            .collect();
+        let down: std::collections::HashSet<String> = rows
+            .into_iter()
+            .filter(|node| !self.reached_past_down(node))
+            .collect();
+        self.writer.sweep_positions_except(&down).await
+    }
+
+    /// Placement for every set of this layout (step 12).
+    async fn place_all(&self) {
+        for set_id in self.all_sets().await {
+            if let Err(err) = self.place_set(&set_id).await {
+                eprintln!("surrealastic: placement {set_id}: {err:#}");
+            }
+        }
+    }
+
+    /// Keep `set_id`'s copies on its rendezvous homes ([scale.md — replacement
+    /// and join](../../docs/design/SemanticGraph/scale.md#replacement-and-join)).
+    /// The wanted nodes are the homes, plus, for each home `down` past
+    /// `REPL_REALLOCATE_DELAY_MS`, the next ranked node that is not `down` and
+    /// in a zone the wanted nodes do not use. A wanted node without a copy gets
+    /// a `joining` one, filled by catch-up from an in-sync copy (snapshot when
+    /// the log is trimmed). A copy that is not wanted is removed only when
+    /// every wanted node that is not a replaced home holds an `in_sync` copy.
+    async fn place_set(&self, set_id: &str) -> anyhow::Result<()> {
+        let pool = self.cluster.pool();
+        let set = store::load_set(pool, set_id).await?;
+        self.writer.refresh_policy(&set).await;
+        let nodes = store::pool_nodes(pool, &set.pool).await?;
+        let members: Vec<crate::place::Member> = nodes
+            .iter()
+            .map(|node| crate::place::Member {
+                node_id: node.node_id.clone(),
+                zone: node.zone.clone(),
+                weight: node.weight,
+                state: crate::place::NodeState::parse(&node.state),
+            })
+            .collect();
+        let row = |id: &str| nodes.iter().find(|node| node.node_id == id);
+        let delay = self.cluster.config().reallocate_delay.as_secs_f64();
+        let replaced = |id: &str| row(id).is_some_and(|node| node.state == "down" && node.age >= delay);
+        let homes = crate::place::homes(set_id, set.copies.max(0) as u32, &members);
+        let mut wanted = homes.clone();
+        let mut zones: Vec<String> = homes
+            .iter()
+            .filter_map(|home| row(home).map(|node| node.zone.clone()))
+            .collect();
+        for home in &homes {
+            if !replaced(home) {
+                continue;
+            }
+            let next = crate::place::ranking(set_id, &members).into_iter().find(|member| {
+                !wanted.contains(&member.node_id)
+                    && member.state != crate::place::NodeState::Down
+                    && !zones.contains(&member.zone)
+            });
+            if let Some(next) = next {
+                wanted.push(next.node_id.clone());
+                zones.push(next.zone.clone());
+            }
+        }
+        let copies = store::load_copies(pool, set_id).await?;
+        for node in &wanted {
+            if copies.iter().any(|copy| &copy.node_id == node) {
+                continue;
+            }
+            let Some(url) = row(node).map(|node| node.url.clone()) else {
+                continue;
+            };
+            store::add_joining_copy(pool, set_id, node).await?;
+            self.writer.add_copy(set_id, node, &url).await?;
+            eprintln!("surrealastic: placement {set_id}: joining copy on {node}");
+            let _ = self.writer.start_catch_up(set_id, node).await;
+        }
+        // A joining copy whose fill stopped (an error, a restart) is started again.
+        for copy in &copies {
+            if copy.state == "joining"
+                && wanted.contains(&copy.node_id)
+                && !self.writer.is_catching(set_id, &copy.node_id).await
+                && !self.writer.in_backoff(set_id, &copy.node_id).await
+            {
+                let _ = self.writer.start_catch_up(set_id, &copy.node_id).await;
+            }
+        }
+        let ready = wanted.iter().filter(|node| !replaced(node)).all(|node| {
+            copies
+                .iter()
+                .any(|copy| &copy.node_id == node && copy.state == "in_sync")
+        });
+        if !ready {
+            return Ok(());
+        }
+        for copy in &copies {
+            if wanted.contains(&copy.node_id) {
+                continue;
+            }
+            if !store::remove_copy_row(pool, set_id, &copy.node_id).await? {
+                continue;
+            }
+            self.writer.remove_copy(set_id, &copy.node_id).await;
+            eprintln!("surrealastic: placement {set_id}: removed copy on {}", copy.node_id);
+            // The node may be down or removed for good: dropping its database
+            // is best effort.
+            let url = row(&copy.node_id).map(|node| node.url.clone()).unwrap_or(copy.url.clone());
+            let _ = remove_database(&self.cluster, &copy.node_id, &url, &set.namespace, &copy.database).await;
+            for name in built_databases(&self.cluster, &copy.node_id, &url, &set.namespace, &set.database)
+                .await
+                .unwrap_or_default()
+            {
+                let _ = remove_database(&self.cluster, &copy.node_id, &url, &set.namespace, &name).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The monitor wrote `down` for this node.
+    async fn node_down(&self, node: &str) -> bool {
+        if self.node_states.lock().await.get(node).map(String::as_str) != Some("down") {
+            return false;
+        }
+        !self.reached_past_down(node)
+    }
+
+    /// This process's probe has reached `node` for `REPL_DOWN_MS` in a row
+    /// since its row turned `down`. Reach from before the row changed does
+    /// not count: a fresh `down` holds for at least `REPL_DOWN_MS`.
+    fn reached_past_down(&self, node: &str) -> bool {
+        let down = self.cluster.config().down;
+        let Some((reached, last)) = self
+            .reach_since
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(node)
+            .copied()
+        else {
+            return false;
+        };
+        // The last reach must be from the current probe cadence, not from a
+        // round long ago: the node may have stopped answering since.
+        let fresh = (self.cluster.config().probe * 2).max(Duration::from_secs(2));
+        if last.elapsed() > fresh {
+            return false;
+        }
+        let marked = self
+            .down_since
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(node)
+            .copied();
+        let from = marked.map_or(reached, |marked| marked.max(reached));
+        from.elapsed() >= down
+    }
+
+    /// Hand the writer the nodes it must not send to: `down` in the row,
+    /// unless this process has reached the node past `REPL_DOWN_MS` (M6).
+    async fn publish_down(&self) {
+        let rows: Vec<String> = self
+            .node_states
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, state)| state.as_str() == "down")
+            .map(|(node, _)| node.clone())
+            .collect();
+        let down = rows
+            .into_iter()
+            .filter(|node| !self.reached_past_down(node))
+            .collect();
+        self.writer.set_down_nodes(down);
+    }
+
+    /// Every set this layout writes: the commit set, then each shard.
+    async fn all_sets(&self) -> Vec<String> {
+        let db = self.db.lock().await.clone();
+        let mut sets = vec![db.commit_set.clone()];
+        for shard in 0..span(&db) {
+            sets.push(shard_set_id(&db.db_id, db.epoch, shard));
+        }
+        sets
+    }
+
+    /// Read `repl_node` and react to what changed (step 11). `down`: that
+    /// node's copies are `lagging` and leave the live stream, and the
+    /// replacement delay starts. Back to `up`: one probe round now, which
+    /// catches its lagging copies up.
+    async fn reload_nodes(&self) {
+        let Ok(nodes) = store::load_node_ages(self.cluster.pool()).await else {
+            return;
+        };
+        self.apply_nodes(&nodes, std::time::Instant::now()).await;
+    }
+
+    /// React to `repl_node` rows read at `read_at` (see `reload_nodes`).
+    async fn apply_nodes(&self, nodes: &[(String, String, f64)], read_at: std::time::Instant) {
+        let mut went_down = Vec::new();
+        let mut came_back = false;
+        {
+            let mut states = self.node_states.lock().await;
+            let mut since = self.down_since.lock().unwrap_or_else(|err| err.into_inner());
+            for (node, state, age) in nodes {
+                let (node, state) = (node.clone(), state.clone());
+                if state == "down" {
+                    // `state_at` is the time of the change (M4).
+                    let age = Duration::from_secs_f64(age.max(0.0));
+                    since.insert(node.clone(), read_at.checked_sub(age).unwrap_or(read_at));
+                } else {
+                    since.remove(&node);
+                }
+                let before = states.insert(node.clone(), state.clone());
+                if before.as_deref() == Some(state.as_str()) {
+                    continue;
+                }
+                if state == "down" {
+                    went_down.push(node);
+                } else if state == "up" && before.is_some() {
+                    came_back = true;
+                }
+            }
+        }
+        self.publish_down().await;
+        self.place_kick.notify_one();
+        if !went_down.is_empty() {
+            for set_id in self.all_sets().await {
+                let homes = self.writer.copy_nodes(&set_id).await;
+                for node in &went_down {
+                    if homes.contains(node) && self.node_down(node).await {
+                        self.mark_down(&set_id, node).await;
+                    }
+                }
+            }
+        }
+        if came_back {
+            // The probe task runs the round (M3).
+            self.kick.notify_one();
+        }
+    }
+
     async fn mark_down(&self, set_id: &str, node: &str) {
         self.cluster.disconnect(node).await;
         if self.writer.copy_state(set_id, node).await.as_deref() != Some("lagging") {
@@ -1047,7 +1434,18 @@ impl Inner {
     /// One tick: probe each node once, concurrently, then recover each set
     /// from that result with no further network work.
     async fn probe_all(&self) {
+        #[cfg(feature = "fault")]
+        {
+            while self.probe_held.load(Ordering::Relaxed) {
+                self.probe_waiting.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            self.probe_waiting.store(false, Ordering::Relaxed);
+        }
         self.probe_urls(self.all_copy_urls().await).await;
+        // A node this probe has reached past `REPL_DOWN_MS` leaves the
+        // writer's `down` set even if its row still says `down` (M6).
+        self.publish_down().await;
         let db = self.db.lock().await.clone();
         self.probe_set(&db.commit_set).await;
         for shard in 0..span(&db) {
@@ -1064,11 +1462,13 @@ impl Inner {
     ) -> Result<String, String> {
         let db = self.db.lock().await.clone();
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
-        // Homes come from memory, loaded at open. A read does not touch Postgres
-        // or open a TCP probe.
-        let Some((set, homes)) = self.homes.get(&set_id) else {
+        // The set row comes from memory, loaded at open, and the copies from
+        // the writer's memory, which placement updates (step 12). A read does
+        // not touch Postgres or open a TCP probe.
+        let Some((set, _)) = self.homes.get(&set_id) else {
             return Err(format!("unknown set {set_id}"));
         };
+        let homes = self.writer.copy_urls(&set_id).await;
         let script = match min_commit {
             Some(min) => format!(
                 "LET $n = (SELECT VALUE commit FROM _layout:cursor)[0] ?? 0; IF type::int($n) < {min} {{ THROW \"behind\"; }}; {query}"
@@ -1079,7 +1479,7 @@ impl Inner {
         // No in-sync copy reads as `behind`; an in-sync copy that does not
         // answer within the shard timeout reads as `timeout` and fails over.
         let mut why = "behind".to_string();
-        for (node, url) in homes {
+        for (node, url) in &homes {
             if self.writer.copy_state(&set_id, node).await.as_deref() != Some("in_sync") {
                 continue;
             }
@@ -2820,6 +3220,23 @@ async fn drop_old_epochs(cluster: &Cluster, row: &LayoutRow) {
             if removed {
                 let _ = store::drop_copy_row(cluster.pool(), &set_id, &copy.node_id).await;
             }
+        }
+    }
+}
+
+/// Follow the cluster's node snapshots: one `LISTEN repl_map` and one
+/// `repl_node` read per change for the whole process, not per layout
+/// (monitor review M2). The snapshot is also reloaded every
+/// `REPL_MAP_RELOAD_MS`, in case a notice is missed.
+async fn watch_nodes(inner: Arc<Inner>, stop: Arc<AtomicBool>) {
+    let mut snaps = inner.cluster.node_snapshots();
+    while !stop.load(Ordering::Relaxed) {
+        let snap = snaps.borrow_and_update().clone();
+        if !snap.rows.is_empty() {
+            inner.apply_nodes(&snap.rows, snap.at).await;
+        }
+        if snaps.changed().await.is_err() {
+            break;
         }
     }
 }

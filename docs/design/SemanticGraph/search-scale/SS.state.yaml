@@ -137,21 +137,87 @@ steps:
     state: done
     breakpoint: human
     pr: null
-  step-monitor: # 11
+  step-monitor: # 11 — done 2026-12-03
     n: 11
-    state: pending
+    state: done
     breakpoint: human
     pr: null
-  step-third-node: # 12
+    dodResults:
+      - name: Monitor
+        status: pass
+        evidence: "2026-12-03 cargo test -p venus-graph --test monitor (monitor_live, 53 s) — :28732 stopped: suspect after 3 missed probes, down after REPL_DOWN_MS, its copies lagging, replacement delay started; started: up, copies in_sync."
+      - name: Suspect
+        status: pass
+        evidence: "2026-12-03 cargo test -p venus-graph --test monitor (monitor_live, 53 s) — :28732 paused 5 s: suspect, never down; a search while suspect has no partial; repl_copy homes unchanged."
+      - name: One monitor
+        status: pass
+        evidence: "2026-12-03 cargo test -p venus-graph --test monitor (monitor_live, 53 s) — a second Monitor does not hold or probe while the first holds `monitor`; the first dropped, the second holds within one lease plus two probes and keeps probing."
+      - name: Down skips
+        status: pass
+        evidence: "2026-12-03 cargo test -p venus-graph --test monitor (monitor_live, 53 s) — :28732 written down while it still answers: its shard copies go lagging, two writes ack, its _repl:state positions do not move over four probe ticks; back to up, they catch up to in_sync."
+      - name: Sweep
+        status: pass
+        evidence: "2026-12-03 cargo test -p venus-graph --test monitor (monitor_live, 53 s) — repl_copy.applied_lsn reset to 0 is restored from the copy's own _repl:state within three REPL_SWEEP_MS."
+      - name: Health
+        status: pass
+        evidence: "2026-12-03 cargo test -p venus-graph --test monitor (monitor_live, 53 s) — search green with all up, yellow with :28732 down, red with both search nodes down while graph stays green, green after restart (Cluster::pool_health)."
+  step-third-node: # 12 — done 2026-12-04
     n: 12
-    state: pending
+    state: done
     breakpoint: human
     pr: null
-  step-graph-copies: # 13
+    dodResults:
+      - name: Third node
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — :28733 healthy; join_node gives id 3 from repl_node_seq (1 and 2 taken); replica_count 1, shard_count 2; each shard database placed on node 3 has heading_text and mention_text and no links_to."
+      - name: Join moves few
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — each shard's copies equal its rendezvous homes over three nodes; only copies on node 3 are new (at most one per shard), copies that stayed keep their database; the commit set did not move."
+      - name: Restart in delay
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — the busiest node stopped until down, started inside the delay: no copy row added; copies back in_sync on the same homes."
+      - name: Re-replicate
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — the busiest node stopped past the delay: both shards have in_sync copies on the other two nodes; search health green; search answers with no partial."
+      - name: Back home
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — the node started: its copies catch up, replacements removed, homes match rendezvous."
+      - name: Remove dead node
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — node stopped past the delay, replacements in_sync, remove_node: its copies dropped, every remaining copy was already there on the same database; state removed."
+      - name: No id reuse
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — add_node with the removed id is refused; the machine, wiped, joins as a new sequence id (4) and takes its homes."
+      - name: Draining
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — drain_node: every shard keeps at least two in_sync copies at every sample; the node ends with no copies and the monitor marks it removed; homes match rendezvous."
+      - name: No rehash
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test third_node (third_node_live, 34 s; REPL_REALLOCATE_DELAY_MS 6 s, REPL_DOWN_MS 3 s) — shard_count still 2; each fixture doc is found by a named read on hkey % 2."
+  step-graph-copies: # 13 — done 2026-12-04
     n: 13
-    state: pending
+    state: done
     breakpoint: human
     pr: null
+    dodResults:
+      - name: Majority ack
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test graph_copies --features fault (graph_copies_live, ~38 s, 3 of 3 runs) — :28735 stopped: an entry acks on :28730 and :28734, graph yellow; :28734 stopped too: the write is still waiting after 3 s, a read of the commit set answers, graph red; :28734 back: the waiting write returns; :28735 back: all in_sync, green."
+      - name: No lost ack
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test graph_copies --features fault (graph_copies_live, ~38 s, 3 of 3 runs) — an entry acked with :28735 stopped, :28734's database removed, takeover under a new holder: the entry's tag is at that lsn on all three copies once :28734 is rebuilt."
+      - name: Divergent
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test graph_copies --features fault (graph_copies_live, ~38 s, 3 of 3 runs) — an entry committed on :28735 only (DropConnection on the other two), old writer dropped, :28735 paused, takeover on :28730 and :28734 keeps the head and writes the same lsn under the new fence; :28735 resumed: catch-up finds its tip divergent (common 7), lost receives exactly that job, the reference log does not hold it, the job is re-run once, :28735 reaches the reference's (applied_lsn, applied_fence)."
+      - name: Short of ack
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test graph_copies --features fault (graph_copies_live, ~38 s, 3 of 3 runs) — :28735 stopped, :28734 refuses the body (RejectEntry): the call returns Ok at head + 1, :28730 keeps the entry, :28734 is rebuilt from it with the same tag at that lsn, lost not called."
+      - name: Quorum wait
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test graph_copies --features fault (graph_copies_live, ~38 s, 3 of 3 runs) — :28734 ahead of :28730 (an entry acked on :28734 and :28735), :28734 and :28735 stopped: a new writer's open is still waiting after 5 s; :28734 started: the open returns, :28730 is filled to :28734's lsn, the next entry is that lsn + 1."
+      - name: Fresh read
+        status: pass
+        evidence: "2026-12-04 cargo test -p venus-graph --test graph_copies --features fault (graph_copies_live, ~38 s, 3 of 3 runs) — :28735 holds every send (HoldSend), one entry written: 40 reads of the commit set with min_lsn of that entry all answer at or above it."
   step-backup: # 14
     n: 14
     state: pending

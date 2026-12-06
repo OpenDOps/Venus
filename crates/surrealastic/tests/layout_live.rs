@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use surrealastic::{
     built_databases, log_ids, raw, remove_database, shard_set_id, Body, BoxFut, Cluster, Config, Fault, Health,
-    Item, Layout, LayoutRow, Owner, SetRow,
+    Item, Layout, LayoutRow, Monitor, Owner, SetRow,
 };
 use tokio::task::JoinHandle;
 
@@ -319,6 +319,8 @@ fn port_ready(port: u16) -> bool {
 
 fn config() -> Config {
     let mut config = Config::from_env();
+    // Copies here are placed by hand; rendezvous placement (step 12) would move them.
+    config.place = false;
     config.lease = Duration::from_secs(120);
     config.renew = Duration::from_secs(30);
     config.retain_log = false;
@@ -3968,6 +3970,476 @@ async fn queued_delete_survives_restart() {
     })
     .await;
     assert_eq!(logs(&cluster, "g8000", &scratch.commit_db).await, before);
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// Step 11 review, issue 1: maintenance reads on :28731 are slow (each one
+/// outlives its bound), as during a long refill. The monitor reads
+/// `_repl:state` on a socket of its own, so its probes keep answering and
+/// :28731 stays `up`.
+#[tokio::test]
+async fn the_monitor_probe_keeps_its_own_socket() {
+    let _guard = gate().await;
+    let mut fast = config();
+    fast.probe = Duration::from_millis(200);
+    fast.down = Duration::from_secs(3);
+    fast.lease = Duration::from_secs(10);
+    fast.renew = Duration::from_secs(3);
+    let cluster = Cluster::connect(&world().pg, fast).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    cluster.slow_maintenance("n28731", Some(Duration::from_secs(2)));
+    let monitor = Monitor::start(cluster.clone(), "monitor-own-socket")
+        .await
+        .expect("monitor");
+    until("monitor holds the lease", || async { monitor.holds() }).await;
+    let probes = monitor.probes();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(monitor.probes() >= probes + 5, "the monitor stopped probing");
+    let nodes = cluster.nodes().await.unwrap();
+    let state = nodes
+        .iter()
+        .find(|(node, _, _)| node == "n28731")
+        .map(|(_, _, state)| state.clone());
+    cluster.slow_maintenance("n28731", None);
+    monitor.shutdown().await;
+    assert_eq!(
+        state.as_deref(),
+        Some("up"),
+        "slow maintenance reads made the monitor miss a healthy node"
+    );
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// Step 11 review, issue 3: the position sweep reads every copy at once, so
+/// two slow copies on :28731 cost one read bound, not two. Once :28731 is
+/// `down` the sweep does not read there at all.
+#[tokio::test]
+async fn the_sweep_reads_at_once_and_skips_down_nodes() {
+    let _guard = gate().await;
+    let mut quiet = config();
+    quiet.probe = Duration::from_secs(3600);
+    quiet.sweep = Duration::ZERO;
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    for key in 0..4_i64 {
+        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+    }
+    // The first sweep reads every copy; the slow ones come after it.
+    layout.sweep_now().await.unwrap();
+    cluster.slow_maintenance("n28731", Some(Duration::from_secs(2)));
+    let at = Instant::now();
+    layout.sweep_now().await.unwrap();
+    let parallel = at.elapsed();
+    assert!(
+        parallel < Duration::from_millis(750),
+        "two slow copies were read one after the other ({parallel:?})"
+    );
+    cluster
+        .upsert_node("n28731", "search", node_url("n28731"), "z1", 1, "down")
+        .await
+        .unwrap();
+    until("the layout saw :28731 down", || async {
+        layout.down_for("n28731").is_some()
+    })
+    .await;
+    let at = Instant::now();
+    layout.sweep_now().await.unwrap();
+    let skipped = at.elapsed();
+    assert!(
+        skipped < Duration::from_millis(300),
+        "the sweep read copies on a down node ({skipped:?})"
+    );
+    cluster.slow_maintenance("n28731", None);
+    cluster
+        .upsert_node("n28731", "search", node_url("n28731"), "z1", 1, "up")
+        .await
+        .unwrap();
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+fn copy_state_of(copies: &[surrealastic::CopyRow], node: &str) -> String {
+    copies
+        .iter()
+        .find(|copy| copy.node_id == node)
+        .map(|copy| copy.state.clone())
+        .unwrap_or_default()
+}
+
+async fn shard_position(cluster: &Cluster, node: &str, database: &str) -> i64 {
+    let text = q(cluster, node, database, "SELECT VALUE applied_lsn FROM _repl:state;").await;
+    text.trim_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(0)
+}
+
+/// Monitor review M5: :28732's copy is being caught up when the monitor marks
+/// :28732 `down`. The job stops at its next batch, the copy stays `lagging`
+/// below the head, and it is not sent the entries written after. Back `up`,
+/// it catches up to the head.
+#[tokio::test]
+async fn a_catch_up_stops_when_its_node_goes_down() {
+    let _guard = gate().await;
+    let mut quiet = config();
+    quiet.probe = Duration::from_secs(3600);
+    quiet.catchup_batch = 1;
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let layout = Arc::new(layout);
+    let shard = &scratch.shards[0];
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    cluster.set_fault(&shard.set_id, "n28732", Some(Fault::DropConnection));
+    for key in 1..5_i64 {
+        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+    }
+    until(":28732 lagging", || async {
+        copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "lagging"
+    })
+    .await;
+    let start = shard_position(&cluster, "n28732", &shard.database).await;
+    let head = shard_position(&cluster, "n28731", &shard.database).await;
+    assert!(start + 2 < head, "not far enough behind: {start} of {head}");
+    cluster.set_fault(&shard.set_id, "n28732", Some(Fault::HoldSend));
+    let job = tokio::spawn({
+        let layout = Arc::clone(&layout);
+        let set_id = shard.set_id.clone();
+        async move { layout.catch_up(&set_id).await }
+    });
+    until("the catch-up send is held", || async {
+        cluster.hold_sends(&shard.set_id, "n28732") > 0
+    })
+    .await;
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "down")
+        .await
+        .unwrap();
+    until("the layout saw :28732 down", || async {
+        layout.down_for("n28732").is_some()
+    })
+    .await;
+    layout.write(Body::new(), vec![row_item(9, "b")]).await.unwrap();
+    cluster.set_fault(&shard.set_id, "n28732", None);
+    let _ = tokio::time::timeout(Duration::from_secs(10), job).await.expect("job ended");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let reached = shard_position(&cluster, "n28732", &shard.database).await;
+    let head = shard_position(&cluster, "n28731", &shard.database).await;
+    assert!(
+        reached <= start + 1,
+        "the catch-up kept going after :28732 went down: {start} -> {reached} of {head}"
+    );
+    assert_eq!(
+        copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732"),
+        "lagging",
+        "a copy on a down node was set in_sync"
+    );
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
+        .await
+        .unwrap();
+    until(":28732 caught up", || async {
+        layout.catch_up(&shard.set_id).await.is_ok()
+            && copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "in_sync"
+    })
+    .await;
+    assert_eq!(
+        shard_position(&cluster, "n28732", &shard.database).await,
+        shard_position(&cluster, "n28731", &shard.database).await
+    );
+    finish(&cluster, &scratch).await;
+}
+
+/// Monitor review M6: :28732's row says `down`, no monitor runs to correct it,
+/// and this process's own probe keeps reaching :28732. After `REPL_DOWN_MS` of
+/// that since the row changed, the layout treats it as up and catches its copy
+/// up, while the row still says `down`. Reach from before the change does not
+/// count.
+#[tokio::test]
+async fn a_stale_down_row_gives_way_to_the_layout_probe() {
+    let _guard = gate().await;
+    let mut fast = config();
+    fast.probe = Duration::from_millis(200);
+    fast.down = Duration::from_secs(2);
+    fast.sweep = Duration::ZERO;
+    let cluster = Cluster::connect(&world().pg, fast).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let shard = &scratch.shards[0];
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    // The probe has reached :28732 for longer than `REPL_DOWN_MS` before the
+    // row changes. That reach does not count: the new `down` still holds.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "down")
+        .await
+        .unwrap();
+    until(":28732 lagging", || async {
+        copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "lagging"
+    })
+    .await;
+    let marked = Instant::now();
+    layout.write(Body::new(), vec![row_item(1, "a")]).await.unwrap();
+    until(":28732 back in sync", || async {
+        copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "in_sync"
+    })
+    .await;
+    assert!(
+        marked.elapsed() >= Duration::from_millis(1500),
+        "the down row was ignored at once ({:?})",
+        marked.elapsed()
+    );
+    let row = cluster
+        .nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(node, _, _)| node == "n28732")
+        .map(|(_, _, state)| state);
+    assert_eq!(row.as_deref(), Some("down"), "something rewrote the row");
+    assert_eq!(
+        shard_position(&cluster, "n28732", &shard.database).await,
+        shard_position(&cluster, "n28731", &shard.database).await
+    );
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
+        .await
+        .unwrap();
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// Monitor review M4: the replacement delay counts from `repl_node.state_at`,
+/// so a layout opened after the node went down sees the whole time down.
+#[tokio::test]
+async fn the_down_time_comes_from_state_at() {
+    let _guard = gate().await;
+    let mut quiet = config();
+    quiet.probe = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    drop(layout);
+    let pool = sqlx::PgPool::connect(&world().pg).await.expect("pool");
+    sqlx::query(
+        "UPDATE repl_node SET state = 'down', state_at = now() - interval '45 seconds'
+          WHERE node_id = 'n28732'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let reopened = Layout::open(cluster.clone(), &scratch.db_id, "holder", None)
+        .await
+        .expect("reopen");
+    let down = reopened.down_for("n28732").expect("down at open");
+    assert!(
+        down >= Duration::from_secs(44),
+        "the delay restarted with the new writer ({down:?})"
+    );
+    sqlx::query("UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id = 'n28732'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    until("the layout saw :28732 up", || async {
+        reopened.down_for("n28732").is_none()
+    })
+    .await;
+    drop(reopened);
+    finish(&cluster, &scratch).await;
+}
+
+/// Monitor review M3: a probe round is stuck (held, as in a long refill).
+/// :28732 comes back `up`, which wakes the probe task, and the round it runs
+/// waits on the hold. The node watch did not run that round itself, so when
+/// :28732 goes `down` right after, its copy is marked `lagging` at once.
+#[tokio::test]
+async fn a_held_probe_round_does_not_delay_a_down() {
+    let _guard = gate().await;
+    let mut quiet = config();
+    quiet.probe = Duration::from_secs(3600);
+    quiet.sweep = Duration::ZERO;
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let shard = &scratch.shards[0];
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "suspect")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    layout.hold_probe(true);
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
+        .await
+        .unwrap();
+    until("the up woke the probe task", || async { layout.probe_waiting() }).await;
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "down")
+        .await
+        .unwrap();
+    let marked = Instant::now();
+    until(":28732 lagging while the round is held", || async {
+        copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "lagging"
+    })
+    .await;
+    assert!(
+        marked.elapsed() < Duration::from_secs(2),
+        "the down waited ({:?})",
+        marked.elapsed()
+    );
+    assert!(layout.probe_waiting(), "the held round ended early");
+    layout.hold_probe(false);
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
+        .await
+        .unwrap();
+    until(":28732 in sync", || async {
+        copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "in_sync"
+    })
+    .await;
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// Monitor review M2: two layouts and a router on one cluster share one
+/// `LISTEN repl_map`, and one notice costs one `repl_node` read, not one per
+/// layout. Both layouts still see the change.
+#[tokio::test]
+async fn layouts_share_one_listener() {
+    let _guard = gate().await;
+    let mut quiet = config();
+    quiet.probe = Duration::from_secs(3600);
+    quiet.sweep = Duration::ZERO;
+    quiet.map_reload = Duration::from_secs(3600);
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (first, one) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let (second, two) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let router = surrealastic::Router::start(cluster.clone()).await.expect("router");
+    until("the listener is up", || async { cluster.map_listens() >= 1 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cluster.map_listens(), 1, "more than one listener");
+    let loads = cluster.node_loads();
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "down")
+        .await
+        .unwrap();
+    until("both layouts saw :28732 down", || async {
+        first.down_for("n28732").is_some() && second.down_for("n28732").is_some()
+    })
+    .await;
+    // The down makes each layout write its copy `lagging`, which sends more
+    // notices. Each notice is one read for the whole process.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let notices_read = cluster.node_loads() - loads;
+    assert!(
+        notices_read <= 3,
+        "{notices_read} node reads for one down and two copy writes"
+    );
+    assert_eq!(cluster.map_listens(), 1, "a layout opened its own listener");
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
+        .await
+        .unwrap();
+    until("both layouts saw :28732 up", || async {
+        first.down_for("n28732").is_none() && second.down_for("n28732").is_none()
+    })
+    .await;
+    drop(router);
+    finish(&cluster, &one).await;
+    finish(&cluster, &two).await;
+    drop(first);
+    drop(second);
+}
+
+/// Monitor review L2: the position sweep remembers only the copies it just
+/// swept. A copy it skips (its node is `down`) is dropped, and comes back on
+/// the next sweep that reads it.
+#[tokio::test]
+async fn the_sweep_forgets_copies_it_no_longer_sweeps() {
+    let _guard = gate().await;
+    let mut quiet = config();
+    quiet.probe = Duration::from_secs(3600);
+    quiet.sweep = Duration::ZERO;
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout.sweep_now().await.unwrap();
+    // The commit set on g8000, and the shard on both search nodes.
+    assert_eq!(layout.swept_copies(), 3);
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "down")
+        .await
+        .unwrap();
+    until("the layout saw :28732 down", || async {
+        layout.down_for("n28732").is_some()
+    })
+    .await;
+    layout.sweep_now().await.unwrap();
+    assert_eq!(layout.swept_copies(), 2, "a skipped copy stayed in the sweep");
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
+        .await
+        .unwrap();
+    until("the layout saw :28732 up", || async {
+        layout.down_for("n28732").is_none()
+    })
+    .await;
+    layout.sweep_now().await.unwrap();
+    assert_eq!(layout.swept_copies(), 3);
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// Monitor review T3: a copy written since the last sweep stores the position
+/// its write replies gave, without a read. Maintenance reads on :28731 time
+/// out here, so only that branch can move its stored position to the head.
+#[tokio::test]
+async fn the_sweep_stores_a_written_copy_without_reading_it() {
+    let _guard = gate().await;
+    let mut quiet = config();
+    quiet.probe = Duration::from_secs(3600);
+    quiet.sweep = Duration::ZERO;
+    let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let shard = &scratch.shards[0];
+    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout.sweep_now().await.unwrap();
+    let stored = |cluster: Cluster, set_id: String| async move {
+        cluster
+            .copies(&set_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|copy| copy.node_id == "n28731")
+            .map(|copy| copy.applied_lsn)
+            .unwrap()
+    };
+    let before = stored(cluster.clone(), shard.set_id.clone()).await;
+    assert_eq!(before, shard_position(&cluster, "n28731", &shard.database).await);
+    cluster.slow_maintenance("n28731", Some(Duration::from_secs(2)));
+    for key in 1..4_i64 {
+        layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap();
+    }
+    // A write returns once one copy acks, so this copy's last reply can land
+    // just after a sweep; the next sweep stores it. Every sweep here reads
+    // nothing on :28731 (each read outlives its bound).
+    let head = shard_position(&cluster, "n28732", &shard.database).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut after = before;
+    while after != head {
+        assert!(
+            Instant::now() < deadline,
+            "the written copy was not stored ({before} -> {after}, head {head})"
+        );
+        layout.sweep_now().await.unwrap();
+        after = stored(cluster.clone(), shard.set_id.clone()).await;
+    }
+    cluster.slow_maintenance("n28731", None);
+    assert_eq!(after, shard_position(&cluster, "n28731", &shard.database).await);
     finish(&cluster, &scratch).await;
     drop(layout);
 }

@@ -492,6 +492,9 @@ struct CatchUp {
     reads: Arc<Mutex<HashMap<String, Vec<(i64, i64)>>>>,
     rejected: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
+    /// The writer's `down` nodes. The job stops at its next batch once its
+    /// node is in it.
+    down: Arc<std::sync::Mutex<HashSet<String>>>,
     reply: oneshot::Sender<anyhow::Result<i64>>,
 }
 
@@ -571,6 +574,11 @@ struct Mover {
     /// (review M5, D9).
     pins: Pins,
     next_pin: Arc<AtomicU64>,
+    /// Nodes the monitor calls `down`, set by the layout from `repl_node`
+    /// (step 11). Their copies get no live entry, a running catch-up job
+    /// stops at its next batch, and a job that ends is not `in_sync`
+    /// (monitor review M5).
+    down: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 type Pins = Arc<std::sync::Mutex<HashMap<String, Vec<(u64, i64, Instant)>>>>;
@@ -630,6 +638,10 @@ pub struct Writer {
     /// Commit sets this writer claimed while every copy it read was empty: the
     /// commit history restarted from lsn 0 (review H7).
     restarted: std::sync::Mutex<HashSet<String>>,
+    /// Each copy's in-memory position at the last position sweep, keyed by
+    /// `(set, node)`. A copy whose position moved since was written; any other
+    /// copy is read (step 11).
+    swept: std::sync::Mutex<HashMap<(String, String), i64>>,
     /// Occupied-gate waits that actually slept on `Notify`. Fault tests prove
     /// waiters are not polling every 20 ms.
     #[cfg(feature = "fault")]
@@ -727,6 +739,7 @@ impl Writer {
             pending_repairs: Arc::new(std::sync::Mutex::new(Vec::new())),
             pins: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_pin: Arc::new(AtomicU64::new(1)),
+            down: Arc::new(std::sync::Mutex::new(HashSet::new())),
         };
         let writer = Self {
             cluster,
@@ -742,6 +755,7 @@ impl Writer {
             owner,
             mover,
             restarted: std::sync::Mutex::new(HashSet::new()),
+            swept: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "fault")]
             gate_waits: Arc::new(AtomicU64::new(0)),
         };
@@ -1902,10 +1916,26 @@ impl Writer {
         set: &SetRow,
         copies: &[store::CopyRow],
     ) -> anyhow::Result<(Vec<Seen>, HashSet<String>)> {
-        let live: Vec<&store::CopyRow> = copies
+        // `ack` > 1: the read must overlap every acked entry, so it needs
+        // `copies − ack + 1` answers out of the set's configured copies, not out
+        // of the copies on live nodes. With fewer live nodes than that, the
+        // `down` ones are read too: the claim waits for a majority instead of
+        // choosing a reference without one (step 13).
+        let majority = if set.ack > 1 {
+            read_set_need(set.ack, usize::try_from(set.copies).unwrap_or(1).max(1))
+        } else {
+            0
+        };
+        let mut live: Vec<&store::CopyRow> = copies
             .iter()
             .filter(|copy| node_live(&copy.node_state))
             .collect();
+        if set.ack > 1 && live.len() < majority {
+            live = copies
+                .iter()
+                .filter(|copy| copy.node_state != "removed")
+                .collect();
+        }
         if live.is_empty() {
             return Ok((Vec::new(), HashSet::new()));
         }
@@ -1990,7 +2020,7 @@ impl Writer {
                 0
             };
             let need = if set.ack > 1 {
-                read_set_need(set.ack, live.len())
+                majority
             } else {
                 live.len().saturating_sub(unreachable)
             };
@@ -2177,7 +2207,10 @@ impl Writer {
             return false;
         };
         set.copies.iter().any(|(other, copy)| {
-            other.as_str() != node && !copy.catching && !refused_or_failed(&copy.state)
+            other.as_str() != node
+                && !copy.catching
+                && !refused_or_failed(&copy.state)
+                && copy.state != "joining"
         })
     }
 
@@ -2194,6 +2227,202 @@ impl Writer {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Position sweep (step 11): store each copy's `applied_lsn` in
+    /// `repl_copy` when it changed. A copy written since the last sweep stores
+    /// the position its replies gave. A copy that was not is read from its own
+    /// `_repl:state`; one that does not answer is left. Returns the rows written.
+    pub async fn sweep_positions(&self) -> anyhow::Result<usize> {
+        self.sweep_positions_except(&HashSet::new()).await
+    }
+
+    /// The sweep, leaving out copies on `skip` nodes (the monitor's `down`
+    /// nodes: a read there only waits out its bound). Every read runs at
+    /// once, so one silent copy costs one read bound, not one per copy (step
+    /// 11 review, issue 3).
+    pub(crate) async fn sweep_positions_except(&self, skip: &HashSet<String>) -> anyhow::Result<usize> {
+        struct Spot {
+            set_id: String,
+            node: String,
+            url: String,
+            namespace: String,
+            database: String,
+            applied: i64,
+            written: bool,
+        }
+        let spots: Vec<Spot> = {
+            let sets = self.sets.lock().await;
+            let mut swept = self.swept.lock().unwrap_or_else(|err| err.into_inner());
+            // Only this sweep's copies are kept: a set this writer no longer
+            // holds (an old epoch) or a copy that moved does not stay (L2). A
+            // skipped copy is read, not trusted, when its node returns.
+            let last = std::mem::take(&mut *swept);
+            let mut spots = Vec::new();
+            for (set_id, set) in sets.iter() {
+                for (node, copy) in &set.copies {
+                    if skip.contains(node) {
+                        continue;
+                    }
+                    let key = (set_id.clone(), node.clone());
+                    let before = last.get(&key).copied();
+                    swept.insert(key, copy.applied);
+                    spots.push(Spot {
+                        set_id: set_id.clone(),
+                        node: node.clone(),
+                        url: copy.url.clone(),
+                        namespace: set.row.namespace.clone(),
+                        database: copy.db(),
+                        applied: copy.applied,
+                        written: before.is_some_and(|seen| seen != copy.applied),
+                    });
+                }
+            }
+            spots
+        };
+        let reads = spots.iter().map(|spot| async move {
+            if spot.written {
+                return Some(spot.applied);
+            }
+            self.cluster
+                .maint_json(
+                    &spot.node,
+                    &spot.url,
+                    &spot.namespace,
+                    &spot.database,
+                    "SELECT VALUE applied_lsn FROM _repl:state;",
+                )
+                .await
+                .ok()
+                .map(|value| first_lsn(&value).unwrap_or(0))
+        });
+        let positions = futures_util::future::join_all(reads).await;
+        let mut stored: HashMap<String, HashMap<String, i64>> = HashMap::new();
+        let mut written = 0;
+        for (spot, position) in spots.iter().zip(positions) {
+            let Some(position) = position else {
+                continue;
+            };
+            if self.stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            if !stored.contains_key(&spot.set_id) {
+                let rows = store::load_copies(self.cluster.pool(), &spot.set_id)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.node_id, row.applied_lsn))
+                    .collect();
+                stored.insert(spot.set_id.clone(), rows);
+            }
+            if stored[&spot.set_id].get(&spot.node) == Some(&position) {
+                continue;
+            }
+            if store::set_copy_position(
+                self.cluster.pool(),
+                &spot.set_id,
+                &spot.node,
+                position,
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await?
+            {
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Test hook: copies the position sweep remembers.
+    #[cfg(feature = "fault")]
+    pub fn swept_copies(&self) -> usize {
+        self.swept.lock().unwrap_or_else(|err| err.into_inner()).len()
+    }
+
+    /// Place a new copy of `set_id` on `node` (step 12). Its `repl_copy` row is
+    /// already `joining`. It gets a lane and stays out of the live stream
+    /// until a catch-up (snapshot or replay from an in-sync copy) brings it to
+    /// the head; `finish` then makes it `in_sync`.
+    pub(crate) async fn add_copy(&self, set_id: &str, node: &str, url: &str) -> anyhow::Result<()> {
+        let mut sets = self.sets.lock().await;
+        let set = sets.get_mut(set_id).context("set is not on this writer")?;
+        if set.copies.contains_key(node) {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let peak = Arc::new(AtomicU32::new(0));
+        let database = Arc::new(std::sync::Mutex::new(set.row.database.clone()));
+        spawn_lane(
+            self.cluster.clone(),
+            set.row.namespace.clone(),
+            Arc::clone(&database),
+            node.to_string(),
+            url.to_string(),
+            copy_slot(set_id, node),
+            rx,
+            Arc::clone(&self.sends),
+            Arc::new(AtomicU32::new(0)),
+            Arc::clone(&peak),
+            Arc::clone(&self.mover.applied),
+        );
+        set.copies.insert(
+            node.to_string(),
+            CopyRt {
+                url: url.to_string(),
+                database,
+                applied: 0,
+                state: "joining".to_string(),
+                catching: false,
+                behind_since: None,
+                tx,
+                peak,
+                common: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Take a set's `copies` and `ack` from `repl_set` as it is now. Placement
+    /// calls this each pass: a graph set raised from 1 copy to 3 must ack on 2
+    /// from the next write, not keep the `ack` it had at claim (step 13).
+    pub(crate) async fn refresh_policy(&self, row: &SetRow) {
+        let mut sets = self.sets.lock().await;
+        if let Some(set) = sets.get_mut(&row.set_id) {
+            if set.row.copies != row.copies || set.row.ack != row.ack {
+                eprintln!(
+                    "surrealastic: {}: copies {} -> {}, ack {} -> {}",
+                    row.set_id, set.row.copies, row.copies, set.row.ack, row.ack
+                );
+                set.row.copies = row.copies;
+                set.row.ack = row.ack;
+            }
+        }
+    }
+
+    /// Forget a copy that placement removed (step 12). Its lane ends when the
+    /// sender drops. The caller removes the row and the database.
+    pub(crate) async fn remove_copy(&self, set_id: &str, node: &str) {
+        let mut sets = self.sets.lock().await;
+        if let Some(set) = sets.get_mut(set_id) {
+            set.copies.remove(node);
+            set.unseen.remove(node);
+        }
+        drop(sets);
+        self.mover
+            .backoff
+            .lock()
+            .await
+            .remove(&(set_id.to_string(), node.to_string()));
+    }
+
+    /// Nodes the monitor calls `down` now. Replaces the previous set.
+    pub(crate) fn set_down_nodes(&self, nodes: HashSet<String>) {
+        *self
+            .mover
+            .down
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = nodes;
     }
 
     pub async fn force_lagging(&self, set_id: &str, node: &str) -> anyhow::Result<()> {
@@ -2698,7 +2927,18 @@ impl Writer {
             let lag_for = self.cluster.config().lag;
             let mut targets = Vec::new();
             let mut lags = Vec::new();
+            let down = self
+                .mover
+                .down
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
             for (node, copy) in set.copies.iter_mut() {
+                if down.contains(node) {
+                    // The monitor calls this node `down`: nothing is sent
+                    // there, even behind a running catch-up (review M5).
+                    continue;
+                }
                 if copy.catching {
                     // Behind on purpose: its catch-up is ahead of this entry
                     // on the lane. The lag limit does not apply.
@@ -3481,11 +3721,25 @@ impl Mover {
             let sets = self.sets.lock().await;
             let set = sets.get(set_id).context("set is not on this writer")?;
             let shard = set.shard;
-            let copies: Vec<(String, String, String)> = set
+            // The copy that committed the entry (in sync, at or past its lsn,
+            // the most advanced), then the refusing copy. With three copies
+            // the first other copy may be down or behind (step 13).
+            let source = set
                 .copies
                 .iter()
-                .map(|(id, copy)| (id.clone(), copy.url.clone(), copy.db()))
-                .collect();
+                .filter(|(id, copy)| {
+                    id.as_str() != node
+                        && copy.state == "in_sync"
+                        && copy.applied >= entry.lsn
+                        && !node_is_down(&self.down, id)
+                })
+                .max_by_key(|(_, copy)| copy.applied)
+                .map(|(id, copy)| (id.clone(), copy.url.clone(), copy.db()));
+            let refused = set
+                .copies
+                .get(node)
+                .map(|copy| (node.to_string(), copy.url.clone(), copy.db()));
+            let copies: Vec<(String, String, String)> = source.into_iter().chain(refused).collect();
             (set.row.namespace.clone(), copies, shard)
         };
         let Some((source, source_url, _)) = copies
@@ -4234,7 +4488,12 @@ impl Mover {
                     .copies
                     .iter()
                     .filter(|(other, copy)| {
-                        other.as_str() != node && !copy.catching && !refused_or_failed(&copy.state)
+                        // A `joining` copy is still being filled (step 12).
+                        other.as_str() != node
+                            && !copy.catching
+                            && !refused_or_failed(&copy.state)
+                            && copy.state != "joining"
+                            && !node_is_down(&self.down, other)
                     })
                     .max_by_key(|(_, copy)| (copy.state == "in_sync", copy.applied))
                     .map(|(other, copy)| {
@@ -4289,6 +4548,7 @@ impl Mover {
                     reads: Arc::clone(&self.reads),
                     rejected: Arc::clone(&self.rejected),
                     stopped: Arc::clone(&self.stopped),
+                    down: Arc::clone(&self.down),
                     reply: lane_tx,
                 }))
                 .map_err(|_| anyhow::anyhow!("lane closed"))?;
@@ -4346,7 +4606,11 @@ impl Mover {
                 .copies
                 .iter()
                 .filter(|(other, copy)| {
-                    other.as_str() != node && !copy.catching && !refused_or_failed(&copy.state)
+                    other.as_str() != node
+                        && !copy.catching
+                        && !refused_or_failed(&copy.state)
+                        && copy.state != "joining"
+                        && !node_is_down(&self.down, other)
                 })
                 .max_by_key(|(_, copy)| (copy.state == "in_sync", copy.applied))
                 .map(|(other, copy)| (other.clone(), copy.url.clone(), copy.applied, copy.db()));
@@ -4388,6 +4652,7 @@ impl Mover {
                     reads: Arc::clone(&self.reads),
                     rejected: Arc::clone(&self.rejected),
                     stopped: Arc::clone(&self.stopped),
+                    down: Arc::clone(&self.down),
                     reply: lane_tx,
                 }))
                 .map_err(|_| anyhow::anyhow!("lane closed"))?;
@@ -4686,6 +4951,7 @@ impl Mover {
     ) -> anyhow::Result<()> {
         match result {
             Ok(reached) => {
+                let down = node_is_down(&self.down, node);
                 let revive = {
                     let mut sets = self.sets.lock().await;
                     if let Some(copy) = sets
@@ -4697,7 +4963,12 @@ impl Mover {
                         // `refused` stays out until its own repair. A `failed`
                         // copy that reached `to` was rebuilt from the reference
                         // and is a live target again (divergence.md step 3).
+                        // A copy whose node went `down` while the job ran
+                        // stays `lagging`: it gets no live entries (review M5).
                         if copy.state == "refused" {
+                            false
+                        } else if down {
+                            copy.state = "lagging".to_string();
                             false
                         } else {
                             copy.state = "in_sync".to_string();
@@ -4718,6 +4989,26 @@ impl Mover {
                 Ok(())
             }
             Err(err) => {
+                if let Some(common) = catch_up_divergent(&err) {
+                    // Not behind: its tip is another history. The same repair
+                    // as a live `divergent` reply: a shard copy is refilled
+                    // from the commit set, any other copy is rebuilt from the
+                    // reference, and a commit set hands its tail to `lost`.
+                    let shard = {
+                        let mut sets = self.sets.lock().await;
+                        let set = sets.get_mut(set_id);
+                        let shard = set.as_ref().is_some_and(|set| set.shard);
+                        if let Some(copy) = set.and_then(|set| set.copies.get_mut(node)) {
+                            copy.catching = false;
+                        }
+                        shard
+                    };
+                    eprintln!("surrealastic: {set_id} {node}: divergent at catch-up, common {common}");
+                    fail_at(&self.cluster, &self.sets, set_id, node, Some(common), store::FailReason::Divergent).await;
+                    let kind = if shard { Inherited::Refill } else { Inherited::Rebuild };
+                    spawn_repair(self.clone(), set_id.to_string(), node.to_string(), kind);
+                    return Err(err);
+                }
                 {
                     let mut sets = self.sets.lock().await;
                     if let Some(copy) = sets
@@ -4784,6 +5075,79 @@ async fn mark_lagging(
         .entry(node.to_string())
         .or_insert(lsn);
     Ok(())
+}
+
+/// A catch-up that found the target's tip off the source's history ends
+/// with this, then the common lsn.
+const CATCH_UP_DIVERGENT: &str = "catch-up divergent, common ";
+
+/// The common lsn from a catch-up that found the target divergent.
+fn catch_up_divergent(err: &anyhow::Error) -> Option<i64> {
+    let text = format!("{err:#}");
+    let rest = text.split(CATCH_UP_DIVERGENT).nth(1)?;
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+async fn log_fence(conn: &crate::link::Conn, namespace: &str, database: &str, lsn: i64) -> anyhow::Result<Option<i64>> {
+    let value = crate::link::query_json(
+        conn,
+        namespace,
+        database,
+        &format!("SELECT VALUE fence FROM ONLY _repl_log:{lsn};"),
+    )
+    .await?;
+    Ok(first_lsn(&value))
+}
+
+/// `None` when the target's tip `(applied, fence)` is on the source's
+/// history, or when the source cannot tell (its row at `applied` is trimmed or
+/// not there yet, and its own tip is elsewhere). Otherwise the highest lsn at
+/// or below which both logs agree: the common point. Rows a log no longer
+/// holds stop the walk there.
+async fn divergence_point(
+    target: &crate::link::Conn,
+    target_db: &str,
+    source: &crate::link::Conn,
+    source_db: &str,
+    namespace: &str,
+    applied: i64,
+    fence: i64,
+) -> anyhow::Result<Option<i64>> {
+    let at_source = match log_fence(source, namespace, source_db, applied).await? {
+        Some(at) => at,
+        None => {
+            let (source_applied, source_fence) = crate::link::state_of(source, namespace, source_db).await?;
+            if source_applied != applied {
+                return Ok(None);
+            }
+            source_fence
+        }
+    };
+    if at_source == fence {
+        return Ok(None);
+    }
+    let floor = applied.saturating_sub(10_000).max(0);
+    let mut lsn = applied - 1;
+    while lsn > floor {
+        let mine = log_fence(target, namespace, target_db, lsn).await?;
+        let theirs = log_fence(source, namespace, source_db, lsn).await?;
+        match (mine, theirs) {
+            (Some(mine), Some(theirs)) if mine == theirs => return Ok(Some(lsn)),
+            (Some(_), Some(_)) => lsn -= 1,
+            _ => return Ok(Some(lsn)),
+        }
+    }
+    Ok(Some(floor))
+}
+
+fn node_is_down(down: &std::sync::Mutex<HashSet<String>>, node: &str) -> bool {
+    down.lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains(node)
 }
 
 /// Tag of the empty entry that fills an lsn every copy rejected while a newer
@@ -5156,6 +5520,30 @@ impl LaneCopy {
         let target = self.db();
         let (mut applied, mut fence) =
             crate::link::state_of(&conn, &self.namespace, &target).await?;
+        // The target's tip must be the source's history at that lsn before
+        // its fence anchors the replay, or before "already at the head" is
+        // believed. A copy that missed the claim (paused, say) can hold an
+        // entry a later writer replaced at the same lsn: replaying after it
+        // would join two histories (step 13).
+        if !job.rebuild && applied > 0 {
+            if let Some((source_node, source_url, _, source_db)) = job.source.clone() {
+                if let Ok(source) = self.cluster.conn(&source_node, &source_url).await {
+                    if let Some(common) = divergence_point(
+                        &conn,
+                        &target,
+                        &source,
+                        &source_db,
+                        &self.namespace,
+                        applied,
+                        fence,
+                    )
+                    .await?
+                    {
+                        anyhow::bail!("{CATCH_UP_DIVERGENT}{common}");
+                    }
+                }
+            }
+        }
         if !job.rebuild {
             if applied == 0 {
                 crate::link::ensure(&conn, &self.namespace, &target).await?;
@@ -5221,6 +5609,9 @@ impl LaneCopy {
             tokio::pin!(wait);
             if job.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
+            }
+            if node_is_down(&job.down, &self.node_id) {
+                anyhow::bail!("node {} is down", self.node_id);
             }
             let from = applied + 1;
             let end = applied.saturating_add(batch).min(to);

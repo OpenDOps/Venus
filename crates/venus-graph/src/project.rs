@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use serde_json::json;
-use surrealastic::{Body, BoxFut, Cluster, Config, Item, Layout, Owner, Router};
+use surrealastic::{Body, BoxFut, Cluster, Config, Item, Layout, Monitor, Owner, Router, BASE_TAG, HOLE_TAG};
 
 use crate::hkey::hkey;
 use crate::schema::{graph_surql, search_surql};
@@ -39,7 +39,42 @@ pub struct HeadingBlock {
 
 /// Schema for the commit set and for each shard set. `rebuild` and `lost` run
 /// only when the set is the commit set. Step 10 and step 13 call them.
-pub struct GraphOwner;
+///
+/// `lost(set, tags)` (step 13): the tags are the job ids of a divergent graph
+/// tail that was never acked. They are recorded and handed to `rerun` when
+/// one is set (a caller that re-runs fixture jobs), and with `jobs` the wiki's
+/// `graph_jobs` row is put back to `pending` so `serve` runs it again. The
+/// tags `hole` and `base` name no job and are skipped. A failed re-queue is
+/// logged and does not fail `lost`: the rebuild that called it goes on.
+#[derive(Default)]
+pub struct GraphOwner {
+    lost: std::sync::Mutex<Vec<String>>,
+    rerun: Option<tokio::sync::mpsc::UnboundedSender<(String, Vec<String>)>>,
+    jobs: Option<sqlx::PgPool>,
+}
+
+impl GraphOwner {
+    /// `lost` sends each set's job tags here.
+    pub fn with_rerun(rerun: tokio::sync::mpsc::UnboundedSender<(String, Vec<String>)>) -> Self {
+        Self {
+            rerun: Some(rerun),
+            ..Self::default()
+        }
+    }
+
+    /// `lost` re-queues the wiki's `graph_jobs` row.
+    pub fn with_jobs(jobs: sqlx::PgPool) -> Self {
+        Self {
+            jobs: Some(jobs),
+            ..Self::default()
+        }
+    }
+
+    /// Every job tag `lost` received, in order.
+    pub fn lost_jobs(&self) -> Vec<String> {
+        self.lost.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+}
 
 impl Owner for GraphOwner {
     fn schema<'a>(&'a self, set: &'a str) -> BoxFut<'a, anyhow::Result<Vec<String>>> {
@@ -63,14 +98,63 @@ impl Owner for GraphOwner {
         })
     }
 
-    fn lost<'a>(&'a self, set: &'a str, _tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
+    fn lost<'a>(&'a self, set: &'a str, tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            if !set.starts_with("graph:") {
+            let Some(ws) = set.strip_prefix("graph:") else {
                 anyhow::bail!("lost runs on the commit set");
+            };
+            let jobs: Vec<String> = tags
+                .iter()
+                .filter(|tag| tag.as_str() != HOLE_TAG && tag.as_str() != BASE_TAG && !tag.is_empty())
+                .cloned()
+                .collect();
+            if jobs.is_empty() {
+                return Ok(());
+            }
+            eprintln!("venus-graph: lost {set}: re-run {jobs:?}");
+            self.lost
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .extend(jobs.iter().cloned());
+            if let Some(rerun) = &self.rerun {
+                let _ = rerun.send((set.to_string(), jobs.clone()));
+            }
+            if let Some(pool) = &self.jobs {
+                if let Err(err) = requeue(pool, ws).await {
+                    eprintln!("venus-graph: lost {set}: re-queue graph_jobs: {err:#}");
+                }
             }
             Ok(())
         })
     }
+}
+
+/// Put the wiki's `graph_jobs` row back to `pending`, keeping its sha, so the
+/// holder of `writer:{ws}` runs it again. A workspace id that is not a UUID
+/// has no row.
+async fn requeue(pool: &sqlx::PgPool, ws: &str) -> anyhow::Result<()> {
+    if uuid_like(ws) {
+        crate::jobs::ensure_graph_jobs(pool).await?;
+        sqlx::query(
+            "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
+             VALUES ($1::uuid, '', '{}', 'pending')
+             ON CONFLICT (workspace_id) DO UPDATE
+               SET state = 'pending', owner = NULL, claimed_at = NULL, fence = NULL",
+        )
+        .bind(ws)
+        .execute(pool)
+        .await
+        .context("re-queue graph_jobs")?;
+    }
+    Ok(())
+}
+
+fn uuid_like(text: &str) -> bool {
+    text.len() == 36
+        && text
+            .chars()
+            .enumerate()
+            .all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
 /// Claim `writer:{ws}` and apply schema through the hook. `None` when another
@@ -80,11 +164,21 @@ pub async fn open_writer(
     ws: &str,
     holder: &str,
 ) -> anyhow::Result<Option<Layout>> {
+    open_writer_with(cluster, ws, holder, Arc::new(GraphOwner::default())).await
+}
+
+/// `open_writer` with a chosen owner, for `lost` (step 13).
+pub async fn open_writer_with(
+    cluster: &Cluster,
+    ws: &str,
+    holder: &str,
+    owner: Arc<GraphOwner>,
+) -> anyhow::Result<Option<Layout>> {
     match Layout::open(
         cluster.clone(),
         &db_id(ws),
         holder,
-        Some(Arc::new(GraphOwner)),
+        Some(owner as Arc<dyn Owner>),
     )
     .await
     {
@@ -94,10 +188,39 @@ pub async fn open_writer(
     }
 }
 
-/// Layouts this process holds, and the router started with them.
+/// Lease holder name of this process, for `writer:{ws}` and `monitor`. A lease
+/// claim by the same holder is a renewal, so two processes must never share
+/// one. `VENUS_GRAPH_HOLDER` wins when set. Otherwise host, pid, and the start
+/// time in nanoseconds: in containers every process is often pid 1, and a
+/// restarted container keeps its hostname (step 11 review, issue 2).
+pub fn holder_name(configured: Option<&str>, host: Option<&str>) -> String {
+    if let Some(name) = configured.map(str::trim).filter(|name| !name.is_empty()) {
+        return name.to_string();
+    }
+    let host = host
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or_else(|| "host".to_string());
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|at| at.as_nanos())
+        .unwrap_or(0);
+    format!("venus-graph-{host}-{}-{started:x}", std::process::id())
+}
+
+/// Layouts this process holds, the router started with them, and the
+/// monitor, which probes nodes while this process holds lease `monitor`.
 pub struct Served {
     pub layouts: Vec<Option<Layout>>,
     pub router: Router,
+    pub monitor: Monitor,
 }
 
 /// Migrate, then hold the layout for each workspace. A workspace with no row
@@ -124,14 +247,22 @@ pub async fn serve(
     let cluster = Cluster::connect(database_url, config)
         .await
         .context("serve cluster")?;
+    let jobs = sqlx::PgPool::connect(database_url)
+        .await
+        .context("graph_jobs postgres")?;
     let mut held = Vec::new();
     for ws in workspaces {
-        held.push(open_writer(&cluster, ws, holder).await?);
+        let owner = Arc::new(GraphOwner::with_jobs(jobs.clone()));
+        held.push(open_writer_with(&cluster, ws, holder, owner).await?);
     }
+    let monitor = Monitor::start(cluster.clone(), holder)
+        .await
+        .context("monitor")?;
     let router = Router::start(cluster).await.context("search router")?;
     Ok(Served {
         layouts: held,
         router,
+        monitor,
     })
 }
 
@@ -381,4 +512,27 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn lease_held(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.to_string().contains("lease is held"))
+}
+
+#[cfg(test)]
+mod holder_tests {
+    use super::holder_name;
+
+    #[test]
+    fn configured_name_wins() {
+        assert_eq!(holder_name(Some(" serve-a "), Some("box")), "serve-a");
+        assert_ne!(holder_name(Some(""), Some("box")), "");
+    }
+
+    /// Two containers with pid 1 and the same image still get two names:
+    /// the host differs, and so does the start time.
+    #[test]
+    fn same_pid_other_host() {
+        let a = holder_name(None, Some("node-a"));
+        let b = holder_name(None, Some("node-b"));
+        assert!(a.starts_with("venus-graph-node-a-"), "{a}");
+        assert!(b.starts_with("venus-graph-node-b-"), "{b}");
+        assert!(a.contains(&format!("-{}-", std::process::id())), "{a}");
+        assert_ne!(a, b);
+    }
 }

@@ -210,6 +210,8 @@ fn port_ready(port: u16) -> bool {
 
 fn config() -> Config {
     let mut config = Config::from_env();
+    // Copies here are placed by hand; rendezvous placement (step 12) would move them.
+    config.place = false;
     config.lease = Duration::from_secs(120);
     config.renew = Duration::from_secs(30);
     config.lag_entries = 100_000;
@@ -2914,6 +2916,64 @@ async fn an_unseen_copy_stops_blocking_after_down() {
     cluster.hold_state(B.0, B.1, false).await.unwrap();
     next.catch_up(&set_id).await.expect("catch up :28732");
     until_in_sync(&cluster, &set_id, &database, 4).await;
+    drop(next);
+    drop_set(&cluster, &database).await;
+}
+
+/// step 11 review, issue 4: the position sweep stores :28732 at 3. Its volume
+/// is then wiped, and it is silent when the next writer claims, so the claim
+/// takes its position from `repl_copy.applied_lsn` (3), not from the copy
+/// (0). Once it answers again it must be rebuilt from 1, not replayed from 4,
+/// and its rows must match :28731's.
+#[tokio::test]
+async fn a_swept_position_does_not_stand_in_for_a_wiped_copy() {
+    let _guard = lock();
+    let cluster = cluster_with(quick_down()).await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let first = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&first, &set_id, 1, 3).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await < 3 {
+        assert!(Instant::now() < deadline, ":28732 never reached 3");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first.sweep_positions().await.expect("sweep");
+    let stored = |cluster: Cluster, set_id: String| async move {
+        cluster
+            .copies(&set_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|copy| copy.node_id == B.0)
+            .map(|copy| copy.applied_lsn)
+            .unwrap()
+    };
+    assert_eq!(stored(cluster.clone(), set_id.clone()).await, 3, "the sweep did not store :28732");
+    first.stop_renew();
+    drop(first);
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    remove_database(&cluster, B.0, B.1, NS, &database)
+        .await
+        .unwrap();
+    cluster.hold_state(B.0, B.1, true).await.unwrap();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(timeout_write(&next, &set_id, 4).await.unwrap(), 4);
+    assert_eq!(state(&cluster, &set_id, B.0).await, "lagging");
+    cluster.hold_state(B.0, B.1, false).await.unwrap();
+    next.catch_up(&set_id).await.expect("catch up :28732");
+    until_in_sync(&cluster, &set_id, &database, 4).await;
+    assert_eq!(applied(&cluster, B, &database).await, 4);
+    assert_eq!(
+        rows(&cluster, B, &database).await,
+        rows(&cluster, A, &database).await,
+        "the wiped copy was replayed from its stored position, not rebuilt"
+    );
+    next.sweep_positions().await.expect("sweep");
+    assert_eq!(stored(cluster.clone(), set_id.clone()).await, 4, "the sweep did not store :28732 again");
     drop(next);
     drop_set(&cluster, &database).await;
 }

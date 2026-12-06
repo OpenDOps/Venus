@@ -32,10 +32,19 @@ pub struct Config {
     /// A scratch commit set in a test turns this on.
     pub trim_graph: bool,
     pub probe: Duration,
+    /// `REPL_SWEEP_MS`: how often the writer stores each copy's position in
+    /// `repl_copy.applied_lsn` (step 11). A copy written since the last sweep
+    /// stores what its replies said; any other copy is read. `0`: never.
+    pub sweep: Duration,
     /// How often the router reloads the map when `NOTIFY repl_map` does not fire.
     pub map_reload: Duration,
     pub down: Duration,
     pub reallocate_delay: Duration,
+    /// `REPL_PLACE`: a layout keeps each set's copies on its rendezvous homes
+    /// (step 12): a joining node takes copies, a node `down` past
+    /// `REPL_REALLOCATE_DELAY_MS` is replaced, a draining node is emptied.
+    /// Tests that place copies by hand turn it off. `0` turns it off.
+    pub place: bool,
     pub max_builds_per_node: u32,
     pub hedge_floor: Duration,
     /// Second copy on a slow read. `failover` waits for an error. `hedge` sends
@@ -70,9 +79,11 @@ impl Config {
             retain_log: true,
             trim_graph: false,
             probe: Duration::from_millis(env_u64("REPL_PROBE_MS", 1_000)),
+            sweep: Duration::from_millis(env_u64("REPL_SWEEP_MS", 30_000)),
             map_reload: Duration::from_millis(env_u64("REPL_MAP_RELOAD_MS", 30_000)),
             down: Duration::from_millis(env_u64("REPL_DOWN_MS", 10_000)),
             reallocate_delay: Duration::from_millis(env_u64("REPL_REALLOCATE_DELAY_MS", 60_000)),
+            place: env_u64("REPL_PLACE", 1) != 0,
             max_builds_per_node: env_u64("REPL_MAX_BUILDS_PER_NODE", 2) as u32,
             hedge_floor: Duration::from_millis(env_u64("REPL_HEDGE_FLOOR_MS", 20)),
             speculative: speculative_from(env::var("REPL_SPECULATIVE").ok().as_deref()),

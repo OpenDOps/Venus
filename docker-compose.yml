@@ -6,7 +6,8 @@
 # Never omit Postgres (no SQLite fallback). Do not publish 5432.
 # Host ports bind 127.0.0.1 only, all in the 287xx block (docs/devops/compose.md):
 # web :28700, hub :28710, gRPC :28711, hub-b :28712/:28713, sidecar :28720.
-# SurrealDB graph + search (`--profile graph`): :28730 graph, :28731 search-0, :28732 search-1.
+# SurrealDB graph + search (`--profile graph`): :28730 graph, :28731 search-0, :28732 search-1, :28733 search-2,
+# :28734 graph-1, :28735 graph-2.
 # Default `up` does not start them. Image surrealdb/surrealdb:v2.7.0. Cache is 64MB, not host RAM.
 # Operators: docs/devops/compose.md  Component: docs/design/components/backend/hub/
 
@@ -236,7 +237,7 @@ services:
       start_period: 5s
 
   # Graph store and search shards. Not on the default Compose path.
-  #   docker compose --profile graph up surreal-graph surreal-search-0 surreal-search-1
+  #   docker compose --profile graph up surreal-graph surreal-search-0 surreal-search-1 surreal-search-2
   surreal-graph-init:
     <<: *surreal-init
     volumes:
@@ -252,6 +253,40 @@ services:
       - "127.0.0.1:28730:8000"
     volumes:
       - surreal-graph-data:/data
+
+  # Step 13: graph copies 2 and 3 (nodes 4 and 5, zones 4 and 5). Graph schema
+  # only. Used when GRAPH_COPIES=3.
+  surreal-graph-1-init:
+    <<: *surreal-init
+    volumes:
+      - surreal-graph-1-data:/data
+
+  surreal-graph-1:
+    <<: *surreal
+    depends_on:
+      surreal-graph-1-init:
+        condition: service_completed_successfully
+    command: ["start", "rocksdb:/data/graph.db"]
+    ports:
+      - "127.0.0.1:28734:8000"
+    volumes:
+      - surreal-graph-1-data:/data
+
+  surreal-graph-2-init:
+    <<: *surreal-init
+    volumes:
+      - surreal-graph-2-data:/data
+
+  surreal-graph-2:
+    <<: *surreal
+    depends_on:
+      surreal-graph-2-init:
+        condition: service_completed_successfully
+    command: ["start", "rocksdb:/data/graph.db"]
+    ports:
+      - "127.0.0.1:28735:8000"
+    volumes:
+      - surreal-graph-2-data:/data
 
   surreal-search-0-init:
     <<: *surreal-init
@@ -285,8 +320,29 @@ services:
     volumes:
       - surreal-search-1-data:/data
 
+  # Step 12: the third search node (node 3, zone 3). It joins the map with an
+  # id from `repl_node_seq`; it is not seeded.
+  surreal-search-2-init:
+    <<: *surreal-init
+    volumes:
+      - surreal-search-2-data:/data
+
+  surreal-search-2:
+    <<: *surreal
+    depends_on:
+      surreal-search-2-init:
+        condition: service_completed_successfully
+    command: ["start", "rocksdb:/data/search.db"]
+    ports:
+      - "127.0.0.1:28733:8000"
+    volumes:
+      - surreal-search-2-data:/data
+
 volumes:
   pg-venus-data:
   surreal-graph-data:
+  surreal-graph-1-data:
+  surreal-graph-2-data:
   surreal-search-0-data:
   surreal-search-1-data:
+  surreal-search-2-data:

@@ -658,14 +658,36 @@ async fn one_copy_down() {
     let _guard = lock();
     wait_port(28731);
     wait_port(28732);
-    let cluster = cluster_with(config_long()).await;
+    // :28732 is stopped before the claim, so it is unseen: on an `ack` 1 set
+    // it may hold the only acked tip, and no new lsn is issued until it
+    // answers or has been silent for `REPL_DOWN_MS` (recover-5 H5, review D8).
+    let mut short = config_long();
+    short.down = Duration::from_secs(1);
+    let cluster = cluster_with(short).await;
     let (set_id, database) = scratch(&cluster, 1, 2).await;
     let id = service_id("surreal-search-1");
     cluster.disconnect("n28732").await;
     let _stopped = Stopped(id.clone());
     docker(&["stop", "-t", "1", &id]);
     let writer = cluster.claim(&set_id, "a").await.unwrap().unwrap();
-    writer.write(&set_id, doc(7), "t").await.unwrap();
+    let first = writer.write(&set_id, doc(7), "t").await;
+    if let Err(err) = &first {
+        assert!(format!("{err:#}").contains("unseen"), "{err:#}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match writer.write(&set_id, doc(7), "t").await {
+                Ok(_) => break,
+                Err(err) => {
+                    assert!(format!("{err:#}").contains("unseen"), "{err:#}");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the write still waits on the stopped copy"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
     let row = raw(
         &cluster,
         "n28731",

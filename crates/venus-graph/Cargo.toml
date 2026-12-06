@@ -10,6 +10,11 @@ publish = false
 name = "venus_graph"
 path = "src/lib.rs"
 
+[features]
+# Test hooks of the replication layer (step 13 `graph_copies`). Off in every
+# non-test build.
+fault = ["surrealastic/fault"]
+
 [dependencies]
 anyhow = "1"
 serde_json = "1"

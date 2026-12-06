@@ -1,0 +1,228 @@
+# Adaptive review reference: domain profile, universal role lenses, rubrics
+
+Used by [SKILL.md](SKILL.md). Every checklist here is **domain-agnostic** — derive concrete checks, extreme values, and edge-case tests by instantiating these principles against the **Domain Context Profile** built in Step 2.
+
+---
+
+## Domain Context Profile (built in Step 2)
+
+Extract these five items from the reviewed document and source files before spawning role passes:
+
+1. **System archetype(s):** e.g., distributed store, stateful worker/queue, API/RPC/streaming server, realtime sync engine, CLI/batch pipeline, parser/compiler, browser/UI client, agent/LLM orchestrator.
+2. **Unit of work & scarce resources:**
+   - Primary unit flowing through the system (e.g., request, record, document, message, job, frame, chunk).
+   - Scarce resources (RAM, disk, file descriptors, connections, locks, CPU, external quotas/tokens, UI frame budget).
+   - What accumulates over time without bound unless explicitly trimmed, evicted, or compacted.
+3. **Trust boundaries & actors:** every input producer (untrusted user, operator/config/env, peer service, persisted storage, third-party API, filesystem/OS) and where its input enters the code.
+4. **Dev-vs-production delta:** what holds in local tests (loopback addresses, small fixtures, single process/node, fast reliable links, clean shutdown, happy-path identifiers, privileged defaults) vs. real deployments.
+5. **Stateful entities & configuration knobs:** every state machine (entities and their states), persistent metadata store, and tunable limit/timeout/threshold.
+
+### Locus inventory (Step 2) — where a checklist item can land
+
+The coverage grid (below) is `checklist item × locus`. Build the locus list from the profile and the code map, as `file::function` rows, one per:
+
+- **Entry points:** public functions, API/RPC handlers, CLI commands, env/config parsing, job/queue consumers, timers and background tasks.
+- **Persisted data:** every table/collection/key, every record field that a peer, user, or operator can influence, every schema/migration.
+- **Configuration knobs:** every env var, flag, constant limit, timeout, threshold, retry count.
+- **Reply parsing sites:** every place a peer/network/file reply is decoded — including **error-text classification** (`contains("…")`, substring matchers, `Display`/text parsers) and custom binary/text decoders.
+- **State transitions:** every transition of every stateful entity (who writes it, under what guard).
+- **Concurrency loci:** every lock/mutex/semaphore, every serialized connection, every spawned task, every `await` that crosses an I/O boundary.
+- **External I/O:** every outbound call (network, disk, database, subprocess), with its timeout/deadline status.
+
+A 15k-line target normally yields 100–300 rows. Completeness matters more than brevity: a locus missing from this list is a locus no role will be asked about.
+
+### Coverage grid (Step 3) — `CHECKED` table
+
+Each role agent fills one row per **(its checklist items) × (applicable loci)**:
+
+```
+| checklist item | locus (file::function) | verdict | note |
+| --- | --- | --- | --- |
+| Security / numeric extremes | store.rs::load_set (ack) | finding → M8 | ack = 0 acks nothing |
+| Security / numeric extremes | writer.rs::fence_read_set (peer fence) | clean | raise_fence bounded (or: finding → H5) |
+| Architect / cardinality | router.rs::pick_pair | finding → H4 | pair truncated to 2 of 3 |
+| Architect / lifecycle & signals | main.rs::main | finding → H7 | only ctrl_c |
+| Performance / locks | link.rs::Conn::gate | finding → M9 | serialises all requests |
+```
+
+Verdicts: `clean`, `finding → <id>`, or `n/a (why)`. Whole-system items (dev-vs-prod axes) are instantiated **per locus class**, not once in prose. **A role artifact with blank rows — or fewer rows than applicable loci × items — is `status: partial`** and the parent re-prompts only the blank rows.
+
+---
+
+## Role 1: Architect
+
+Goal: verify the design, state machines, ownership, resource physics, and deployment realism against the document and Domain Context Profile.
+
+### Universal checklist
+
+1. **Spec conformance and cross-feature contradictions.**
+   - Every documented requirement, invariant, and Do-not rule maps to an enforced code path, not a comment or caller convention.
+   - Rules from different subsystems or earlier steps still hold when running concurrently (e.g., background maintenance vs. foreground traffic, recovery vs. normal mutations, retries vs. idempotency).
+   - Flag silent doc/code drift where implementation quietly takes a cheaper or narrower path than promised.
+
+2. **State machines, crash points, and ownership.**
+   - Enumerate every state and transition of every stateful entity from the Domain Context Profile.
+   - Hunt for **dead states** (entered on a partial failure with no retry, timeout, or owner to move it out), **split states** (in-memory state disagreeing with persisted state), and **missing authority checks** (a stale or non-owning instance mutating shared state).
+   - Trace crash/restart/abort between every pair of sequential steps `k` and `k+1`: what is left on disk, in shared metadata, and in flight?
+   - Check ordering, freshness/monotonicity guarantees, out-of-order or late replies, and partial-failure semantics of multi-step operations.
+
+3. **End-to-End Resource & Amplification Accounting.**
+   - Pick the **unit of work** from the Domain Context Profile and trace one unit from entry to exit across memory, network/IPC, storage, fan-out, and retention/cleanup.
+   - Count **amplification factors**: how many times the unit is copied, serialized, written, or sent. Check whether alerts, caps, and batch sizes measure the **actual scarce resource** (e.g., bytes or latency) rather than an unreliable proxy (e.g., item count).
+   - Trace **three scales**:
+     - **Zero / empty:** empty input, zero peers/workers, brand-new or wiped state.
+     - **Single outlier (`10–100×` normal unit size):** what happens when one unit exceeds a chunk limit, timeout, or memory budget? Does it fail cleanly or wedge all subsequent work?
+     - **Sustained scale (`1000×` volume / backlog / history):** what breaks once logs, queues, caches, or entity counts grow for weeks or months?
+
+4. **Dev-vs-Production Delta Audit.**
+   Walk the profile's dev-vs-prod delta across six universal axes:
+   - **Addressing & transport:** local literals vs. hostnames/DNS, IPv4 vs. IPv6, plaintext vs. TLS/mTLS, proxies/NAT.
+   - **Resource caps & storage:** container memory/CPU/FD limits, ephemeral/tmpfs scratch dirs vs. persistent volumes, disk full.
+   - **Identity & least privilege:** dev default credentials, shared/colliding instance IDs, overly broad permissions on read-only paths.
+   - **Lifecycle & signals:** startup ordering when dependencies are degraded, graceful shutdown signals (`SIGTERM` vs. `SIGINT`), rolling upgrades/version skew, failover symmetry. Instantiate on every long-lived process entry point and every lease/lock holder: what releases it on each exit path?
+   - **Cardinality & ordering:** `1` vs. `N` instances/tenants/partitions, lexicographic vs. numeric ID sorting (`"10" < "2"`), fan-out cost at max configured cardinality, **and every "pick k of N" / "first N" / truncation site when N grows past k** (a pair chosen from 3 copies, a `LIMIT`, a top-k) — is the surplus ever consulted, or is it silently dropped?
+   - **Imperfect networks & peers:** hung/black-holed peers (no reset), truncated streams/EOF mid-transfer, clock skew, partitions.
+
+5. **Test coverage audit.**
+   - Map each documented scenario or invariant to its test. Flag rules with no test, tests that only assert metadata rather than actual outcomes, and timing-dependent tests (fixed sleeps, wall-clock races).
+
+---
+
+## Role 2: Security lens (short form)
+
+Goal: find security, input-validation, marshalling, and state-wedging flaws across every trust boundary in the Domain Context Profile. (This is the step/design review lens; the full multi-phase attack-class audit lives in `security-audit-review/reference.md`. Escalate there when this lens turns up more than a couple of findings or the target changes a trust boundary.)
+
+### Universal checklist
+
+1. **Boundary inventory.** For every actor/boundary in the Domain Context Profile (end user, operator/config/env, peer service, persisted metadata, files, network), name the entry function and the guard (if any).
+2. **Degenerate-Input Matrix.** For each boundary and configuration knob, systematically probe five universal classes:
+   - **Numeric extremes:** `0`, negative, integer overflow, narrowing/truncating casts, `MAX`, division/modulo by zero.
+   - **Size & shape extremes:** empty, missing/null, duplicate keys/IDs, single oversized payload, deeply nested structures, unbounded collections.
+   - **Sink syntax & delimiters:** characters meaningful to any downstream interpreter, query language, header format, glob/pattern matcher, shell, or path resolver (quotes, escapes, closers, wildcards, control chars, CRLF, path separators, invalid UTF-8). **Include whitespace/comments inside tokens** (`rand ::` vs `rand::`, `time  ::  now`) when a denylist matches literal substrings, and alternate spellings/case/Unicode look-alikes.
+   - **Failure handling & unmarshalling:** panics/assertions on external input; silent fallbacks to `0`/empty/`Ok` when parsing fails; custom parsers with missing escape or EOF checks; classifying errors or control flow by matching substrings inside untrusted/echoed text; **status-code checks that match a prefix (`HTTP`, `200 OK`) rather than the code**.
+   - **State-machine traps & poisoning:** values persisted once and replayed/retried indefinitely (logs, queues, schemas, metadata); denylists where an allowlist is required; one bad input that wedges a shared queue, sequence number, lock, or crash-restart loop; **a single unit that exceeds a size/cap limit — is it refused, or emitted alone and allowed to stall the pipeline?**
+   - **Numeric extremes on peer-supplied values:** apply `0`, negative, `MAX`, overflow-on-increment not only to config/map rows but to **every number a peer reports** (positions, fences, counters, lengths) — can one peer push a monotonic value to its ceiling and brick the mechanism?
+3. **Authority, isolation & exhaustion.**
+   - Least privilege on read/probe paths vs. write/admin paths; missing ownership/fencing checks on control-plane or destructive operations; TOCTOU between check and act.
+   - Unbounded reads/responses into memory, predictable temp paths (symlink/clobbering), missing overall deadlines on streaming I/O, secrets or sensitive payloads written to logs/errors.
+
+Report each finding with source, sink, broken control, and whether it should escalate to `security-audit-review`.
+
+---
+
+## Role 3: Senior developer (performance, concurrency, async)
+
+Goal: read every related file end-to-end and find wasted cycles, avoidable memory/allocations, lock contention, concurrency races, and blocking/serial waits where work can proceed concurrently or off the hot path.
+
+### Universal checklist
+
+1. **Algorithmic complexity and hot paths.**
+   - Quadratic or super-linear loops (rebuilding/re-serializing growing batches per item, nested scans, repeated hashing/sorting inside loops).
+   - Redundant serialization, cloning, formatting, or full-payload validation on hot paths and retry paths.
+   - **Reply amplification:** does each write's reply echo the written payload (framework default `RETURN`/echo semantics), and is each reply then rendered to text, lowercased, or re-parsed only to extract a status? Measure it when unsure (propose an experiment).
+   - Query/RPC amplification: N+1 calls, broadcast storms triggered by routine cache/heartbeat/position updates (statement-level triggers/notifications on tables whose non-key columns change constantly), feedback loops where an action triggers its own re-run, DDL or connection-pool creation inside hot loops.
+
+2. **Memory footprint, streaming & eviction.**
+   - Batches or pages bounded by count without a byte bound; materializing whole backlogs, histories, or responses when streaming/paging is possible.
+   - Unbounded in-memory queues, caches, or maps keyed by dynamic IDs with no eviction or cap.
+   - Client-side filtering of large payloads that could be projected or pre-filtered before fetching full bodies.
+
+3. **Locks, races & shared channels.**
+   - Holding a mutex, semaphore, or serialized connection gate across network I/O, disk I/O, or slow bulk operations (head-of-line blocking unrelated work).
+   - Lock ordering across multiple locks/resources (deadlock risk); TOCTOU races under concurrent writers or default database isolation levels.
+   - Missing single-flight deduplication on cache misses/reconnects (thundering herds) and missing negative caching on failing endpoints.
+
+4. **Async discipline & non-blocking progress.**
+   - Blocking I/O, filesystem reads, or thread sleeps on async runtime threads; serial awaits inside loops where bounded concurrency belongs.
+   - Slow recovery/cleanup work awaited inline inside a latency-sensitive request/reply loop instead of spawned with bounded concurrency.
+   - Tight polling loops where event notification or exponential backoff belongs; missing connect/request/overall deadlines; detached background tasks not aborted on timeout/cancellation.
+
+---
+
+## Cross-role failure-chain synthesis (Step 4b)
+
+Performed by the parent after verifying all three role reports. Look specifically for links **between** roles:
+- **Performance → Correctness:** a slow bulk op or lock hold triggers a timeout → cancellation/retry leaves partial work running → state machine reuses an ID or corrupts state.
+- **Input/Security → Availability:** one degenerate or oversized input triggers a panic, infinite retry, or head-of-line queue block affecting unrelated tenants/work.
+- **Security/Parsing → Persistence:** an unchecked value or swallowed parse error lands in durable storage and poisons every subsequent replay, replica, or restart.
+- **Deployment delta → Correctness/Availability:** a non-dev setting (DNS, TLS, signal, cardinality, container cap) breaks a control mechanism (probes, fencing, cleanup, fail-closed checks).
+
+---
+
+## Edge-case verification discipline (Step 4c)
+
+When a finding hinges on an edge case that can be tested locally without changing production code:
+1. Prefer **self-contained unit, parser, state-machine, or local-mock tests** (fast, deterministic, zero external infra).
+2. Run the test and record the actual result in `## Verification experiments`:
+   - **Confirmed:** reproduces the bug (record exact observed output/panic/assertion failure); becomes the regression test during `resolve`.
+   - **Disproved:** code handles the edge case safely (remove the finding from `## Issues` and document why it held).
+   - **Blocked:** requires unavailable live infra/hardware (keep the finding with `Latent` or exact precondition and record the ready-to-run test sketch).
+3. Remove temporary scratch tests after running unless `--keep-tests` was requested, so `review` mode leaves the source tree clean.
+
+---
+
+## Severity rubric
+
+| Severity | Prefix | Criteria |
+| --- | --- | --- |
+| **Critical** | `C1`, `C2`, … | Data loss, silent divergence/corruption, arbitrary query/code execution at a reachable boundary, or a stale/unauthorized actor destroying live data. |
+| **High** | `H1`, `H2`, … | Service/tenant outage (writes or reads wedged), OOM crash under realistic load, major availability break during a designed failure mode, or blocking a documented deployment mode. |
+| **Medium** | `M1`, `M2`, … | Correctness gap on a race or uncommon path, security/hardening gap at an internal or future boundary, bounded resource leak or scale bottleneck, or a stranded state requiring restart to heal. |
+| **Low** | `L1`, `L2`, … | Minor inefficiency, noisy logging, config edge case, missing test coverage, doc drift, or harmless race with safe fallback. |
+
+Mark **When:** `Live` (reproducible under current defaults) or `Latent (<exact precondition>)`.
+
+---
+
+## Decision rubric
+
+Create a decision (`D1`, `D2`, …) **only** when:
+1. More than one reasonable fix exists with meaningfully different trade-offs.
+2. The design docs and earlier reviews do not already settle it.
+3. The choice changes a documented rule, operator-visible behavior, public API/format, or safety-vs-availability balance.
+
+**"Why does this exist?" invariant check:** Before proposing to remove, bypass, or relax an existing lock, guard, serialization gate, check, or workaround, trace its comments, callers, and underlying library/protocol semantics to prove *what invariant it currently protects*. Never recommend removing a protective mechanism without proving the invariant still holds or specifying the replacement mechanism that preserves it.
+
+Every decision includes: **In one sentence**, **Surrounding context & data flow** (with a Mermaid diagram when ≥ 2 components/actors interact, plus how the recommended option changes it), **Options** (recommended first, in bold), and **Impact**.
+
+---
+
+## House conventions
+
+- Place the review next to the reviewed document (`<topic>-review.md` or `--out`).
+- **Intermediate artifacts:** every step writes markdown to one work directory (`<review-dir>/.review-work/<review-stem>/`, or `--workdir`); `00-run.md` holds the status ledger; steps 4 and 5 read only the artifacts, never conversation memory, so an interrupted run resumes from disk with `resume <workdir>`. Each artifact starts with `step`, `role`, `status: complete|partial`, `date`, `inputs`.
+- Reference code by relative file link and function/type name (never line numbers).
+- Use stable GitHub-compatible anchors (`## C1. <Title>`, `### D1. <Title>`); never duplicate `### Dn.` headings inside issue bodies — link to the top-level decision.
+- Verify all internal and cross-file markdown anchors resolve cleanly before finishing.
+- Never speculate: every kept issue cites a verified code path (and, where tested in Step 4c, an empirical outcome).
+
+---
+
+## Library-fact probes (reading cannot find these)
+
+Some findings depend on a framework, SDK, or protocol **default**, not on the code's own logic. A pure read never produces them; a probe does. When a locus touches a library boundary, the role agent records the question as a **proposed edge-case experiment** (Step 3) even if it cannot answer it, and Step 4c measures it:
+
+- **Transport caps and defaults:** max inbound/outbound message size, frame limits, connect/request/idle timeouts (and whether a configured `query_timeout` even applies to the engine in use), default retry/reconnect behaviour.
+- **Default reply shapes:** what a write returns by default (echoed record vs. `NONE`), what a transaction returns per statement, how errors are surfaced (per statement vs. whole request) — relevant to reply parsing and to any text classification of errors.
+- **Session/connection state:** which statements mutate per-connection state (`USE`/session variables) and therefore serialise or race across multiplexed requests.
+- **Persistence-engine limits:** transaction size caps, memory thresholds that switch the engine into a degraded mode, disk-full behaviour, delete-by-range cost per row.
+- **Concurrency primitives:** whether a `Notified`/`Watcher`-style primitive requires `enable()` before awaiting to not miss a notification; whether a timeout aborts or detaches the inner future.
+
+Each probe is written so it can be run as a self-contained scratch test (`E<n>`), and its result is recorded in `04-experiments.md` like any other experiment.
+
+---
+
+## `--known` re-verification table (Step 4a)
+
+When `--known <file>` is given, the parent builds this table in `04-verification.md` — one row per title, re-verified in source, never promoted on faith:
+
+```
+| known title (from --known) | where it lives now | verdict | new / linked issue |
+| --- | --- | --- | --- |
+| Router caps failover to 2 of 3 copies | router.rs::pick_pair | reproduced | → H4 |
+| Probe accepts HTTP 500 as healthy | layout.rs::probe | reproduced | → H1 (merged, flow step 6) |
+| serve ignores SIGTERM | main.rs::main | already fixed | — |
+| … | … | not reproducible (why) / untested (blocked) | — |
+```
+
+Verdicts: `reproduced`, `already fixed`, `not reproducible (why)`, `untested (blocked)`. A `--known` title marked `reproduced` must point at an issue in this review or at a linked sibling issue; a `not reproducible` or `untested` row is reported explicitly in Step 7 so nothing known is silently dropped.

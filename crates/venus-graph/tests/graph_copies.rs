@@ -1,0 +1,820 @@
+//! ss-cluster step-graph-copies.
+//! `cargo test -p venus-graph --test graph_copies --features fault` with profile `graph` up.
+//! SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use surrealastic::{Cluster, Config, Fault, Health, Layout, Monitor, Router};
+use venus_graph::{
+    commit_set_id, ensure_wiki, graph_database, lease_name, migrate_allocation, open_writer_with,
+    project, set_graph_copies, set_node_url, Doc, GraphOwner,
+};
+
+const MENTION: &str = "11111111-1111-4111-8111-111111111111";
+const SHARED: &str = "graphcopyword";
+/// Graph nodes: :28730 is node 0, :28734 node 4, :28735 node 5.
+const G0: (&str, u16, &str) = ("0", 28730, "surreal-graph");
+const G4: (&str, u16, &str) = ("4", 28734, "surreal-graph-1");
+const G5: (&str, u16, &str) = ("5", 28735, "surreal-graph-2");
+
+struct Env {
+    pool: sqlx::PgPool,
+    cluster: Cluster,
+    router: Router,
+    ws: String,
+    layout: tokio::sync::Mutex<Option<Layout>>,
+    owner: tokio::sync::Mutex<Arc<GraphOwner>>,
+    reruns: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(String, Vec<String>)>>,
+    rerun_tx: tokio::sync::mpsc::UnboundedSender<(String, Vec<String>)>,
+    holders: std::sync::atomic::AtomicU32,
+    jobs: std::sync::atomic::AtomicU32,
+    bodies: Mutex<std::collections::HashMap<String, Vec<Doc>>>,
+}
+
+/// One test: the scenarios stop, pause, and wipe shared containers, so they
+/// run in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn graph_copies_live() {
+    let env = build_env().await;
+    let watch = Cluster::connect(&world().pg, config()).await.expect("monitor cluster");
+    let monitor = Monitor::start(watch, "graph-monitor").await.expect("monitor");
+    wait_for("monitor", Duration::from_secs(15), || async { monitor.holds() }).await;
+    majority_ack(&env).await;
+    fresh_read(&env).await;
+    short_of_ack(&env).await;
+    no_lost_ack(&env).await;
+    divergent(&env).await;
+    quorum_wait(&env).await;
+    monitor.shutdown().await;
+}
+
+async fn build_env() -> Env {
+    let world = world();
+    let ws = format!("gcp{}", std::process::id());
+    wait_sql(&world.pg).await;
+    migrate_allocation(&world.pg).await.expect("migrate");
+    set_node_url(&world.pg, "0", "http://127.0.0.1:28730")
+        .await
+        .expect("graph url");
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let cluster = Cluster::connect(&world.pg, config()).await.expect("cluster");
+    let (rerun_tx, reruns) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::start(cluster.clone()).await.expect("router");
+    let pool = sqlx::PgPool::connect(&world.pg).await.expect("pool");
+    let env = Env {
+        pool,
+        cluster,
+        router,
+        ws,
+        layout: tokio::sync::Mutex::new(None),
+        owner: tokio::sync::Mutex::new(Arc::new(GraphOwner::default())),
+        reruns: tokio::sync::Mutex::new(reruns),
+        rerun_tx,
+        holders: std::sync::atomic::AtomicU32::new(0),
+        jobs: std::sync::atomic::AtomicU32::new(0),
+        bodies: Mutex::new(std::collections::HashMap::new()),
+    };
+    take_over(&env).await;
+    write(&env, "seed").await;
+    // Graph copies 2 and 3 join the history on :28730 (snapshot or replay,
+    // then catch-up), and the set acks on two.
+    set_graph_copies(&world.pg, &env.ws, 3).await.expect("graph copies");
+    let (copies, ack): (i32, i32) =
+        sqlx::query_as("SELECT copies, ack FROM repl_set WHERE set_id = $1")
+            .bind(commit_set_id(&env.ws))
+            .fetch_one(&env.pool)
+            .await
+            .expect("graph set");
+    assert_eq!((copies, ack), (3, 2), "graph set policy");
+    wait_for("graph copies in_sync", Duration::from_secs(60), || async {
+        graph_states(&env).await == vec!["in_sync"; 3]
+    })
+    .await;
+    wait_health(&env, "graph", Health::Green, Duration::from_secs(10)).await;
+    write(&env, "joined").await;
+    env
+}
+
+fn config() -> Config {
+    let mut config = Config::from_env();
+    config.lease = Duration::from_secs(10);
+    config.renew = Duration::from_secs(3);
+    config.probe = Duration::from_secs(1);
+    config.down = Duration::from_secs(3);
+    // No fourth graph node exists, so no replacement could be placed anyway.
+    config.reallocate_delay = Duration::from_secs(3600);
+    config.map_reload = Duration::from_secs(2);
+    config.retain_log = false;
+    config.verify = Duration::ZERO;
+    config
+}
+
+/// Drop the current writer, expire its lease, and open a new one under a new
+/// holder, so the fence moves.
+async fn take_over(env: &Env) {
+    let mut slot = env.layout.lock().await;
+    if let Some(old) = slot.take() {
+        drop(old);
+        env.cluster
+            .expire_lease(&lease_name(&env.ws))
+            .await
+            .expect("expire lease");
+    }
+    let n = env.holders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owner = Arc::new(GraphOwner::with_rerun(env.rerun_tx.clone()));
+    *env.owner.lock().await = Arc::clone(&owner);
+    let layout = open_writer_with(&env.cluster, &env.ws, &format!("graph-writer-{n}"), owner)
+        .await
+        .expect("open")
+        .expect("lease");
+    *slot = Some(layout);
+}
+
+/// Majority ack: with :28735 stopped, entries ack on :28730 and :28734
+/// (yellow). With :28734 stopped too, writes wait and reads still answer from
+/// :28730 (red). Both back: the waiting write returns and the set is green.
+async fn majority_ack(env: &Env) {
+    let stopped5 = stop(&[G5.2]);
+    let lsn = tokio::time::timeout(Duration::from_secs(15), write(env, "two-of-three"))
+        .await
+        .expect("Majority ack: the write waited with two copies up");
+    assert!(position(env, G0).await.0 >= lsn, "Majority ack: :28730 did not ack {lsn}");
+    assert!(position(env, G4).await.0 >= lsn, "Majority ack: :28734 did not ack {lsn}");
+    wait_health(env, "graph", Health::Yellow, Duration::from_secs(15)).await;
+    let stopped4 = stop(&[G4.2]);
+    let pending = tokio::spawn({
+        let docs = docs_for("one-of-three", &next_ids(env));
+        let job = format!("job-one-of-three-{}", env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+        let layout = env.layout.lock().await;
+        // Run the write on its own task with a raw pointer to the layout the
+        // test keeps alive until the task ends.
+        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        async move { project(layout, &job, &docs).await }
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!pending.is_finished(), "Majority ack: a write acked on one copy of three");
+    let read = env
+        .router
+        .read_set(&commit_set_id(&env.ws), "SELECT VALUE id FROM page LIMIT 1", None, None, Duration::from_secs(2))
+        .await;
+    assert!(read.is_ok(), "Majority ack: reads stopped with one copy: {read:?}");
+    wait_health(env, "graph", Health::Red, Duration::from_secs(15)).await;
+    drop(stopped4);
+    wait_port(G4.1);
+    let lsn = tokio::time::timeout(Duration::from_secs(30), pending)
+        .await
+        .expect("Majority ack: the waiting write never returned")
+        .unwrap()
+        .expect("Majority ack: waiting write");
+    assert!(position(env, G4).await.0 >= lsn);
+    drop(stopped5);
+    wait_port(G5.1);
+    wait_for("Majority ack: green again", Duration::from_secs(60), || async {
+        graph_states(env).await == vec!["in_sync"; 3]
+    })
+    .await;
+    wait_health(env, "graph", Health::Green, Duration::from_secs(10)).await;
+}
+
+/// Fresh read: :28735 holds every send, so it stays behind. A read with
+/// `min_lsn` of the last acked entry never returns from it.
+async fn fresh_read(env: &Env) {
+    let set = commit_set_id(&env.ws);
+    env.cluster.set_fault(&set, G5.0, Some(Fault::HoldSend));
+    let lsn = write(env, "fresh").await;
+    assert!(position(env, G5).await.0 < lsn, "Fresh read: :28735 is not behind");
+    for _ in 0..40 {
+        let text = env
+            .router
+            .read_set(&set, "SELECT VALUE applied_lsn FROM _repl:state", None, Some(lsn), Duration::from_secs(2))
+            .await
+            .expect("Fresh read");
+        let seen = leading_number(&text);
+        assert!(seen >= lsn, "Fresh read: answered at {seen}, below {lsn}: {text}");
+    }
+    env.cluster.set_fault(&set, G5.0, None);
+    wait_for("Fresh read: :28735 caught up", Duration::from_secs(30), || async {
+        position(env, G5).await.0 >= lsn && graph_states(env).await == vec!["in_sync"; 3]
+    })
+    .await;
+}
+
+/// Short of ack: `ack` 2, :28735 down, :28734 refuses the body. :28730 keeps
+/// it, :28734 is rebuilt from it, and the call returns `Ok` at the same lsn
+/// with the entry on two copies. `lost` is not called.
+async fn short_of_ack(env: &Env) {
+    let set = commit_set_id(&env.ws);
+    let lost_before = env.owner.lock().await.lost_jobs().len();
+    let stopped5 = stop(&[G5.2]);
+    env.cluster.set_fault(&set, G4.0, Some(Fault::RejectEntry));
+    let head = position(env, G0).await.0;
+    let lsn = tokio::time::timeout(Duration::from_secs(60), write(env, "refused"))
+        .await
+        .expect("Short of ack: the call never returned");
+    env.cluster.set_fault(&set, G4.0, None);
+    assert_eq!(lsn, head + 1, "Short of ack: the entry moved to another lsn");
+    assert!(position(env, G0).await.0 >= lsn, "Short of ack: :28730 lost the entry");
+    assert!(position(env, G4).await.0 >= lsn, "Short of ack: :28734 was not rebuilt");
+    assert_eq!(tag_at(env, G0, lsn).await, tag_at(env, G4, lsn).await, "Short of ack: copies differ at {lsn}");
+    assert_eq!(env.owner.lock().await.lost_jobs().len(), lost_before, "Short of ack: lost was called");
+    drop(stopped5);
+    wait_port(G5.1);
+    wait_for("Short of ack: all in_sync", Duration::from_secs(60), || async {
+        graph_states(env).await == vec!["in_sync"; 3]
+    })
+    .await;
+}
+
+/// No lost ack: an entry acked on two copies, then one of them wiped. After a
+/// takeover the entry is on the reference and on the rebuilt copy.
+async fn no_lost_ack(env: &Env) {
+    let stopped5 = stop(&[G5.2]);
+    let lsn = write(env, "acked").await;
+    let tag = tag_at(env, G0, lsn).await;
+    wipe(env, G4).await;
+    take_over(env).await;
+    drop(stopped5);
+    wait_port(G5.1);
+    wait_for("No lost ack: rebuilt", Duration::from_secs(60), || async {
+        graph_states(env).await == vec!["in_sync"; 3] && position(env, G4).await.0 >= lsn
+    })
+    .await;
+    for node in [G0, G4, G5] {
+        assert_eq!(tag_at(env, node, lsn).await, tag, "No lost ack: {} lacks the acked entry", node.1);
+    }
+}
+
+/// Divergent: an entry commits on :28735 only, under the old fence. :28735 is
+/// paused, a new writer takes over on :28730 and :28734 and writes one entry.
+/// :28735 resumes, replies `divergent`, its job reaches `lost` and is re-run,
+/// and :28735 is rebuilt to the reference's position. The reference log does
+/// not hold the old body.
+async fn divergent(env: &Env) {
+    let set = commit_set_id(&env.ws);
+    let head = position(env, G0).await.0;
+    env.cluster.set_fault(&set, G0.0, Some(Fault::DropConnection));
+    env.cluster.set_fault(&set, G4.0, Some(Fault::DropConnection));
+    let job = format!("job-divergent-{}", env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let docs = docs_for("divergent", &next_ids(env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let stuck = {
+        let layout = env.layout.lock().await;
+        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        let job = job.clone();
+        tokio::spawn(async move { project(layout, &job, &docs).await })
+    };
+    wait_for("Divergent: :28735 alone holds the entry", Duration::from_secs(15), || async {
+        position(env, G5).await.0 == head + 1
+    })
+    .await;
+    stuck.abort();
+    let _ = stuck.await;
+    let paused = pause(&[G5.2]);
+    // The old writer goes before the faults clear: otherwise its resend lands
+    // on :28730 and the entry is legitimately acked on two copies.
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("expire lease");
+    env.cluster.set_fault(&set, G0.0, None);
+    env.cluster.set_fault(&set, G4.0, None);
+    take_over(env).await;
+    assert_eq!(position(env, G0).await.0, head, "Divergent: the claim kept the unacked entry");
+    let lsn = write(env, "after-takeover").await;
+    assert_eq!(lsn, head + 1, "Divergent: the new writer did not reuse the lsn");
+    drop(paused);
+    // The next entry reaches :28735 on a different fence at head + 1.
+    write(env, "after-resume").await;
+    let (_, jobs) = tokio::time::timeout(Duration::from_secs(60), async {
+        env.reruns.lock().await.recv().await.expect("rerun")
+    })
+    .await
+    .expect("Divergent: lost was not called");
+    assert_eq!(jobs, vec![job.clone()], "Divergent: lost got {jobs:?}");
+    // Before the re-run, no copy of the reference holds the old body.
+    assert!(!log_tags(env, G0).await.contains(&job), "Divergent: the reference holds the old body");
+    let docs = env.bodies.lock().unwrap()[&job].clone();
+    let rerun = {
+        let layout = env.layout.lock().await;
+        project(layout.as_ref().unwrap(), &job, &docs).await.expect("Divergent: re-run")
+    };
+    wait_for("Divergent: :28735 rebuilt to the reference", Duration::from_secs(60), || async {
+        position(env, G5).await == position(env, G0).await && position(env, G0).await.0 >= rerun
+    })
+    .await;
+    let tags = log_tags(env, G0).await;
+    assert_eq!(tags.iter().filter(|tag| *tag == &job).count(), 1, "Divergent: {tags:?}");
+    wait_for("Divergent: all in_sync", Duration::from_secs(30), || async {
+        graph_states(env).await == vec!["in_sync"; 3]
+    })
+    .await;
+}
+
+/// Quorum wait: :28734 is ahead of :28730 (an entry acked on :28734 and
+/// :28735). With only :28730 reachable, a new writer's takeover waits. When
+/// :28734 returns, the takeover picks it, the higher of the two.
+async fn quorum_wait(env: &Env) {
+    let set = commit_set_id(&env.ws);
+    env.cluster.set_fault(&set, G0.0, Some(Fault::DropConnection));
+    let lsn = write(env, "ahead").await;
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    env.cluster.set_fault(&set, G0.0, None);
+    assert!(position(env, G0).await.0 < lsn, "Quorum wait: :28730 is not behind");
+    let stopped = stop(&[G4.2, G5.2]);
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("expire lease");
+    let claim = tokio::spawn({
+        let cluster = env.cluster.clone();
+        let ws = env.ws.clone();
+        let owner = Arc::new(GraphOwner::with_rerun(env.rerun_tx.clone()));
+        async move { open_writer_with(&cluster, &ws, "graph-writer-quorum", owner).await }
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!claim.is_finished(), "Quorum wait: the takeover chose a reference from one copy");
+    let mut stopped = stopped;
+    let g4 = stopped.0.remove(0);
+    let _ = docker(&["start", &g4]);
+    wait_port(G4.1);
+    let layout = tokio::time::timeout(Duration::from_secs(60), claim)
+        .await
+        .expect("Quorum wait: the takeover never returned")
+        .unwrap()
+        .expect("Quorum wait: open")
+        .expect("Quorum wait: lease");
+    wait_for("Quorum wait: :28730 filled from :28734", Duration::from_secs(30), || async {
+        position(env, G0).await.0 >= lsn
+    })
+    .await;
+    *env.layout.lock().await = Some(layout);
+    drop(stopped);
+    wait_port(G5.1);
+    let next = write(env, "after-quorum").await;
+    assert_eq!(next, lsn + 1, "Quorum wait: the head is not :28734's");
+    wait_for("Quorum wait: all in_sync", Duration::from_secs(60), || async {
+        graph_states(env).await == vec!["in_sync"; 3]
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+
+fn next_ids(env: &Env) -> Vec<String> {
+    let n = env.jobs.load(std::sync::atomic::Ordering::Relaxed);
+    vec![format!("gcpa{n}"), format!("gcpb{n}")]
+}
+
+fn docs_for(tag: &str, ids: &[String]) -> Vec<Doc> {
+    ids.iter().map(|id| doc(id, &format!("{SHARED} {tag}"))).collect()
+}
+
+/// One job through the current writer. Returns its graph lsn.
+async fn write(env: &Env, tag: &str) -> i64 {
+    let n = env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ids = vec![format!("gcpa{n}"), format!("gcpb{n}")];
+    let docs = docs_for(tag, &ids);
+    let job = format!("job-{tag}-{n}");
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let layout = env.layout.lock().await;
+    project(layout.as_ref().expect("writer"), &job, &docs)
+        .await
+        .unwrap_or_else(|err| panic!("write {tag}: {err:#}"))
+}
+
+/// `(applied_lsn, applied_fence)` on one graph copy, or `(0, 0)`.
+async fn position(env: &Env, node: (&str, u16, &str)) -> (i64, i64) {
+    let database = copy_database(env, node.0).await;
+    let out = sql_quiet(
+        node.1,
+        &format!("USE NS graph DB `{database}`; SELECT applied_lsn, applied_fence FROM _repl:state;"),
+    );
+    let Some(out) = out else { return (0, 0) };
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    let row = value
+        .as_array()
+        .and_then(|results| results.last())
+        .and_then(|last| last.get("result"))
+        .and_then(|rows| rows.as_array())
+        .and_then(|rows| rows.first())
+        .cloned()
+        .unwrap_or_default();
+    (
+        row.get("applied_lsn").and_then(serde_json::Value::as_i64).unwrap_or(0),
+        row.get("applied_fence").and_then(serde_json::Value::as_i64).unwrap_or(0),
+    )
+}
+
+async fn tag_at(env: &Env, node: (&str, u16, &str), lsn: i64) -> String {
+    let database = copy_database(env, node.0).await;
+    let out = sql_quiet(node.1, &format!("USE NS graph DB `{database}`; SELECT VALUE tag FROM ONLY _repl_log:{lsn};"))
+        .unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    value
+        .as_array()
+        .and_then(|results| results.last())
+        .and_then(|last| last.get("result"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn log_tags(env: &Env, node: (&str, u16, &str)) -> Vec<String> {
+    let database = copy_database(env, node.0).await;
+    let out = sql_quiet(node.1, &format!("USE NS graph DB `{database}`; SELECT VALUE tag FROM _repl_log;"))
+        .unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    value
+        .as_array()
+        .and_then(|results| results.last())
+        .and_then(|last| last.get("result"))
+        .and_then(|rows| rows.as_array())
+        .map(|rows| rows.iter().filter_map(|tag| tag.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Remove a graph copy's database, as a wiped volume would.
+async fn wipe(env: &Env, node: (&str, u16, &str)) {
+    let database = copy_database(env, node.0).await;
+    sql(node.1, &format!("USE NS graph; REMOVE DATABASE IF EXISTS `{database}`;"));
+}
+
+async fn copy_database(env: &Env, node: &str) -> String {
+    sqlx::query_scalar::<_, Option<String>>("SELECT database FROM repl_copy WHERE set_id = $1 AND node_id = $2")
+        .bind(commit_set_id(&env.ws))
+        .bind(node)
+        .fetch_optional(&env.pool)
+        .await
+        .expect("copy database")
+        .flatten()
+        .unwrap_or_else(|| graph_database(&env.ws))
+}
+
+/// Graph copy states, in node order (0, 4, 5).
+async fn graph_states(env: &Env) -> Vec<String> {
+    sqlx::query_scalar("SELECT state FROM repl_copy WHERE set_id = $1 ORDER BY node_id")
+        .bind(commit_set_id(&env.ws))
+        .fetch_all(&env.pool)
+        .await
+        .expect("graph states")
+}
+
+fn leading_number(text: &str) -> i64 {
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0)
+}
+
+fn sql_quiet(port: u16, body: &str) -> Option<String> {
+    let url = format!("http://127.0.0.1:{port}/sql");
+    let out = Command::new("curl")
+        .args([
+            "-sS", "--max-time", "5", "-u", "venus:venus", "-H", "Accept: application/json",
+            "-H", "Content-Type: text/plain", "--data-binary", body, &url,
+        ])
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn doc(doc_id: &str, body: &str) -> Doc {
+    Doc {
+        doc_id: doc_id.to_string(),
+        git_path: format!("docs/{doc_id}.md"),
+        title: format!("Title {doc_id}"),
+        indexed_sha: "sha".to_string(),
+        heading: "Heading".to_string(),
+        body: body.to_string(),
+        extra_headings: Vec::new(),
+        mention: MENTION.to_string(),
+        remove: false,
+    }
+}
+
+async fn wait_for<F, Fut>(what: &str, within: Duration, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + within;
+    loop {
+        if check().await {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: not within {within:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn wait_health(env: &Env, pool: &str, want: Health, within: Duration) {
+    let deadline = Instant::now() + within;
+    loop {
+        let health = env.cluster.pool_health(pool).await.expect("health");
+        if health == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Health {pool}: {health:?}, want {want:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn wait_sql(pg: &str) {
+    for _ in 0..40 {
+        if let Ok(pool) = sqlx::PgPool::connect(pg).await {
+            if sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(&pool)
+                .await
+                .is_ok()
+            {
+                pool.close().await;
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("postgres pool {pg}");
+}
+
+struct World {
+    pg: String,
+}
+
+fn world() -> &'static World {
+    static WORLD: OnceLock<World> = OnceLock::new();
+    WORLD.get_or_init(|| {
+        for name in [
+            "venus-surreal-graph",
+            "venus-surreal-search-0",
+            "venus-surreal-search-1",
+            "venus-surreal-graph-1",
+            "venus-surreal-graph-2",
+        ] {
+            let listed = docker(&["ps", "-aq", "--filter", &format!("name={name}")]);
+            for id in String::from_utf8_lossy(&listed.stdout).split_whitespace() {
+                let _ = docker(&["unpause", id]);
+                let _ = docker(&["start", id]);
+                wait_healthy(id);
+            }
+        }
+        graph_up(&[
+            "surreal-graph",
+            "surreal-search-0",
+            "surreal-search-1",
+            "surreal-graph-1",
+            "surreal-graph-2",
+        ]);
+        for port in [28730_u16, 28731, 28732, 28734, 28735] {
+            wait_port(port);
+        }
+        let name = format!("venus-gcopies-pg-{}", std::process::id());
+        let _ = docker(&["rm", "-f", &name]);
+        let started = docker(&[
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "-e",
+            "POSTGRES_USER=venus",
+            "-e",
+            "POSTGRES_PASSWORD=venus",
+            "-e",
+            "POSTGRES_DB=venus",
+            "-p",
+            "127.0.0.1::5432",
+            "postgres:16",
+        ]);
+        assert!(
+            started.status.success(),
+            "{}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let mapped = docker(&["port", &name, "5432"]);
+        let host_port = published_port(&mapped.stdout);
+        wait_pg(&name);
+        *PG_NAME.lock().unwrap_or_else(|err| err.into_inner()) = name;
+        unsafe {
+            atexit(remove_pg);
+        }
+        World {
+            pg: format!("postgres://venus:venus@127.0.0.1:{host_port}/venus?sslmode=disable"),
+        }
+    })
+}
+
+fn published_port(stdout: &[u8]) -> u16 {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .find_map(|line| line.trim().rsplit(':').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("port map {}", String::from_utf8_lossy(stdout)))
+}
+
+fn sql(port: u16, body: &str) -> String {
+    let url = format!("http://127.0.0.1:{port}/sql");
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "30",
+            "-u",
+            "venus:venus",
+            "-H",
+            "Accept: application/json",
+            "-H",
+            "Content-Type: text/plain",
+            "--data-binary",
+            body,
+            &url,
+        ])
+        .output()
+        .unwrap_or_else(|err| panic!("curl {url}: {err}"));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "sql :{port} failed: {}\n{text}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text
+}
+
+struct Paused(Vec<String>);
+impl Drop for Paused {
+    fn drop(&mut self) {
+        for id in &self.0 {
+            let _ = docker(&["unpause", id]);
+        }
+    }
+}
+
+fn pause(services: &[&str]) -> Paused {
+    let ids: Vec<String> = services.iter().map(|service| service_id(service)).collect();
+    for id in &ids {
+        let out = docker(&["pause", id]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Paused(ids)
+}
+
+struct Stopped(Vec<String>);
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        for id in &self.0 {
+            let _ = docker(&["start", id]);
+        }
+    }
+}
+
+fn stop(services: &[&str]) -> Stopped {
+    let ids: Vec<String> = services.iter().map(|service| service_id(service)).collect();
+    for id in &ids {
+        let out = docker(&["stop", id]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Stopped(ids)
+}
+
+fn graph_up(services: &[&str]) {
+    let mut args = vec![
+        "compose",
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "300",
+    ];
+    args.extend_from_slice(services);
+    for attempt in 1..=5 {
+        for service in services {
+            wait_healthy(&format!("venus-{service}-1"));
+        }
+        let out = docker(&args);
+        if out.status.success() {
+            return;
+        }
+        assert!(
+            attempt < 5,
+            "docker {}\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn wait_healthy(id: &str) {
+    for _ in 0..60 {
+        let out = docker(&[
+            "inspect",
+            "-f",
+            "{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
+            id,
+        ]);
+        if String::from_utf8_lossy(&out.stdout).trim() != "true unhealthy" {
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn wait_port(port: u16) {
+    for _ in 0..240 {
+        if surreal_on(port) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    panic!(":{port} did not become healthy");
+}
+
+fn surreal_on(port: u16) -> bool {
+    let Ok(out) = Command::new("curl")
+        .args([
+            "-sI",
+            "--max-time",
+            "2",
+            &format!("http://127.0.0.1:{port}/health"),
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    text.contains("200") && !text.contains("nginx")
+}
+
+fn wait_pg(name: &str) {
+    for _ in 0..60 {
+        if docker(&["exec", name, "pg_isready", "-U", "venus", "-d", "venus"])
+            .status
+            .success()
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    panic!("postgres did not become ready");
+}
+
+fn service_id(service: &str) -> String {
+    let out = docker(&["compose", "ps", "-q", service]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn docker(args: &[&str]) -> Output {
+    Command::new("docker")
+        .args(args)
+        .current_dir(repo_root())
+        .output()
+        .unwrap_or_else(|err| panic!("docker {}: {err}", args.join(" ")))
+}
+
+static PG_NAME: Mutex<String> = Mutex::new(String::new());
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> i32;
+}
+
+extern "C" fn remove_pg() {
+    let Ok(name) = PG_NAME.lock() else { return };
+    if !name.is_empty() {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", name.as_str()])
+            .output();
+    }
+}

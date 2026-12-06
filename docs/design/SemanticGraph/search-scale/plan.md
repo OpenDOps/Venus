@@ -17,7 +17,7 @@ Steps 4–11 run on two search nodes and one graph node, so a search copy can be
 
 ## Where the board is
 
-Steps 1–10 are done (step 9 on 2026-11-01, step 10 on 2026-11-30). [Step 10](#10-step-recover) needs a reaudit before [step 11](#11-step-monitor). Steps 11–15 are not started. [M4](../../M4/README.md) is closed. Detail per step is the [summary](#steps-summary) below.
+Steps 1–13 are done (step 9 on 2026-11-01, step 10 on 2026-11-30, step 11 on 2026-12-03, steps 12 and 13 on 2026-12-04). Steps 14 and 15 are not started. [M4](../../M4/README.md) is closed. Detail per step is the [summary](#steps-summary) below.
 
 **Shipped.** Compose profile `graph` runs SurrealDB `v2.7.0`: one graph node (`:28730`, namespace `graph`, no `SEARCH` index) and two search nodes (`:28731`, `:28732`, namespace `search` only), one volume and a 1 GB cap each. Both search nodes have the BM25 indexes. Postgres holds the fixture wiki in `layout_db` (`shard_count` 2, `replica_count` 1); `search_cluster`, `search_node`, and `search_allocation` are gone. `crates/surrealastic` replicates any SurrealDB database and lays one out: the `repl_*` map, `layout_db`, a fenced writer lease, a guarded `_repl_log` in the same transaction as the data, fan-out with ack, rendezvous placement, and TLS. A layout write commits on one set, records each item in `_layout_item` and the commit’s item list in `_layout_commit`, then applies by `key % shard_count`, including a cursor entry on a shard with no items. A shard that cannot ack stays queued and is rebuilt from `_layout_commit` after its cursor. Refill reads the item table, not a sibling shard. The crate has no page, doc, or field hash. `venus-graph` projects one job with one `layout.write`: `hkey` is the item key, `doc_id` is the item, and `serve` holds `writer:{ws}`. After `last_flushed` commits, the sidecar upserts `graph_jobs`. `serve` claims that row with `SKIP LOCKED` and, with no fixture, records the sha. `serve` also starts the search router. `venus_graph::search` and `venus_graph::exact` read through it: a named doc is one shard, and a query does not read Postgres.
 
@@ -27,10 +27,10 @@ Steps 1–10 are done (step 9 on 2026-11-01, step 10 on 2026-11-30). [Step 10](#
 |---|---|---|
 | **Venus** (`venus-graph`) | [6](#6-step-project) one `layout.write` per job, `hkey` as the item key, migrate into `layout_db`, `serve` holds the writer lease. [7](#7-step-enqueue) `graph_jobs` after flush; `serve` claims with `SKIP LOCKED` while it holds the writer lease. [8](#8-step-query) the router: merged `@@`, one shard for a named doc, hedge, failover, hydrate. [9](#9-step-heading-keys) heading record ids, hydrate by `rid`. | — |
 | **Layout** (surrealastic) | [5](#5-step-layout) commit set, `_layout_item`, `_layout_commit`, shard cursor, queued apply, refill, `schema` hook. [10](#10-step-recover) refill after a trimmed log, queue rebuild on takeover, a divergent shard copy refilled from the commit set. | [15](#15-step-split) split and rebuild. |
-| **Replication** (surrealastic) | [4](#4-step-repl-core) log, fence, fan-out, placement. [10](#10-step-recover) catch-up, snapshot, takeover fence, occupied lsn, hole fill, divergence, retention. | [13](#13-step-graph-copies) graph ack 2 of 3. |
-| **Graph commit set** | One node, the graph schema, and one commit per job (`page.hkey`, headings, mentions, edges, `_layout_item`). | [13](#13-step-graph-copies) three copies. [14](#14-step-backup) archive and restore. |
-| **Search shards** | Two nodes. One database per shard copy. Items land by `hkey % shard_count`, each row carrying `indexed_sha`. | [12](#12-step-third-node) the third node, replacement, `removed`. |
-| **Postgres** | `repl_lease`, `repl_node`, `repl_set`, `repl_copy`, `layout_db`. Step 3’s `search_cluster` has been carried into `layout_db`. | [11](#11-step-monitor) node state. [12](#12-step-third-node) `repl_node_seq`. |
+| **Replication** (surrealastic) | [4](#4-step-repl-core) log, fence, fan-out, placement. [10](#10-step-recover) catch-up, snapshot, takeover fence, occupied lsn, hole fill, divergence, retention. [13](#13-step-graph-copies) graph ack 2 of 3, majority takeover, divergence found at catch-up. | — |
+| **Graph commit set** | Three copies with `GRAPH_COPIES=3` ([13](#13-step-graph-copies)), acked on two. The graph schema, and one commit per job (`page.hkey`, headings, mentions, edges, `_layout_item`). | [14](#14-step-backup) archive and restore. |
+| **Search shards** | Three nodes ([12](#12-step-third-node)): join, replacement after the delay, draining, `removed`. One database per shard copy. Items land by `hkey % shard_count`, each row carrying `indexed_sha`. | — |
+| **Postgres** | `repl_lease`, `repl_node`, `repl_set`, `repl_copy`, `layout_db`. Step 3’s `search_cluster` has been carried into `layout_db`. [11](#11-step-monitor) node state from the monitor, positions from the sweep. [12](#12-step-third-node) `repl_node_seq`, state `removed`. | — |
 
 **Further, by step.**
 
@@ -173,10 +173,10 @@ What each step **adds** to the product (not how to test it — that is under eac
 | [7](#7-step-enqueue)      | [`step-enqueue`](#7-step-enqueue)           | ✅ **done.** `graph_jobs` after flush. A down cluster does not fail a flush. One writer claims the row. |
 | [8](#8-step-query)        | [`step-query`](#8-step-query)               | ✅ **done.** Router: map cache, two choices, hedge, failover, `min_lsn`, merge, hydrate. A named doc reads one set. |
 | [9](#9-step-heading-keys) | [`step-heading-keys`](#9-step-heading-keys) | ✅ **done.** Heading id `heading:[docId, blockId]`. Hydrate matches `rid`, so two headings of one doc stay two hits. |
-| [10](#10-step-recover)      | [`step-recover`](#10-step-recover)           | ✅ **done.** Needs a reaudit before [step 11](#11-step-monitor). [Recover](./recover.md). |
-| [11](#11-step-monitor)      | [`step-monitor`](#11-step-monitor)           | **pending.** Monitor lease, probes, node states, position sweep, writer reactions.           |
-| [12](#12-step-third-node) | [`step-third-node`](#12-step-third-node)    | **pending.** Third node joins by rendezvous, replacement after the delay, draining, `removed` state, ids never reused. R stays 1. |
-| [13](#13-step-graph-copies) | [`step-graph-copies`](#13-step-graph-copies) | **pending.** Three graph copies, ack 2 of 3, quorum takeover, graph `lost`.               |
+| [10](#10-step-recover)      | [`step-recover`](#10-step-recover)           | ✅ **done.** [Recover](./recover.md); reaudited in [recover-spec-review](./recover-spec-review.md). |
+| [11](#11-step-monitor)      | [`step-monitor`](#11-step-monitor)           | ✅ **done.** Monitor lease, probes, node states, position sweep, writer reactions.           |
+| [12](#12-step-third-node) | [`step-third-node`](#12-step-third-node)    | ✅ **done.** Third node joins by rendezvous, replacement after the delay, draining, `removed` state, ids never reused. R stays 1. |
+| [13](#13-step-graph-copies) | [`step-graph-copies`](#13-step-graph-copies) | ✅ **done.** Three graph copies, ack 2 of 3, quorum takeover, graph `lost`.               |
 | [14](#14-step-backup)     | [`step-backup`](#14-step-backup)            | **pending.** Log archive, nightly export, point-in-time restore, graph `rebuild`.            |
 | [15](#15-step-split)      | [`step-split`](#15-step-split)              | **pending.** Split by doubling, epoch rebuild, trigger, cap.                                 |
 
@@ -758,7 +758,7 @@ Venus search on it:
 | **title**     | Catch-up, snapshot, takeover, divergence, retention     |
 | **dependsOn** | `step-project`                                          |
 | **kind**      | implement                                               |
-| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`). [Recover](./recover.md). Needs a reaudit before [step 11](#11-step-monitor). |
+| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`). [Recover](./recover.md). Reaudit: [recover-spec-review](./recover-spec-review.md). |
 
 
 #### Work
@@ -832,7 +832,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | **title**     | Monitor, node states, writer reactions                  |
 | **dependsOn** | `step-recover`                                          |
 | **kind**      | implement                                               |
-| **status**    | **pending** ([board](./SS.state.yaml); breakpoint `human`) |
+| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`). `surrealastic::Monitor`, started by `serve`. Open review items: [monitor-issues](./monitor-issues.md). |
 
 
 #### Work
@@ -843,6 +843,8 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 - Writers react: `down` → stop sending to that node’s copies, mark them `lagging`, start the replacement delay (used in step 12); `up` → catch up its lagging copies.
 - Routers prefer copies not on `suspect` nodes.
 - Position sweep: every 30 s the writer reads `_repl:state` of copies it has not written recently and updates `repl_copy.applied_lsn` when it changed.
+- Shipped as `surrealastic::Monitor` (lease `monitor`, guarded node-state writes), the layout's `repl_map` listener (`down` → `lagging`, no entries or catch-up; `up` → probe round now; `Layout::down_for` for step 12), `Writer::sweep_positions` every `REPL_SWEEP_MS`, and `Cluster::pool_health`. `serve` keeps running without a writer lease so it can take `monitor` over.
+- Review fixes: the monitor reads `_repl:state` on a socket of its own (2 s to dial, 400 ms to read), so slow maintenance reads on a healthy node do not make it miss probes. `serve` names its holder from `VENUS_GRAPH_HOLDER`, else host, pid, and start time, so two containers with pid 1 never share a lease. The sweep runs on its own task, skips copies on `down` nodes, and reads every copy at once. A copy wiped while silent at a claim is rebuilt from 1 even though the sweep stored a higher position (`recover`: `a_swept_position_does_not_stand_in_for_a_wiped_copy`).
 
 
 
@@ -867,7 +869,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | Health           | Green with all up; yellow with :28732 down; red for search with both search nodes down; green again after restart. |
 
 
-- **How:** `cargo test -p venus-graph --test monitor` with profile `graph` up.
+- **How:** `cargo test -p venus-graph --test monitor` with profile `graph` up. Before closing the step, also run `cargo test -p surrealastic --features fault --test live --test layout_live --test recover` and `cargo test -p venus-graph --test query`. They cover the writer's reaction to node states and the router. Flaky and weak tests are scheduled in [test-hardening](./test-hardening.md).
 
 
 
@@ -886,7 +888,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | **title**     | Third search node joins; replacement; draining          |
 | **dependsOn** | `step-monitor`                                          |
 | **kind**      | implement                                               |
-| **status**    | **pending** ([board](./SS.state.yaml); breakpoint `human`) |
+| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`). Placement in each layout (`REPL_PLACE`), `Cluster::join_node`, `drain_node`, `remove_node`. |
 
 
 #### Work
@@ -896,6 +898,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 - Join ([scale.md — replacement and join](../scale.md#replacement-and-join)): insert `repl_node` 3 with its id from `repl_node_seq` (an id that has a row is refused), pool `search`, `NOTIFY repl_map`. Each writer recomputes rendezvous homes. Where node 3 is now a home, a `joining` copy is filled by snapshot from an in-sync copy plus catch-up and becomes `in_sync`. Only then is the copy that dropped out removed and its database dropped.
 - Replacement: a node `down` past `REPL_REALLOCATE_DELAY_MS` gets, for each of its sets, a `joining` copy on the next ranked node that is not `down`, not draining, and in an unused zone, filled by snapshot and catch-up. When the original home is back and `in_sync`, the replacement is removed. When an operator sets the dead node `removed`, the replacement is already the next home and stays.
 - Draining: an operator sets `draining`. Each set with a copy there gets a copy on its next home, then the draining copy is removed. When the node holds nothing, its state becomes `removed`; the row stays.
+- Shipped as `Layout::place_set` (wanted = rendezvous homes plus one replacement per home `down` past the delay; add `joining` copies filled by catch-up; remove unwanted copies only when every wanted, non-replaced node is `in_sync`), `Writer::add_copy` and `remove_copy`, `store::join_node` (skips ids that have a row), `add_node` (refuses them), the monitor's draining → `removed`, and compose service `surreal-search-2`. `REPL_PLACE` (default on) lets tests that place copies by hand (`layout_live`, `recover`) turn it off.
 
 
 
@@ -946,7 +949,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 | **title**     | Three graph copies, ack 2 of 3                          |
 | **dependsOn** | `step-monitor`                                          |
 | **kind**      | implement                                               |
-| **status**    | **pending** ([board](./SS.state.yaml); breakpoint `human`) |
+| **status**    | **done** ([board](./SS.state.yaml); breakpoint `human`). `GRAPH_COPIES=3`: nodes 4 and 5, ack 2 of 3. |
 
 
 #### Work
@@ -957,6 +960,14 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 - A graph body that committed on one copy and was refused by another stays on that lsn. The refusing copy is `refused` and repaired ([scale.md — refused body](../scale.md#refused-body)); the committed copy is never restored to `prev`. The job is re-run from `lost` only after a divergent tail is outside the reference. Propagate an unacked graph entry only when it is the tip of the majority reference, and do it before any new lsn.
 - Graph `lost(set, tags)` hook: re-run the jobs named in the tags (fixture jobs here; `graph_jobs` rows once step 7 is done). Skip the tag `hole`.
 - Packs and hydrate pick any in-sync graph copy through the router, with `min_lsn` when they must see a job.
+- Shipped: compose `surreal-graph-1` and `surreal-graph-2`; `venus_graph::set_graph_copies(ws, n)` seeds graph nodes 4 and 5 and raises the commit set to `copies = n`, `ack` a majority (`GRAPH_COPIES` applies it at migrate). Step 12's placement adds the new copies as `joining`, filled by snapshot or replay from :28730; the writer takes the new `copies` and `ack` on its next placement pass (`refresh_policy`). `GraphOwner::lost` skips `hole` and `base`, records the job tags, hands them to a re-run channel (`GraphOwner::with_rerun`), and under `serve` puts the wiki's `graph_jobs` row back to `pending`. Packs and hydrate already read the commit set through `Router::read_set` with `min_lsn`.
+- Bugs this step found in earlier code, all fixed:
+  - **Claim without a majority.** `fence_read_set` counted the read set from copies on live nodes, so with two of three graph nodes `down` it chose a reference from one copy. It now needs `copies − ack + 1` of the set's configured copies, and reads `down` nodes too when too few are live.
+  - **Catch-up joined two histories.** A copy that missed a claim (paused) could hold an entry a later writer replaced at the same lsn. Catch-up took the copy's own `applied_fence` as the first replayed entry's `prev_fence`, so the guard accepted the next entry. Catch-up now checks the target's tip against the source's log at that lsn first; a mismatch walks down to the common point, marks the copy `failed` (divergent), and starts the same repair as a live `divergent` reply (rebuild and `lost`, or a shard refill).
+  - **`lost` never called for Venus.** `is_commit_set` returned false for any id not ending in `:commit`; Venus commit sets are `graph:{ws}`. It reads `layout_db` now (indexed on `commit_set`).
+  - **Repair from the wrong copy.** `repair` compared with and rebuilt from the first other copy in map order; with three copies that could be a stopped one. It now uses an `in_sync` copy at or past the entry, not on a `down` node, and runs `ensure` on that copy and the refusing one only. Catch-up and rebuild sources skip `down` nodes and `joining` copies.
+  - **Open follow-up.** In Divergent, the first rebuild of :28735 can stop part-way with `node 5 is down` (the monitor still had it `down` just after the pause). The copy then reached the reference in all three runs, but which path retries a `failed` copy inside the same writer was not traced. Confirm it, or add an explicit retry, before relying on it.
+  - **Graph snapshots failed to import.** A `TYPE RELATION` table's `in` and `out` are defined by SurrealDB itself; the export writes them again and the import reported "already exists". Those two are tolerated like H10's `f[*]`.
 
 
 

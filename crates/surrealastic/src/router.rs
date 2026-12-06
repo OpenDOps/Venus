@@ -66,6 +66,8 @@ struct Inner {
     hedges: AtomicU64,
     failovers: AtomicU64,
     blocked: watch::Sender<bool>,
+    /// Test hook: while set, the map is not reloaded at all (notice or timer).
+    frozen: AtomicBool,
     stop: AtomicBool,
     routers: AtomicUsize,
     task: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -116,6 +118,7 @@ impl Router {
             hedges: AtomicU64::new(0),
             failovers: AtomicU64::new(0),
             blocked,
+            frozen: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             routers: AtomicUsize::new(1),
             task: std::sync::Mutex::new(None),
@@ -128,6 +131,13 @@ impl Router {
     /// Stop applying `NOTIFY`. The timed reload still runs.
     pub fn block_notify(&self) {
         let _ = self.inner.blocked.send(true);
+    }
+
+    /// Test hook: keep the cached map as it is, ignoring notices and the
+    /// timed reload, until `false`. A scenario that needs reads to meet copies
+    /// the map still calls `in_sync` sets it around the race.
+    pub fn freeze_map(&self, frozen: bool) {
+        self.inner.frozen.store(frozen, Ordering::Relaxed);
     }
 
     /// Drop the Postgres pool. Reads keep using the cached map and open sockets.
@@ -937,77 +947,41 @@ fn reason(err: &str) -> String {
     }
 }
 
-const LISTEN_BACKOFF: Duration = Duration::from_millis(250);
-
+/// Reload the map on each `NOTIFY repl_map` from the cluster's one listener
+/// (monitor review M2), and every `REPL_MAP_RELOAD_MS` in case one is missed.
+/// While `blocked`, only the timer reloads.
 fn spawn_reload(inner: Arc<Inner>, mut blocked: watch::Receiver<bool>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut listener = connect_listener(&inner).await;
-        let mut backoff = LISTEN_BACKOFF;
+        let mut notices = inner.cluster.map_notices();
+        notices.borrow_and_update();
+        // The timed reload keeps its own deadline: notices, applied or
+        // ignored, do not push it back.
+        let mut next = tokio::time::Instant::now() + inner.cluster.config().map_reload;
         while !inner.stop.load(Ordering::Relaxed) {
             let reload = inner.cluster.config().map_reload;
-            if listener.is_none() {
-                tokio::select! {
-                    _ = blocked.changed() => {}
-                    _ = tokio::time::sleep(reload) => {
-                        refresh(&inner).await;
-                    }
-                    _ = tokio::time::sleep(backoff) => {
-                        listener = connect_listener(&inner).await;
-                        if listener.is_some() {
-                            backoff = LISTEN_BACKOFF;
-                        } else {
-                            backoff = (backoff * 2).min(reload.max(LISTEN_BACKOFF));
-                        }
-                    }
-                }
-                continue;
-            }
-            if *blocked.borrow() {
-                tokio::select! {
-                    _ = blocked.changed() => {}
-                    _ = tokio::time::sleep(reload) => {
-                        refresh(&inner).await;
-                    }
-                }
-                continue;
-            }
-            let result = tokio::select! {
-                _ = blocked.changed() => None,
-                _ = tokio::time::sleep(reload) => {
+            let listening = !*blocked.borrow();
+            tokio::select! {
+                _ = blocked.changed() => {}
+                _ = tokio::time::sleep_until(next) => {
                     refresh(&inner).await;
-                    None
+                    next = tokio::time::Instant::now() + reload;
                 }
-                result = listener.as_mut().unwrap().recv() => Some(result),
-            };
-            let Some(result) = result else {
-                continue;
-            };
-            match result {
-                Ok(_) => {
-                    backoff = LISTEN_BACKOFF;
+                changed = notices.changed(), if listening => {
+                    if changed.is_err() {
+                        tokio::time::sleep_until(next).await;
+                        continue;
+                    }
                     refresh(&inner).await;
-                }
-                Err(_) => {
-                    listener = None;
-                    backoff = (backoff * 2).min(reload.max(LISTEN_BACKOFF));
                 }
             }
         }
     })
 }
 
-async fn connect_listener(inner: &Inner) -> Option<sqlx::postgres::PgListener> {
-    if inner.stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    let mut listener = sqlx::postgres::PgListener::connect_with(inner.cluster.pool())
-        .await
-        .ok()?;
-    listener.listen("repl_map").await.ok()?;
-    Some(listener)
-}
-
 async fn refresh(inner: &Inner) {
+    if inner.frozen.load(Ordering::Relaxed) {
+        return;
+    }
     if let Ok(mut snap) = load_map(inner.cluster.pool()).await {
         let overrides = inner.overrides.lock().await;
         for (set_id, url) in overrides.iter() {

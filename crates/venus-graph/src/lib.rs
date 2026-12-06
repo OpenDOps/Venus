@@ -12,12 +12,13 @@ mod schema;
 
 pub use allocation::{
     commit_set_id, copy_pairs, db_id, ensure_wiki, graph_database, lease_name, legacy_table_names,
-    map_snapshot, migrate_allocation, set_node_url, shard_database, wiki_layout, WikiLayout,
+    graph_ack, map_snapshot, migrate_allocation, set_graph_copies, set_node_url, shard_database,
+    wiki_layout, WikiLayout,
     LAYOUT_EPOCH,
 };
 pub use hkey::hkey;
 pub use jobs::{claim_job, record_sha, run_job, write_job, GraphJob, GRAPH_JOBS_DDL};
-pub use project::{open_writer, project, serve, Doc, GraphOwner, HeadingBlock, Served};
+pub use project::{holder_name, open_writer, open_writer_with, project, serve, Doc, GraphOwner, HeadingBlock, Served};
 pub use query::{exact, search, ExactHit, Hit, SearchOut};
 pub use schema::{accept_graph_schema, accept_search_schema, graph_surql, search_surql};
 

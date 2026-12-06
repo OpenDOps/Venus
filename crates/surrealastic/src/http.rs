@@ -126,13 +126,15 @@ fn import_failed(text: &str) -> bool {
     })
 }
 
-/// "The field '<name>[*]' already exists": the element field an array field
-/// already declared.
+/// "The field '<name>' already exists" for a field SurrealDB defines by itself,
+/// which the export still writes out: the element field `<name>[*]` of an array
+/// field (review H10), and `in` and `out` of a `TYPE RELATION` table (graph
+/// edges, step 13). Any other existing field is a real conflict.
 fn implied_element_field(message: &str) -> bool {
     message
         .strip_prefix("The field '")
         .and_then(|rest| rest.strip_suffix("' already exists"))
-        .is_some_and(|name| name.ends_with("[*]"))
+        .is_some_and(|name| name.ends_with("[*]") || name == "in" || name == "out")
 }
 
 struct Request {
@@ -368,8 +370,12 @@ mod tests {
         assert!(!super::import_failed(ok));
         let element = r#"[{"result":null,"status":"OK","time":"1µs"},{"result":"The field 'rids[*]' already exists","status":"ERR","time":"1µs"}]"#;
         assert!(!super::import_failed(element), "SurrealDB's own re-declared element field");
+        let edges = r#"[{"result":"The field 'in' already exists","status":"ERR","time":"1µs"},{"result":"The field 'out' already exists","status":"ERR","time":"1µs"}]"#;
+        assert!(!super::import_failed(edges), "a relation table's own in and out (step 13)");
         let field = r#"[{"result":"The field 'rids' already exists","status":"ERR","time":"1µs"}]"#;
         assert!(super::import_failed(field));
+        let inner = r#"[{"result":"The field 'inbound' already exists","status":"ERR","time":"1µs"}]"#;
+        assert!(super::import_failed(inner));
         let data = r#"[{"result":"Database record `row:1` already exists","status":"ERR","time":"1µs"}]"#;
         assert!(super::import_failed(data));
         assert!(super::import_failed(r#"not json "status":"ERR""#));

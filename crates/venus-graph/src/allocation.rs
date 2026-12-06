@@ -15,7 +15,50 @@ const NODES: &[(&str, &str, &str, &str)] = &[
     ("2", "search", "http://127.0.0.1:28732", "2"),
 ];
 
+/// The two extra graph copies of step 13 (`GRAPH_COPIES` 3). Seeded only when
+/// a wiki needs three graph copies, so a dev setup keeps its one graph node.
+const GRAPH_NODES: &[(&str, &str, &str, &str)] = &[
+    ("4", "graph", "http://127.0.0.1:28734", "4"),
+    ("5", "graph", "http://127.0.0.1:28735", "5"),
+];
+
 pub const LAYOUT_EPOCH: i32 = 1;
+
+/// `GRAPH_COPIES` from the environment (1 in dev, 3 in HA).
+fn graph_copies_from_env() -> i32 {
+    i32::try_from(surrealastic::Config::from_env().graph_copies.max(1)).unwrap_or(1)
+}
+
+/// A majority of `copies`: 1 of 1, 2 of 3.
+pub fn graph_ack(copies: i32) -> i32 {
+    copies / 2 + 1
+}
+
+/// Give a wiki's graph `copies` copies, acked on a majority (step 13). Seeds
+/// graph nodes 4 and 5 when more than one copy is wanted. An existing commit
+/// set is raised in place; its writer's placement then adds the new copies as
+/// `joining`, filled by snapshot from an in-sync copy plus catch-up. Never
+/// lowers the count.
+pub async fn set_graph_copies(database_url: &str, ws: &str, copies: i32) -> anyhow::Result<()> {
+    let pool = PgPool::connect(database_url)
+        .await
+        .context("connect allocation postgres")?;
+    graph_copies_pool(&pool, ws, copies).await
+}
+
+async fn graph_copies_pool(pool: &PgPool, ws: &str, copies: i32) -> anyhow::Result<()> {
+    if copies > 1 {
+        seed(pool, GRAPH_NODES).await?;
+    }
+    sqlx::query("UPDATE repl_set SET copies = $2, ack = $3 WHERE set_id = $1 AND copies < $2")
+        .bind(commit_set_id(ws))
+        .bind(copies)
+        .bind(graph_ack(copies))
+        .execute(pool)
+        .await
+        .context("raise graph copies")?;
+    Ok(())
+}
 
 pub fn db_id(ws: &str) -> String {
     format!("search:{ws}")
@@ -268,7 +311,15 @@ async fn drop_legacy(pool: &PgPool) -> anyhow::Result<()> {
 }
 
 async fn seed_nodes(pool: &PgPool) -> anyhow::Result<()> {
-    for (node_id, pool_name, url, zone) in NODES {
+    seed(pool, NODES).await?;
+    if graph_copies_from_env() > 1 {
+        seed(pool, GRAPH_NODES).await?;
+    }
+    Ok(())
+}
+
+async fn seed(pool: &PgPool, nodes: &[(&str, &str, &str, &str)]) -> anyhow::Result<()> {
+    for (node_id, pool_name, url, zone) in nodes {
         sqlx::query(
             "INSERT INTO repl_node (node_id, pool, url, zone, weight, state)
              VALUES ($1, $2, $3, $4, 1, 'up')
@@ -333,6 +384,11 @@ async fn ensure_wiki_pool(
     .await?;
     for node in homes(&commit, 1, &members("graph")) {
         insert_copy(pool, &commit, &node).await?;
+    }
+    // The first graph copy holds the history; more copies join it (step 13).
+    let graph_copies = graph_copies_from_env();
+    if graph_copies > 1 {
+        graph_copies_pool(pool, ws, graph_copies).await?;
     }
     let copies = u32::try_from(replica_count + 1).unwrap_or(1);
     for shard in 0..shard_count {

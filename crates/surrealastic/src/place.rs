@@ -1,4 +1,5 @@
-//! Rendezvous placement. `down` nodes stay members. `draining` nodes do not.
+//! Rendezvous placement. `down` nodes stay members. `draining` and `removed`
+//! nodes do not.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 use xxhash_rust::xxh3::xxh3_64;
@@ -18,6 +19,26 @@ pub enum NodeState {
     Suspect,
     Down,
     Draining,
+    /// Final (step 12). Not a member. The row stays so the id is not reused.
+    Removed,
+}
+
+impl NodeState {
+    /// The `repl_node.state` text. Unknown text is `Down`: it is kept as a
+    /// member, and nothing is placed on it.
+    pub fn parse(state: &str) -> Self {
+        match state {
+            "up" => NodeState::Up,
+            "suspect" => NodeState::Suspect,
+            "draining" => NodeState::Draining,
+            "removed" => NodeState::Removed,
+            _ => NodeState::Down,
+        }
+    }
+
+    fn member(self) -> bool {
+        !matches!(self, NodeState::Draining | NodeState::Removed)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,19 +51,9 @@ pub enum Health {
 /// Homes for `set_id`. At most `copies`, one per zone, highest score first.
 /// Fewer zones than `copies` returns fewer homes.
 pub fn homes(set_id: &str, copies: u32, members: &[Member]) -> Vec<String> {
-    let mut ranked: Vec<(f64, &Member)> = members
-        .iter()
-        .filter(|m| m.state != NodeState::Draining)
-        .map(|m| (score(set_id, &m.node_id, m.weight), m))
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.node_id.cmp(&b.1.node_id))
-    });
     let mut chosen: Vec<String> = Vec::new();
     let mut zones: Vec<&str> = Vec::new();
-    for (_, member) in ranked {
+    for member in ranking(set_id, members) {
         if zones.iter().any(|z| *z == member.zone) {
             continue;
         }
@@ -53,6 +64,23 @@ pub fn homes(set_id: &str, copies: u32, members: &[Member]) -> Vec<String> {
         }
     }
     chosen
+}
+
+/// Every member (not `draining`, not `removed`) by score for `set_id`, highest
+/// first, `node_id` ascending on a tie. `homes` walks this; a replacement
+/// walks it past the homes (step 12).
+pub fn ranking<'a>(set_id: &str, members: &'a [Member]) -> Vec<&'a Member> {
+    let mut ranked: Vec<(f64, &Member)> = members
+        .iter()
+        .filter(|m| m.state.member())
+        .map(|m| (score(set_id, &m.node_id, m.weight), m))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.node_id.cmp(&b.1.node_id))
+    });
+    ranked.into_iter().map(|(_, member)| member).collect()
 }
 
 /// Green: `copies` in-sync copies on `up` nodes. Yellow: still able to ack.

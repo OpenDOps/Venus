@@ -480,6 +480,8 @@ After the delay, the writer walks the ranking past the homes and places a `joini
 
 A removed node keeps its row with state `removed`, so its `node_id` is never handed out again.
 
+In `crates/surrealastic` each layout runs this placement for its own sets (`REPL_PLACE`, on by default): on every `repl_map` change, and on the probe timer while a node is `down`. A wanted node without a copy gets a `joining` row, filled by catch-up from an in-sync copy (a snapshot when the log is trimmed); a `joining` copy is never a catch-up source. A copy that is not wanted is removed (row, then database, best effort) only when every wanted node that is not a replaced home holds an `in_sync` copy, and never a set's last copy. The monitor marks a `draining` node that holds no copy `removed`. Operators call `Cluster::join_node`, `drain_node`, and `remove_node`; `add_node` with an id that has a row is refused.
+
 Join a node:
 
 1. Start the process with its own volume, cap, pool, and zone. `GET /health` is 200.
@@ -532,7 +534,7 @@ The monitor holds lease `monitor` (10 s, renewed every 3 s). Any `venus-graph` p
 | Router errors | Eject the node locally for 5 s. No Postgres write. |
 | Writer errors | `gap`, timeout, or a resource error: that copy `lagging`. `divergent`: that copy is resynced. A body another copy committed: that copy `refused`, then [repaired](#refused-body). `fenced`: this process lost the lease and stops. |
 
-Node state is written by one monitor. Copy state is written by that wiki’s writer. Positions (`applied_lsn`) come from write replies, catch-up, and a sweep every 30 s of copies that were not written recently.
+Node state is written by one monitor, only while it holds lease `monitor`; it never writes copy state or data. Writers follow `NOTIFY repl_map`: a node that turns `down` has its copies marked `lagging`, and they get no entries and no catch-up even if this writer's own probe still reaches the node. A node back to `up` starts their catch-up at once. A catch-up running when its node turns `down` stops at its next batch and leaves the copy `lagging`. A writer whose own probe has reached a node for `REPL_DOWN_MS` while its row still says `down` (no monitor is correcting it) treats it as up again; the row stays the monitor's. The replacement delay counts from `repl_node.state_at`, so a new writer does not restart it. Copy state is written by that wiki’s writer. Positions (`applied_lsn`) come from write replies, catch-up, and a sweep every `REPL_SWEEP_MS` (30 s): a copy written since the last sweep stores the position its replies gave, any other copy is read from its own `_repl:state`, and `repl_copy.applied_lsn` is written only when it changed.
 
 | Health | Meaning |
 |---|---|
@@ -638,7 +640,9 @@ No row returned: another process holds the lease, and the writer stops. A renew 
 | `REPL_LOG_RETAIN` / `REPL_LOG_RETAIN_SECS` | 1M entries / 24 h |
 | `REPL_PROBE_MS` | 1 000 |
 | `REPL_DOWN_MS` | 10 000 |
+| `REPL_SWEEP_MS` | 30 000, the position sweep |
 | `REPL_REALLOCATE_DELAY_MS` | 60 000 (tests set it low) |
+| `REPL_PLACE` | 1: layouts keep copies on their rendezvous homes. 0 for tests that place copies by hand |
 | `REPL_MAX_BUILDS_PER_NODE` | 2 |
 | `REPL_HEDGE_FLOOR_MS` | 20 |
 | `REPL_SPECULATIVE` | `hedge` (`failover` waits for an error) |

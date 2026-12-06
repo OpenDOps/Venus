@@ -23,6 +23,15 @@ pub struct Cluster {
 struct Inner {
     pool: PgPool,
     config: Config,
+    /// The one `LISTEN repl_map` of this cluster, started by the first
+    /// subscriber. Every layout and the router share it (monitor review M2).
+    map_watch: std::sync::OnceLock<MapWatch>,
+    /// Test hooks: `LISTEN repl_map` connections opened, and `repl_node`
+    /// reads the listener ran.
+    #[cfg(feature = "fault")]
+    map_listens: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "fault")]
+    node_loads: std::sync::atomic::AtomicU64,
     conns: Mutex<HashMap<String, Arc<Conn>>>,
     /// One more connection per node, for maintenance reads and writes
     /// (cursors, oldest log rows, retention): a slow one is cancelled on its
@@ -105,6 +114,96 @@ struct Inner {
     log_alerts: std::sync::atomic::AtomicU64,
     #[cfg(feature = "fault")]
     row_mismatches: std::sync::atomic::AtomicU64,
+}
+
+/// `repl_node` as one read saw it: `(node_id, state, seconds in that state)`,
+/// and when the read ran.
+pub(crate) struct NodeSnap {
+    pub rows: Vec<(String, String, f64)>,
+    pub at: std::time::Instant,
+}
+
+/// What the cluster's one listener publishes. `notices` counts
+/// `NOTIFY repl_map` (and listener reconnects, which may have missed some).
+/// `nodes` is reloaded once per notice and every `REPL_MAP_RELOAD_MS`, so N
+/// layouts in one process cost one query per change, not N.
+struct MapWatch {
+    notices: tokio::sync::watch::Sender<u64>,
+    nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>,
+}
+
+const LISTEN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+async fn run_map_watch(
+    weak: std::sync::Weak<Inner>,
+    pool: PgPool,
+    notices: tokio::sync::watch::Sender<u64>,
+    nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>,
+) {
+    let publish_nodes = |pool: PgPool, nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>| {
+        #[cfg(feature = "fault")]
+        if let Some(inner) = weak.upgrade() {
+            inner
+                .node_loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        async move {
+        if let Ok(rows) = store::load_node_ages(&pool).await {
+            let _ = nodes.send(Arc::new(NodeSnap {
+                rows,
+                at: std::time::Instant::now(),
+            }));
+        }
+        }
+    };
+    let mut listener: Option<sqlx::postgres::PgListener> = None;
+    let mut backoff = LISTEN_BACKOFF;
+    publish_nodes(pool.clone(), nodes.clone()).await;
+    loop {
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let reload = inner.config.map_reload;
+        drop(inner);
+        let Some(active) = listener.as_mut() else {
+            #[cfg(feature = "fault")]
+            if let Some(inner) = weak.upgrade() {
+                inner
+                    .map_listens
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let connected = match sqlx::postgres::PgListener::connect_with(&pool).await {
+                Ok(mut fresh) => fresh.listen("repl_map").await.is_ok().then_some(fresh),
+                Err(_) => None,
+            };
+            match connected {
+                Some(fresh) => {
+                    listener = Some(fresh);
+                    backoff = LISTEN_BACKOFF;
+                    // Notices sent while no listener was up are lost: count
+                    // this as one, so every subscriber reloads.
+                    notices.send_modify(|n| *n += 1);
+                    publish_nodes(pool.clone(), nodes.clone()).await;
+                }
+                None => {
+                    tokio::time::sleep(backoff.min(reload.max(LISTEN_BACKOFF))).await;
+                    backoff = (backoff * 2).min(reload.max(LISTEN_BACKOFF));
+                }
+            }
+            continue;
+        };
+        tokio::select! {
+            notice = active.recv() => {
+                if notice.is_err() {
+                    listener = None;
+                    continue;
+                }
+                notices.send_modify(|n| *n += 1);
+                publish_nodes(pool.clone(), nodes.clone()).await;
+            }
+            _ = tokio::time::sleep(reload) => publish_nodes(pool.clone(), nodes.clone()).await,
+        }
+    }
 }
 
 /// Where a test can stop a snapshot. Releasing one stage runs it to the next
@@ -226,6 +325,11 @@ impl Cluster {
             inner: Arc::new(Inner {
                 pool,
                 config,
+                map_watch: std::sync::OnceLock::new(),
+                #[cfg(feature = "fault")]
+                map_listens: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "fault")]
+                node_loads: std::sync::atomic::AtomicU64::new(0),
                 conns: Mutex::new(HashMap::new()),
                 maint_conns: Mutex::new(HashMap::new()),
                 maint_dials: std::sync::atomic::AtomicU64::new(0),
@@ -1108,7 +1212,8 @@ impl Cluster {
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (node_id) DO UPDATE
                SET pool = EXCLUDED.pool, url = EXCLUDED.url, zone = EXCLUDED.zone,
-                   weight = EXCLUDED.weight, state = EXCLUDED.state, state_at = now()",
+                   weight = EXCLUDED.weight, state = EXCLUDED.state, state_at = now()
+               WHERE repl_node.state <> 'removed'",
         )
         .bind(node_id)
         .bind(pool)
@@ -1266,6 +1371,90 @@ impl Cluster {
         let set = store::load_set(self.pool(), set_id).await?;
         let copies = store::load_copies(self.pool(), set_id).await?;
         Ok(store::health_of(&set, &copies))
+    }
+
+    fn map_watch(&self) -> &MapWatch {
+        self.inner.map_watch.get_or_init(|| {
+            let (notices, _) = tokio::sync::watch::channel(0_u64);
+            let (nodes, _) = tokio::sync::watch::channel(Arc::new(NodeSnap {
+                rows: Vec::new(),
+                at: std::time::Instant::now(),
+            }));
+            tokio::spawn(run_map_watch(
+                Arc::downgrade(&self.inner),
+                self.inner.pool.clone(),
+                notices.clone(),
+                nodes.clone(),
+            ));
+            MapWatch { notices, nodes }
+        })
+    }
+
+    /// Test hook: `LISTEN repl_map` connections this cluster opened.
+    #[cfg(feature = "fault")]
+    pub fn map_listens(&self) -> u64 {
+        self.inner
+            .map_listens
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook: `repl_node` reads the cluster's listener ran.
+    #[cfg(feature = "fault")]
+    pub fn node_loads(&self) -> u64 {
+        self.inner
+            .node_loads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts `NOTIFY repl_map` on this cluster's one listener.
+    pub(crate) fn map_notices(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.map_watch().notices.subscribe()
+    }
+
+    /// `repl_node` rows, reloaded on each notice and every `map_reload`.
+    pub(crate) fn node_snapshots(&self) -> tokio::sync::watch::Receiver<Arc<NodeSnap>> {
+        self.map_watch().nodes.subscribe()
+    }
+
+    /// Join a node (step 12). Its id is the next free value of
+    /// `repl_node_seq`; ids are never reused. Every writer places copies on it
+    /// where it is now a home.
+    pub async fn join_node(&self, pool_name: &str, url: &str, zone: &str, weight: i32) -> anyhow::Result<String> {
+        store::join_node(self.pool(), pool_name, url, zone, weight).await
+    }
+
+    /// Insert a node with a chosen id. Refused when the id has a row, even a
+    /// `removed` one.
+    pub async fn add_node(
+        &self,
+        node_id: &str,
+        pool_name: &str,
+        url: &str,
+        zone: &str,
+        weight: i32,
+    ) -> anyhow::Result<()> {
+        store::add_node(self.pool(), node_id, pool_name, url, zone, weight).await
+    }
+
+    /// Operator: drain a node. Its copies move to their next homes, then the
+    /// monitor marks it `removed`.
+    pub async fn drain_node(&self, node_id: &str) -> anyhow::Result<bool> {
+        store::drain_node(self.pool(), node_id).await
+    }
+
+    /// Operator: a node is gone for good. Its replacements stay as homes.
+    pub async fn remove_node(&self, node_id: &str) -> anyhow::Result<bool> {
+        store::remove_node(self.pool(), node_id).await
+    }
+
+    /// Worst health of every set in `pool_name` (`graph` or `search`).
+    pub async fn pool_health(&self, pool_name: &str) -> anyhow::Result<Health> {
+        store::pool_health(self.pool(), pool_name).await
+    }
+
+    /// `(node_id, url, state)` of every node.
+    pub async fn nodes(&self) -> anyhow::Result<Vec<(String, String, String)>> {
+        store::load_nodes(self.pool()).await
     }
 
     pub async fn copies(&self, set_id: &str) -> anyhow::Result<Vec<CopyRow>> {

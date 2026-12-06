@@ -48,6 +48,13 @@ CREATE TABLE IF NOT EXISTS repl_copy (
     PRIMARY KEY (set_id, node_id)
 );
 
+-- Step 12: node ids come from this sequence and are never reused. A removed
+-- node keeps its row with state `removed`.
+CREATE SEQUENCE IF NOT EXISTS repl_node_seq;
+ALTER TABLE repl_node DROP CONSTRAINT IF EXISTS repl_node_state_check;
+ALTER TABLE repl_node ADD CONSTRAINT repl_node_state_check
+    CHECK (state IN ('up', 'suspect', 'down', 'draining', 'removed'));
+
 ALTER TABLE repl_copy DROP CONSTRAINT IF EXISTS repl_copy_state_check;
 ALTER TABLE repl_copy ADD CONSTRAINT repl_copy_state_check
     CHECK (state IN ('joining', 'in_sync', 'lagging', 'refused', 'failed'));
@@ -89,6 +96,9 @@ CREATE TABLE IF NOT EXISTS layout_db (
     replica_count INT NOT NULL,
     shard_ack INT NOT NULL
 );
+
+-- A claim asks whether a set is a commit set by this column.
+CREATE INDEX IF NOT EXISTS layout_db_commit_set ON layout_db (commit_set);
 
 "#;
 
@@ -299,6 +309,313 @@ pub async fn release_lease(pool: &PgPool, name: &str, holder: &str, fence: i64) 
     .await
     .context("release lease")?;
     Ok(())
+}
+
+/// `(node_id, url, state)` of every node, in node order.
+pub async fn load_nodes(pool: &PgPool) -> anyhow::Result<Vec<(String, String, String)>> {
+    sqlx::query_as::<_, (String, String, String)>(
+        "SELECT node_id, url, state FROM repl_node ORDER BY node_id",
+    )
+    .fetch_all(pool)
+    .await
+    .context("load nodes")
+}
+
+/// One `repl_node` row with its time in the current state.
+#[derive(Debug, Clone)]
+pub struct NodeRow {
+    pub node_id: String,
+    pub url: String,
+    pub zone: String,
+    pub weight: i32,
+    pub state: String,
+    /// Seconds since `state_at`, on Postgres's clock.
+    pub age: f64,
+}
+
+/// Every node of `pool_name`, `removed` ones included.
+pub async fn pool_nodes(pool: &PgPool, pool_name: &str) -> anyhow::Result<Vec<NodeRow>> {
+    let rows = sqlx::query_as::<_, (String, String, String, i32, String, f64)>(
+        "SELECT node_id, url, zone, weight, state,
+                GREATEST(EXTRACT(EPOCH FROM now() - state_at), 0)::float8
+           FROM repl_node WHERE pool = $1 ORDER BY node_id",
+    )
+    .bind(pool_name)
+    .fetch_all(pool)
+    .await
+    .context("pool nodes")?;
+    Ok(rows
+        .into_iter()
+        .map(|(node_id, url, zone, weight, state, age)| NodeRow {
+            node_id,
+            url,
+            zone,
+            weight,
+            state,
+            age,
+        })
+        .collect())
+}
+
+/// Join a node (step 12): its id is the next value of `repl_node_seq` that
+/// has no row. Ids are never reused, so an id that already has a row is
+/// skipped, not taken over. Returns the new id.
+pub async fn join_node(
+    pool: &PgPool,
+    pool_name: &str,
+    url: &str,
+    zone: &str,
+    weight: i32,
+) -> anyhow::Result<String> {
+    for _ in 0..1000 {
+        let id: i64 = sqlx::query_scalar("SELECT nextval('repl_node_seq')")
+            .fetch_one(pool)
+            .await
+            .context("repl_node_seq")?;
+        let id = id.to_string();
+        let inserted = sqlx::query(
+            "INSERT INTO repl_node (node_id, pool, url, zone, weight, state)
+             VALUES ($1, $2, $3, $4, $5, 'up')
+             ON CONFLICT (node_id) DO NOTHING",
+        )
+        .bind(&id)
+        .bind(pool_name)
+        .bind(url)
+        .bind(zone)
+        .bind(weight)
+        .execute(pool)
+        .await
+        .context("join node")?
+        .rows_affected();
+        if inserted > 0 {
+            return Ok(id);
+        }
+    }
+    anyhow::bail!("repl_node_seq: no free id in 1000 tries")
+}
+
+/// Insert a node with a chosen id. An id that already has a row, including a
+/// `removed` one, is refused: ids are never reused.
+pub async fn add_node(
+    pool: &PgPool,
+    node_id: &str,
+    pool_name: &str,
+    url: &str,
+    zone: &str,
+    weight: i32,
+) -> anyhow::Result<()> {
+    let inserted = sqlx::query(
+        "INSERT INTO repl_node (node_id, pool, url, zone, weight, state)
+         VALUES ($1, $2, $3, $4, $5, 'up')
+         ON CONFLICT (node_id) DO NOTHING",
+    )
+    .bind(node_id)
+    .bind(pool_name)
+    .bind(url)
+    .bind(zone)
+    .bind(weight)
+    .execute(pool)
+    .await
+    .context("add node")?
+    .rows_affected();
+    if inserted == 0 {
+        anyhow::bail!("node id {node_id} already has a row; ids are never reused");
+    }
+    Ok(())
+}
+
+/// Operator: start draining a node. Not a `removed` one.
+pub async fn drain_node(pool: &PgPool, node_id: &str) -> anyhow::Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE repl_node SET state = 'draining', state_at = now()
+          WHERE node_id = $1 AND state NOT IN ('draining', 'removed')",
+    )
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .context("drain node")?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
+/// Operator, or the monitor for a drained node: the node is no longer a
+/// member. The row stays, so its id is never handed out again.
+pub async fn remove_node(pool: &PgPool, node_id: &str) -> anyhow::Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE repl_node SET state = 'removed', state_at = now()
+          WHERE node_id = $1 AND state <> 'removed'",
+    )
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .context("remove node")?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
+/// `draining` nodes that hold no copy. The monitor marks them `removed`.
+pub async fn drained_nodes(pool: &PgPool) -> anyhow::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT n.node_id FROM repl_node n
+          WHERE n.state = 'draining'
+            AND NOT EXISTS (SELECT 1 FROM repl_copy c WHERE c.node_id = n.node_id)",
+    )
+    .fetch_all(pool)
+    .await
+    .context("drained nodes")
+}
+
+/// Add a `joining` copy row. Nothing when the copy already has a row.
+pub async fn add_joining_copy(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO repl_copy (set_id, node_id, state, applied_lsn)
+         VALUES ($1, $2, 'joining', 0)
+         ON CONFLICT (set_id, node_id) DO NOTHING",
+    )
+    .bind(set_id)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .context("add joining copy")?
+    .rows_affected();
+    Ok(inserted > 0)
+}
+
+/// Remove one copy row, never the set's last one.
+pub async fn remove_copy_row(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Result<bool> {
+    let removed = sqlx::query(
+        "DELETE FROM repl_copy
+          WHERE set_id = $1 AND node_id = $2
+            AND (SELECT count(*) FROM repl_copy WHERE set_id = $1) > 1",
+    )
+    .bind(set_id)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .context("remove copy row")?
+    .rows_affected();
+    Ok(removed > 0)
+}
+
+/// `(node_id, state, seconds since state_at)` of every node. The age comes
+/// from Postgres's clock, so every process measures the same time in a state.
+pub async fn load_node_ages(pool: &PgPool) -> anyhow::Result<Vec<(String, String, f64)>> {
+    sqlx::query_as::<_, (String, String, f64)>(
+        "SELECT node_id, state, GREATEST(EXTRACT(EPOCH FROM now() - state_at), 0)::float8
+           FROM repl_node ORDER BY node_id",
+    )
+    .fetch_all(pool)
+    .await
+    .context("load node ages")
+}
+
+/// `(namespace, database)` of one copy on `node_id`: the database the monitor
+/// reads `_repl:state` from. `None` when the node holds no copy.
+pub async fn node_database(pool: &PgPool, node_id: &str) -> anyhow::Result<Option<(String, String)>> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT s.namespace, COALESCE(c.database, s.database)
+           FROM repl_copy c JOIN repl_set s ON s.set_id = c.set_id
+          WHERE c.node_id = $1
+          ORDER BY c.set_id
+          LIMIT 1",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await
+    .context("node database")
+}
+
+/// Move a node from `from` to `to`, only while `holder` holds lease `lease` at
+/// `fence`. The statement trigger sends `NOTIFY repl_map`. `false`: the lease
+/// moved, or the state already changed (an operator set `draining`).
+pub async fn set_node_state(
+    pool: &PgPool,
+    node_id: &str,
+    from: &str,
+    to: &str,
+    lease: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE repl_node SET state = $3, state_at = now()
+          WHERE node_id = $1 AND state = $2
+            AND EXISTS (SELECT 1 FROM repl_lease
+                         WHERE name = $4 AND holder = $5 AND fence = $6
+                           AND lease_until > now())",
+    )
+    .bind(node_id)
+    .bind(from)
+    .bind(to)
+    .bind(lease)
+    .bind(holder)
+    .bind(fence)
+    .execute(pool)
+    .await
+    .context("set node state")?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
+/// Store a copy's position from the position sweep, only while `holder` still
+/// holds the set's lease at `fence`. `false` when nothing changed.
+pub async fn set_copy_position(
+    pool: &PgPool,
+    set_id: &str,
+    node_id: &str,
+    applied: i64,
+    lease: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE repl_copy SET applied_lsn = $3
+          WHERE set_id = $1 AND node_id = $2 AND applied_lsn <> $3
+            AND EXISTS (SELECT 1 FROM repl_lease
+                         WHERE name = $4 AND holder = $5 AND fence = $6)",
+    )
+    .bind(set_id)
+    .bind(node_id)
+    .bind(applied)
+    .bind(lease)
+    .bind(holder)
+    .bind(fence)
+    .execute(pool)
+    .await
+    .context("set copy position")?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
+/// Worst health over every set of `pool_name` (`graph` or `search`), in one
+/// query: each set's `copies`, `ack`, and its in-sync copies on `up` nodes
+/// (the same count as `health_of`). Green when the pool has no set.
+pub async fn pool_health(pool: &PgPool, pool_name: &str) -> anyhow::Result<Health> {
+    let rows = sqlx::query_as::<_, (i32, i32, i64)>(
+        "SELECT s.copies, s.ack,
+                COUNT(*) FILTER (WHERE c.state = 'in_sync' AND n.state = 'up')
+           FROM repl_set s
+           LEFT JOIN repl_copy c ON c.set_id = s.set_id
+           LEFT JOIN repl_node n ON n.node_id = c.node_id
+          WHERE s.pool = $1
+          GROUP BY s.set_id, s.copies, s.ack",
+    )
+    .bind(pool_name)
+    .fetch_all(pool)
+    .await
+    .context("pool health")?;
+    Ok(worst_health(rows.into_iter().map(|(copies, ack, in_sync_on_up)| {
+        crate::place::set_health(copies as u32, ack as u32, in_sync_on_up as u32)
+    })))
+}
+
+/// Red over yellow over green. Green for none.
+pub(crate) fn worst_health(all: impl IntoIterator<Item = Health>) -> Health {
+    all.into_iter().fold(Health::Green, |worst, health| match (worst, health) {
+        (Health::Red, _) | (_, Health::Red) => Health::Red,
+        (Health::Yellow, _) | (_, Health::Yellow) => Health::Yellow,
+        _ => Health::Green,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -680,4 +997,19 @@ pub fn health_of(set: &SetRow, copies: &[CopyRow]) -> Health {
         .filter(|c| c.state == "in_sync" && c.node_state == "up")
         .count() as u32;
     crate::place::set_health(set.copies as u32, set.ack as u32, in_sync_on_up)
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::worst_health;
+    use crate::place::Health;
+
+    #[test]
+    fn worst_wins() {
+        assert_eq!(worst_health([]), Health::Green);
+        assert_eq!(worst_health([Health::Green, Health::Green]), Health::Green);
+        assert_eq!(worst_health([Health::Green, Health::Yellow]), Health::Yellow);
+        assert_eq!(worst_health([Health::Red, Health::Yellow, Health::Green]), Health::Red);
+        assert_eq!(worst_health([Health::Yellow, Health::Red]), Health::Red);
+    }
 }

@@ -320,6 +320,16 @@ async fn spread(env: &Env) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     env.router.testing_reset().await;
+    // Warm-up: the choice follows each copy's observed latency, and the first
+    // samples are noise (a single slow read early on moved the split to
+    // 601/399). The 1 000 counted reads start after it (monitor review T5).
+    for _ in 0..200 {
+        let _ = env
+            .router
+            .read_set(&set, "SELECT applied_lsn FROM _repl:state", None, None, Duration::from_secs(2))
+            .await;
+    }
+    let warm = env.router.node_hits().await;
     let sem = std::sync::Arc::new(Semaphore::new(48));
     let mut tasks = Vec::new();
     for _ in 0..1000 {
@@ -352,8 +362,8 @@ async fn spread(env: &Env) {
         map_rows(&env.pg).await
     );
     let hits = env.router.node_hits().await;
-    let a = hits.get("1").copied().unwrap_or(0);
-    let b = hits.get("2").copied().unwrap_or(0);
+    let a = hits.get("1").copied().unwrap_or(0) - warm.get("1").copied().unwrap_or(0);
+    let b = hits.get("2").copied().unwrap_or(0) - warm.get("2").copied().unwrap_or(0);
     let total = a + b;
     assert_eq!(total, 1000, "Spread {hits:?}");
     let share = a as f64 / total as f64;
@@ -610,6 +620,12 @@ async fn fresh_words(env: &Env) {
         );
     }
     let commit = {
+        // The write below can mark the paused copies `lagging` before the read
+        // (its shard apply times out). Then no copy is in sync and the shard
+        // reads `behind`, which the rule also allows. This half checks the
+        // other branch, a copy that does not answer: the router keeps the map
+        // it had, with both copies in sync (monitor review T4).
+        env.router.freeze_map(true);
         let _paused = pause(&["surreal-search-0", "surreal-search-1"]);
         let commit = project(
             &env.layout,
@@ -651,6 +667,7 @@ async fn fresh_words(env: &Env) {
                 .all(|hit| !hit.text.contains("Freshheading")),
             "Fresh words {out:?}"
         );
+        env.router.freeze_map(false);
         commit
     };
     let _ = commit;

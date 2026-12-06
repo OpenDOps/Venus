@@ -11,6 +11,7 @@ mod http;
 pub mod journal;
 mod layout;
 mod link;
+mod monitor;
 mod place;
 mod router;
 mod store;
@@ -26,9 +27,10 @@ pub use layout::{
     shards_for, Item, Layout, PartialShard, ReadOut, ShardLag,
 };
 pub use link::dial_wss;
+pub use monitor::{Monitor, MONITOR_LEASE};
 pub use place::{homes, set_health, Health, Member, NodeState};
 pub use router::Router;
-pub use store::{LayoutRow, SetRow};
+pub use store::{CopyRow, LayoutRow, SetRow};
 pub use writer::{built_database, Writer, BASE_TAG, HOLE_TAG};
 
 /// Guarded write against one copy. The writer fans this out. Tests use it for

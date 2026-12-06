@@ -68,6 +68,25 @@ Three nodes with `replica_count = 1` is the durable layout: lose one node, then 
 
 There is no leader and no separate trio of “master” nodes. Cluster state is Postgres. A wiki’s writer changes its copy rows. The monitor changes node state.
 
+## Running `venus-graph serve`
+
+Every `serve` process routes reads, holds `writer:{ws}` for the workspaces it can claim, and runs the monitor while it holds lease `monitor`. Run two or more of them for HA: the others take a writer lease or `monitor` over within one lease (10 s) after a process stops.
+
+| Variable | Meaning |
+|---|---|
+| `DATABASE_URL` | Postgres with the `repl_*` tables and `layout_db`. Required. |
+| `VENUS_GRAPH_WORKSPACES` | Comma-separated workspaces this process may write. Required. |
+| `VENUS_GRAPH_HOLDER` | Lease holder name. Default: `venus-graph-{host}-{pid}-{start}`. Two processes must never share one: a claim by the same holder counts as a renewal. Set it only to a value unique per process. |
+| `REPL_*`, `SEARCH_*` | Timers and limits from [scale.md — defaults](../scale.md#defaults). |
+| `GRAPH_COPIES` | 1 in dev. 3 for HA: graph nodes 4 (:28734) and 5 (:28735) join, and each wiki graph acks on 2 of 3. Raising it later is in place: the new copies join by snapshot. |
+
+- **It keeps running without a writer lease.** A process whose workspaces are all held elsewhere still routes reads and stands by for `monitor` and for any writer lease that expires. It does not exit. A supervisor that waited for that exit must not.
+- **Stopping.** `Ctrl-C` (SIGINT) ends it. Any other kill is the same as a crash: its leases expire after one lease, then another process claims them. Nothing is lost: a new writer reads every copy's position before it writes (recover.md step 5).
+- **Node states** (`up`, `suspect`, `down`) are written only by the monitor ([scale.md — failure detection](../scale.md#failure-detection)). `draining` is set by an operator and left alone. Do not write `up` or `down` by hand while a monitor runs; it corrects the row on its next probe. A writer that keeps reaching a node whose row says `down` treats it as up after `REPL_DOWN_MS`.
+- **Adding a search node.** Start it with its own volume, then `Cluster::join_node("search", url, zone, weight)`: the id comes from `repl_node_seq`. Every writer moves the copies for which it is now a home, and removes the old ones once the new ones are `in_sync`.
+- **Taking a node out.** `Cluster::drain_node(id)`: its copies move to their next homes, then the monitor marks it `removed`. A node that died for good: `Cluster::remove_node(id)`; its replacements (placed after `REPL_REALLOCATE_DELAY_MS`) stay. A removed id is never reused: `add_node` with it is refused, and the same machine joins again under a new id with an empty volume.
+- **Health** per pool: `Cluster::pool_health("search" | "graph")`, worst set first (red, then yellow, then green).
+
 ## Rebuild
 
 A lagging copy is refilled from another copy of **that shard**, through the writer: log entries after its own `applied_lsn`, or a snapshot. Only a shard with no copy left is refilled by the layout from the commit set. Shard 1 cannot recreate shard 0, and search nodes never connect to each other.
