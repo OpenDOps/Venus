@@ -476,6 +476,64 @@ async fn batch() {
     drop_set(&cluster, &database).await;
 }
 
+/// review H3: a `_repl_log` row whose body is not a logged body (a hand edit,
+/// a corrupt restore) is never replayed as an empty body. :28732 misses 4 and 5
+/// while stopped, and 5 on :28731 is then mangled. Catch-up sends 4, fails on 5
+/// naming the lsn, and :28732 stays `lagging` at 4 with no `_repl_log:5` row:
+/// no copy reports a position whose data change never happened.
+#[tokio::test]
+async fn a_malformed_logged_body_fails_the_catch_up() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    {
+        let _stopped = Stopped::search_1();
+        cluster.disconnect(B.0).await;
+        write_n(&writer, &set_id, 4, 5).await;
+        // The late transport failure marks the copy `lagging` on its own task;
+        // mark it here so the catch-up below surely picks the copy.
+        writer
+            .force_lagging(&set_id, B.0)
+            .await
+            .expect("mark lagging");
+        // The field is typed `object`, so the mangled body is an object that
+        // is not a logged body (its statements are not a list).
+        raw(
+            &cluster,
+            A.0,
+            A.1,
+            NS,
+            &database,
+            "UPDATE _repl_log:5 SET body = { statements: \"garbage\", params: {} };",
+        )
+        .await
+        .expect("a stored body can be mangled by hand");
+    }
+    wait_port(28732);
+    let err = writer
+        .catch_up(&set_id)
+        .await
+        .expect_err("a mangled body must fail the catch-up, not replay as empty");
+    let text = format!("{err:#}");
+    assert!(text.contains("lsn 5"), "{text}");
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        4,
+        ":28732 took the good entry before it and stopped at 5"
+    );
+    assert_eq!(
+        log_of(&cluster, B, &database).await,
+        vec![1, 2, 3, 4],
+        ":28732 wrote a row for the mangled entry"
+    );
+    assert_eq!(state(&cluster, &set_id, B.0).await, "lagging");
+    let row = log_row(&cluster, A, &database, 5).await;
+    assert!(row.contains("garbage"), ":28731's row was rewritten: {row}");
+    drop_set(&cluster, &database).await;
+}
+
 /// Two catch-ups on the same set: the read log keeps only the latest job's
 /// ranges. Previous jobs are dropped so the log cannot grow with every catch-up.
 #[tokio::test]

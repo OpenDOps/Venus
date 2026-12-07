@@ -2440,50 +2440,89 @@ fn finish_chunk(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
     push_manifest(body, items)
 }
 
-pub(crate) fn entries_from_log(value: &Value, prev_fence: i64) -> Vec<Entry> {
-    let rows = match value {
+/// `_repl_log` rows of a range read, in lsn order. A read that returned no
+/// row is empty. A reply that is not rows (text that did not convert) is an
+/// error: it is never read as an empty range (review H3).
+pub(crate) fn log_rows(value: &Value) -> anyhow::Result<Vec<Value>> {
+    let mut rows = match value {
         Value::Array(rows) => rows.clone(),
         Value::Object(_) => vec![value.clone()],
-        _ => return Vec::new(),
+        Value::Null => Vec::new(),
+        _ => anyhow::bail!("the log range did not return rows"),
     };
+    rows.sort_by_key(|row| record_key(row.get("id")).unwrap_or(i64::MAX));
+    Ok(rows)
+}
+
+/// The lsn and tag of each `_repl_log` row, in lsn order, from a read that
+/// selected no body (`SELECT tag, <string> id AS id`). The tags a divergent
+/// copy hands to `lost` never depend on a body parsing (review H3).
+pub(crate) fn tags_from_log(value: &Value) -> anyhow::Result<Vec<(i64, String)>> {
+    let mut tags = Vec::new();
+    for row in log_rows(value)? {
+        if let Some(lsn) = record_key(row.get("id")) {
+            let tag = row
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("layout")
+                .to_string();
+            tags.push((lsn, tag));
+        }
+    }
+    Ok(tags)
+}
+
+/// The entries of `_repl_log` rows, in lsn order, each carrying the fence of
+/// the entry before it. A row whose body does not parse fails the read (see
+/// `entry_from_log`).
+pub(crate) fn entries_from_log(value: &Value, prev_fence: i64) -> anyhow::Result<Vec<Entry>> {
     let mut parsed = Vec::new();
-    for row in rows {
-        let Some(lsn) = record_key(row.get("id")) else {
-            continue;
-        };
-        let fence = json_i64(&row, "fence").unwrap_or(0);
-        let tag = row
-            .get("tag")
-            .and_then(|v| v.as_str())
-            .unwrap_or("layout")
-            .to_string();
-        let at = match row.get("at") {
-            Some(Value::String(text)) => text.clone(),
-            Some(other) => other.to_string().trim_matches('"').to_string(),
-            None => String::new(),
-        };
-        let body = row
-            .get("body")
-            .and_then(|value| Body::from_logged(value).ok())
-            .unwrap_or_default();
-        parsed.push(Entry {
-            lsn,
-            prev: lsn.saturating_sub(1),
-            prev_fence: 0,
-            fence,
-            tag,
-            at,
-            body,
-        });
-    }
-    parsed.sort_by_key(|entry| entry.lsn);
     let mut fence_before = prev_fence;
-    for entry in &mut parsed {
-        entry.prev = entry.lsn.saturating_sub(1);
-        entry.prev_fence = fence_before;
-        fence_before = entry.fence;
+    for row in log_rows(value)? {
+        if let Some(entry) = entry_from_log(&row, fence_before)? {
+            fence_before = entry.fence;
+            parsed.push(entry);
+        }
     }
-    parsed
+    Ok(parsed)
+}
+
+/// The entry of one `_repl_log` row. `None` for a row without a record id.
+/// A body that is not a logged body is an error naming the lsn: the row is
+/// never replayed as an empty body (review H3). A refill checkpoint (`base`)
+/// has no body to replay; only its lsn and fence are read.
+pub(crate) fn entry_from_log(row: &Value, prev_fence: i64) -> anyhow::Result<Option<Entry>> {
+    let Some(lsn) = record_key(row.get("id")) else {
+        return Ok(None);
+    };
+    let tag = row
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .unwrap_or("layout")
+        .to_string();
+    let body = if tag == crate::writer::BASE_TAG {
+        Body::new()
+    } else {
+        Body::from_logged(row.get("body").unwrap_or(&Value::Null)).map_err(|err| {
+            let err = anyhow::anyhow!("logged body at lsn {lsn} does not parse: {err}");
+            eprintln!("surrealastic: {err}");
+            err
+        })?
+    };
+    let at = match row.get("at") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string().trim_matches('"').to_string(),
+        None => String::new(),
+    };
+    Ok(Some(Entry {
+        lsn,
+        prev: lsn.saturating_sub(1),
+        prev_fence,
+        fence: json_i64(row, "fence").unwrap_or(0),
+        tag,
+        at,
+        body,
+    }))
 }
 
 /// The guard's first line. `replay_tail` writes the live database, so a writer
@@ -2752,16 +2791,18 @@ async fn read_commits(
             "SELECT items, fence, <string> id AS id FROM _layout_commit:{next}..={end};"
         );
         let value =
-            crate::link::query_json(&conn, &source.namespace, &source.database, &sql).await?;
+            crate::link::query_logged(&conn, &source.namespace, &source.database, &sql).await?;
         let rows = match value {
             Value::Array(rows) => rows,
-            Value::Null | Value::String(_) => Vec::new(),
+            Value::Null => Vec::new(),
             other => vec![other],
         };
         for row in rows {
             if let Some(lsn) = record_key(row.get("id")) {
                 let fence = json_i64(&row, "fence").unwrap_or(0);
-                out.insert(lsn, (fence, items_from(row.get("items"))));
+                let items = items_from(row.get("items"))
+                    .with_context(|| format!("_layout_commit:{lsn} does not parse"))?;
+                out.insert(lsn, (fence, items));
             }
         }
         if end == i64::MAX {
@@ -2831,18 +2872,31 @@ impl CommitSource {
     }
 }
 
-fn items_from(value: Option<&Value>) -> Vec<Item> {
+/// The items of one `_layout_commit` row. An entry that is not an item is an
+/// error naming its key: it is never dropped, and a document never goes
+/// missing from a shard without the read failing (review H3).
+fn items_from(value: Option<&Value>) -> anyhow::Result<Vec<Item>> {
     let Some(Value::Array(rows)) = value else {
-        return Vec::new();
+        anyhow::bail!("logged items are not a list");
     };
-    rows.iter().filter_map(|row| item_from(row).ok()).collect()
+    rows.iter()
+        .enumerate()
+        .map(|(at, row)| {
+            let item = row.get("key").map(|k| k.to_string()).unwrap_or_default();
+            let name = if item.is_empty() {
+                format!("entry {at}")
+            } else {
+                format!("item {item}")
+            };
+            item_from(row).with_context(|| format!("logged {name} does not parse"))
+        })
+        .collect()
 }
 
 fn item_from(row: &Value) -> anyhow::Result<Item> {
-    let body = match row.get("body") {
-        Some(value) if !value.is_null() => Body::from_logged(value)?,
-        _ => Body::new(),
-    };
+    let key = json_i64(row, "key").context("key")?;
+    let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null))
+        .with_context(|| format!("logged body of item {key} does not parse"))?;
     let rids = row
         .get("rids")
         .and_then(|v| v.as_array())
@@ -2853,7 +2907,7 @@ fn item_from(row: &Value) -> anyhow::Result<Item> {
         })
         .unwrap_or_default();
     Ok(Item {
-        key: json_i64(row, "key").context("key")?,
+        key,
         item: row
             .get("item")
             .and_then(|v| v.as_str())
@@ -2912,7 +2966,7 @@ impl ItemPages {
             "SELECT item, tag, rids, body, commit, <string> id AS id FROM {range} LIMIT {batch};"
         );
         let value =
-            crate::link::query_json(&self.conn, &self.namespace, &self.database, &sql).await?;
+            crate::link::query_logged(&self.conn, &self.namespace, &self.database, &sql).await?;
         let rows = match value {
             Value::Array(rows) => rows,
             Value::Null => Vec::new(),
@@ -2928,7 +2982,10 @@ impl ItemPages {
             let key = json_i64(&row, "key")
                 .or_else(|| record_key(row.get("id")))
                 .context("item key")?;
-            let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null))?;
+            // A body that does not parse stops the refill here, naming the
+            // row: the shard is not rebuilt without the document (review H3).
+            let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null))
+                .with_context(|| format!("logged body of _layout_item:{key} does not parse"))?;
             let rids = row
                 .get("rids")
                 .and_then(|v| v.as_array())
@@ -3362,13 +3419,120 @@ mod tests {
             {"id": "_repl_log:8", "fence": 4, "tag": "layout", "at": "2026-10-08T00:00:00Z", "body": {"statements": ["UPSERT row:1 SET n = 1;"], "params": {}}},
             {"id": "_repl_log:7", "fence": 3, "tag": "layout", "at": "2026-10-08T00:00:00Z", "body": {"statements": ["UPSERT row:1 SET n = 1;"], "params": {}}}
         ]);
-        let entries = super::entries_from_log(&value, 2);
+        let entries = super::entries_from_log(&value, 2).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].lsn, 7);
         assert_eq!(entries[0].prev, 6);
         assert_eq!(entries[0].prev_fence, 2);
         assert_eq!(entries[1].prev_fence, 3);
         assert_eq!(entries[1].fence, 4);
+    }
+
+    /// review H3: a `_repl_log` row whose body is not a logged body fails the
+    /// read, naming the lsn. It is never an entry with an empty body.
+    #[test]
+    fn a_malformed_logged_body_fails_the_read() {
+        let value =
+            serde_json::json!([{"id": "_repl_log:5", "fence": 1, "tag": "t", "body": "garbage"}]);
+        let err = super::entries_from_log(&value, 1)
+            .expect_err("a garbage body must not be an empty entry");
+        let text = format!("{err:#}");
+        assert!(text.contains("lsn 5"), "{text}");
+        assert!(text.contains("does not parse"), "{text}");
+    }
+
+    /// review H3: a body that is missing, `null`, an empty object, or not a
+    /// list of statements is not a logged body either. Only a hole, and a
+    /// refill checkpoint (`base`, never replayed), carry an empty body.
+    #[test]
+    fn a_missing_logged_body_fails_the_read() {
+        for row in [
+            serde_json::json!({"id": "_repl_log:5", "fence": 1, "tag": "t"}),
+            serde_json::json!({"id": "_repl_log:5", "fence": 1, "tag": "t", "body": null}),
+            serde_json::json!({"id": "_repl_log:5", "fence": 1, "tag": "t", "body": {}}),
+            serde_json::json!({"id": "_repl_log:5", "fence": 1, "tag": "t", "body": {"statements": "UPSERT row:1;", "params": {}}}),
+        ] {
+            let err = super::entries_from_log(&row, 1).expect_err(&row.to_string());
+            assert!(format!("{err:#}").contains("lsn 5"), "{row}: {err:#}");
+        }
+        let checkpoints = serde_json::json!([
+            {"id": "_repl_log:9", "fence": 3, "tag": "base", "body": {}},
+            {"id": "_repl_log:4", "fence": 2, "tag": "hole", "body": {"statements": [], "params": {}}}
+        ]);
+        let entries = super::entries_from_log(&checkpoints, 1).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].lsn, entries[0].tag.as_str()), (4, "hole"));
+        assert!(entries[0].body.is_empty());
+        assert_eq!(
+            (entries[1].lsn, entries[1].fence, entries[1].tag.as_str()),
+            (9, 3, "base")
+        );
+        assert!(entries[1].body.is_empty());
+        assert_eq!(entries[1].prev_fence, 2);
+    }
+
+    /// review H3: a reply that is not rows is an error, never an empty range.
+    #[test]
+    fn a_log_read_that_is_not_rows_fails() {
+        assert!(super::entries_from_log(&serde_json::Value::Null, 0)
+            .unwrap()
+            .is_empty());
+        assert!(super::entries_from_log(&serde_json::json!([]), 0)
+            .unwrap()
+            .is_empty());
+        let err = super::entries_from_log(&serde_json::json!("[{ id: _repl_log:5 }]"), 0)
+            .expect_err("display text is not rows");
+        assert!(format!("{err:#}").contains("rows"), "{err:#}");
+    }
+
+    /// review H3: the tags a divergent copy hands to `lost` are read without a
+    /// body, in lsn order, and a reply that is not rows is an error.
+    #[test]
+    fn tags_are_read_without_a_body() {
+        let tags = super::tags_from_log(&serde_json::json!([
+            {"id": "_repl_log:9", "tag": "job-b"},
+            {"id": "_repl_log:8", "tag": "hole"},
+            {"id": "_repl_log:7"}
+        ]))
+        .unwrap();
+        assert_eq!(
+            tags,
+            vec![
+                (7, "layout".to_string()),
+                (8, "hole".to_string()),
+                (9, "job-b".to_string())
+            ]
+        );
+        assert!(super::tags_from_log(&serde_json::Value::Null)
+            .unwrap()
+            .is_empty());
+        assert!(
+            super::tags_from_log(&serde_json::json!("[{ id: _repl_log:5, tag: 't' }]")).is_err()
+        );
+    }
+
+    /// review H3: a `_layout_commit.items[]` entry that is not an item fails
+    /// the read, naming its key. It is never dropped.
+    #[test]
+    fn a_malformed_commit_item_fails_the_read() {
+        let items = serde_json::json!([
+            {"key": 1, "item": "a", "tag": "job", "rids": ["row:1"], "body": {"statements": ["UPSERT row:1;"], "params": {}}},
+            {"key": 2, "item": "b", "tag": "job", "rids": ["row:2"], "body": {"statements": "garbage", "params": {}}}
+        ]);
+        let err =
+            super::items_from(Some(&items)).expect_err("a garbage item body must not be dropped");
+        let text = format!("{err:#}");
+        assert!(text.contains("item 2"), "{text}");
+        let err = super::items_from(Some(&serde_json::json!(["garbage"])))
+            .expect_err("an entry that is not an item");
+        assert!(format!("{err:#}").contains("does not parse"), "{err:#}");
+        assert!(
+            super::items_from(Some(&serde_json::json!("garbage"))).is_err(),
+            "items that are not a list"
+        );
+        assert!(super::items_from(Some(&serde_json::json!([])))
+            .unwrap()
+            .is_empty());
     }
 
     fn sample_item(n: i64) -> super::Item {

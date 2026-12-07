@@ -796,6 +796,31 @@ pub async fn query_json(
     database: &str,
     sql: &str,
 ) -> anyhow::Result<serde_json::Value> {
+    query_json_with(conn, namespace, database, sql, true).await
+}
+
+/// `query_json` for rows that carry a logged body (`_repl_log`, `_layout_commit`,
+/// `_layout_item`). No `Display` fallback: Surreal's `Display` is not a
+/// serialization, and a body rebuilt from that text is not the stored body.
+/// A reply `from_value` cannot convert is an error (review H3). The statement
+/// selects the id as a string (`<string> id AS id`): a record id does not
+/// convert.
+pub async fn query_logged(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    sql: &str,
+) -> anyhow::Result<serde_json::Value> {
+    query_json_with(conn, namespace, database, sql, false).await
+}
+
+async fn query_json_with(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    sql: &str,
+    display_fallback: bool,
+) -> anyhow::Result<serde_json::Value> {
     #[cfg(feature = "fault")]
     note_db(database);
     let script = format!(
@@ -821,6 +846,9 @@ pub async fn query_json(
         }
         if let Ok(json) = surrealdb::value::from_value::<serde_json::Value>(value.clone()) {
             return Ok(json);
+        }
+        if !display_fallback {
+            anyhow::bail!("rows that carry a logged body do not convert to JSON");
         }
         if let Some(parsed) = surreal_display_json(&text) {
             return Ok(parsed);
@@ -1182,6 +1210,25 @@ mod tests {
     }
 
     use super::{fences_from_rows, surreal_display_json, SendError};
+
+    /// A record id does not convert to JSON (`from_value` fails on it): a row
+    /// that carries one is read with its id as a string. Text is all the
+    /// `Display` fallback could offer.
+    #[test]
+    fn a_record_id_row_is_not_json() {
+        let row: surrealdb::Value =
+            "{ id: _repl_log:5, fence: 1, tag: 't', body: { statements: [], params: {} } }"
+                .parse()
+                .unwrap();
+        assert!(surrealdb::value::from_value::<serde_json::Value>(row.clone()).is_err());
+        let cast: surrealdb::Value =
+            "{ id: '_repl_log:5', fence: 1, tag: 't', body: { statements: [], params: {} } }"
+                .parse()
+                .unwrap();
+        let json = surrealdb::value::from_value::<serde_json::Value>(cast.clone()).unwrap();
+        assert_eq!(json["id"], "_repl_log:5");
+        assert_eq!(json["body"]["statements"], serde_json::json!([]));
+    }
 
     #[test]
     fn record_ids_become_json_strings() {
