@@ -3698,15 +3698,16 @@ impl Mover {
         }
         let want = applied + 1;
         let source_conn = self.cluster.conn(&source, &source_url).await?;
-        let value = crate::link::query_json(
+        let value = crate::link::query_logged(
             &source_conn,
             &namespace,
             &source_db,
-            &format!("SELECT * FROM _repl_log:{want}..={want};"),
+            &format!("SELECT *, <string> id AS id FROM _repl_log:{want}..={want};"),
         )
         .await
         .context("refused entry")?;
         let entry = crate::layout::entries_from_log(&value, applied_fence)
+            .with_context(|| format!("refused entry {want} of {set_id} on {node}"))?
             .into_iter()
             .find(|entry| entry.lsn == want && entry.tag != BASE_TAG);
         match entry {
@@ -5622,16 +5623,26 @@ impl LaneCopy {
                 .entry(job.set_id.clone())
                 .or_default()
                 .push((from, end));
-            let value = crate::link::query_json(
+            // The id as a string: a record id does not convert to JSON, and a
+            // row that still does not convert is an error, not text to parse.
+            let value = crate::link::query_logged(
                 &source,
                 &self.namespace,
                 &source_db,
-                &format!("SELECT * FROM _repl_log:{from}..={end};"),
+                &format!("SELECT *, <string> id AS id FROM _repl_log:{from}..={end};"),
             )
             .await
             .context("catch-up source read")?;
             let mut moved = false;
-            for entry in crate::layout::entries_from_log(&value, fence) {
+            for row in crate::layout::log_rows(&value)? {
+                // A body that does not parse fails the job at its row, naming
+                // the lsn: the entries before it landed, and it is never
+                // replayed as an empty body (review H3).
+                let Some(entry) = crate::layout::entry_from_log(&row, fence)
+                    .with_context(|| format!("catch-up {} on {}", job.set_id, self.node_id))?
+                else {
+                    continue;
+                };
                 if entry.lsn != applied + 1 {
                     break;
                 }
@@ -5941,18 +5952,21 @@ async fn report_lost(lane: &LaneCopy, job: &CatchUp) -> anyhow::Result<()> {
     };
     let conn = lane.cluster.conn(&lane.node_id, &lane.url).await?;
     let database = lane.db();
-    let value = crate::link::query_json(
+    // No body is selected: a tag is read whatever its row's body holds, so a
+    // corrupt body can neither shorten this list nor stop `lost` (review H3).
+    let value = crate::link::query_logged(
         &conn,
         &lane.namespace,
         &database,
-        "SELECT * FROM _repl_log;",
+        "SELECT tag, <string> id AS id FROM _repl_log;",
     )
     .await
     .context("extra tail")?;
-    let tags: Vec<String> = crate::layout::entries_from_log(&value, 0)
+    let tags: Vec<String> = crate::layout::tags_from_log(&value)
+        .with_context(|| format!("extra tail of {} on {}", job.set_id, lane.node_id))?
         .into_iter()
-        .filter(|entry| entry.lsn > common && entry.tag != HOLE_TAG && entry.tag != BASE_TAG)
-        .map(|entry| entry.tag)
+        .filter(|(lsn, tag)| *lsn > common && tag != HOLE_TAG && tag != BASE_TAG)
+        .map(|(_, tag)| tag)
         .collect();
     owner.lost(&job.set_id, &tags).await.context("lost")?;
     Ok(())

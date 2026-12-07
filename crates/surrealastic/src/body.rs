@@ -65,7 +65,10 @@ impl Body {
         })
     }
 
-    /// Rebuild a body that was stored in a log row or an item row.
+    /// Rebuild a body that was stored in a log row or an item row. A value
+    /// that is not an object holding a list of statements is refused, and so
+    /// are parameters that are not an object: the caller never gets an empty
+    /// body in place of the stored one (review H3).
     pub fn from_logged(value: &Value) -> anyhow::Result<Self> {
         let Some(statements) = value.get("statements").and_then(|v| v.as_array()) else {
             bail!("logged body has no statements");
@@ -78,11 +81,13 @@ impl Body {
                     .context("logged statement is not a string")
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let params = value
-            .get("params")
-            .and_then(|v| v.as_object())
-            .cloned()
-            .unwrap_or_default();
+        // A body stored without parameters reads `NONE`, which `SELECT *`
+        // leaves out.
+        let params = match value.get("params") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(params)) => params.clone(),
+            Some(_) => bail!("logged params are not an object"),
+        };
         Ok(Self { statements, params })
     }
 
@@ -397,6 +402,17 @@ mod tests {
                 .to_string();
             assert_eq!(joined.params()[&name], json!({"v": value}), "{statement}");
         }
+    }
+
+    /// review H3: a logged body whose `params` is not an object is refused,
+    /// not read as a body with no parameters.
+    #[test]
+    fn logged_params_must_be_an_object() {
+        let err = Body::from_logged(
+            &json!({"statements": ["UPSERT row:1 SET n = $p0;"], "params": "garbage"}),
+        )
+        .expect_err("params that are not an object were read as none");
+        assert!(format!("{err:#}").contains("params"), "{err:#}");
     }
 
     #[test]

@@ -3755,6 +3755,107 @@ async fn empty_shard_refills_from_the_commit_set() {
     finish(&cluster, &scratch).await;
 }
 
+/// scale-audit H3: one `_layout_item.body` on the commit set that is not a
+/// logged body (a hand edit, a corrupt restore) stops the refill of a shard that
+/// lost its copies, naming the key. The shard is not rebuilt without the
+/// document: no copy is switched in and no second database is left behind.
+#[tokio::test]
+async fn a_malformed_item_body_fails_the_refill() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout
+        .write(Body::new(), vec![row_item(0, "even"), row_item(1, "odd")])
+        .await
+        .unwrap();
+    let database = scratch.shards[0].database.clone();
+    // The field is typed `object`: the mangled body is an object that is not
+    // a logged body.
+    q(
+        &cluster,
+        "g8000",
+        &scratch.commit_db,
+        "UPDATE _layout_item:0 SET body = { statements: \"garbage\", params: {} };",
+    )
+    .await;
+    for node in ["n28731", "n28732"] {
+        remove_database(&cluster, node, node_url(node), NS, &database)
+            .await
+            .unwrap();
+    }
+    let err = layout
+        .refill(0)
+        .await
+        .expect_err("a mangled item body must fail the refill, not skip the document");
+    let text = format!("{err:#}");
+    assert!(text.contains("_layout_item:0"), "{text}");
+    for node in ["n28731", "n28732"] {
+        assert_eq!(
+            cluster.live_database(node, &database).await,
+            database,
+            "{node} was switched to a database built without the document"
+        );
+        let left = built_databases(&cluster, node, node_url(node), NS, &database)
+            .await
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{node} kept a built database: {left:?}");
+    }
+    finish(&cluster, &scratch).await;
+}
+
+/// scale-audit H3: one `_layout_commit.items[]` entry that is not an item stops
+/// the queue rebuild at open, naming the commit, instead of queueing a commit
+/// that writes no document. The shard lost its copies, so the open reads the
+/// queue from the first commit.
+#[tokio::test]
+async fn a_malformed_commit_item_fails_the_queue_rebuild() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["g8000"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let commit = layout
+        .write(Body::new(), vec![row_item(1, "b")])
+        .await
+        .unwrap();
+    let database = scratch.shards[1].database.clone();
+    let db_id = scratch.db_id.clone();
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    q(
+        &cluster,
+        "g8000",
+        &scratch.commit_db,
+        &format!("UPDATE _layout_commit:{commit} SET items = [\"garbage\"];"),
+    )
+    .await;
+    for node in ["n28731", "n28732"] {
+        remove_database(&cluster, node, node_url(node), NS, &database)
+            .await
+            .unwrap();
+    }
+    let err = Layout::open(cluster.clone(), &db_id, "next", None)
+        .await
+        .err()
+        .expect("a mangled queue entry must fail the queue rebuild");
+    let text = format!("{err:#}");
+    assert!(text.contains(&format!("_layout_commit:{commit}")), "{text}");
+    finish(&cluster, &scratch).await;
+}
+
 /// review H3 / D3: a whole-shard refill builds every copy in its second
 /// database. Until the switch, Postgres and readers keep the live databases,
 /// which are never filled in place. The switch moves both copies together, and
