@@ -250,6 +250,8 @@ pub async fn serve(
     let jobs = sqlx::PgPool::connect(database_url)
         .await
         .context("graph_jobs postgres")?;
+    // The table the claim loop reads, once here: not on every claim (review M6).
+    crate::jobs::ensure_graph_jobs(&jobs).await?;
     let mut held = Vec::new();
     for ws in workspaces {
         let owner = Arc::new(GraphOwner::with_jobs(jobs.clone()));
@@ -295,9 +297,12 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
             .statement(&format!(
                 "DELETE array::flatten(SELECT VALUE ->contains FROM {page})"
             ))?;
-        body = body.delete(&mentions).delete(&mention).delete(&page);
+        body = body
+            .try_delete(&mentions)?
+            .try_delete(&mention)?
+            .try_delete(&page)?;
         for block in &headings {
-            body = body.delete(&block.contains).delete(&block.id);
+            body = body.try_delete(&block.contains)?.try_delete(&block.id)?;
         }
         let mut rids = vec![page.clone()];
         rids.extend(headings.iter().map(|block| block.id.clone()));
@@ -313,7 +318,7 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
             });
             continue;
         }
-        body = body.upsert(
+        body = body.try_upsert(
             &page,
             json!({
                 "git_path": doc.git_path,
@@ -323,10 +328,10 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                 "pass": 1,
                 "incremental_count": 0,
             }),
-        );
+        )?;
         for block in &headings {
             body = body
-                .upsert(
+                .try_upsert(
                     &block.id,
                     json!({
                         "doc_id": doc.doc_id,
@@ -337,8 +342,8 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                         "body_hash": body_hash(&block.body),
                         "indexed_sha": doc.indexed_sha,
                     }),
-                )
-                .insert_relation(
+                )?
+                .try_insert_relation(
                     &block.contains,
                     &page,
                     &block.id,
@@ -347,14 +352,14 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                         "from_doc": doc.doc_id,
                         "indexed_sha": doc.indexed_sha,
                     }),
-                );
+                )?;
         }
         let primary = headings
             .iter()
             .find(|block| block.block_id == "h1")
             .expect("h1");
         body = body
-            .upsert(
+            .try_upsert(
                 &mention,
                 json!({
                     "doc_id": doc.doc_id,
@@ -367,8 +372,8 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                     "pass": 1,
                     "indexed_sha": doc.indexed_sha,
                 }),
-            )
-            .insert_relation(
+            )?
+            .try_insert_relation(
                 &mentions,
                 &primary.id,
                 &mention,
@@ -377,21 +382,21 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                     "from_doc": doc.doc_id,
                     "indexed_sha": doc.indexed_sha,
                 }),
-            );
-        let mut search = Body::new().delete(&page).delete(&mention);
+            )?;
+        let mut search = Body::new().try_delete(&page)?.try_delete(&mention)?;
         for block in &headings {
-            search = search.delete(&block.id);
+            search = search.try_delete(&block.id)?;
         }
-        search = search.upsert(
+        search = search.try_upsert(
             &page,
             json!({
                 "git_path": doc.git_path,
                 "title": doc.title,
                 "indexed_sha": doc.indexed_sha,
             }),
-        );
+        )?;
         for block in &headings {
-            search = search.upsert(
+            search = search.try_upsert(
                 &block.id,
                 json!({
                     "doc_id": doc.doc_id,
@@ -401,9 +406,9 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                     "body": block.body,
                     "indexed_sha": doc.indexed_sha,
                 }),
-            );
+            )?;
         }
-        search = search.upsert(
+        search = search.try_upsert(
             &mention,
             json!({
                 "doc_id": doc.doc_id,
@@ -413,7 +418,7 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                 "norm": doc.mention,
                 "indexed_sha": doc.indexed_sha,
             }),
-        );
+        )?;
         items.push(Item {
             key,
             item: doc.doc_id.clone(),
@@ -437,19 +442,29 @@ struct WrittenHeading {
     contains: String,
 }
 
+/// The document's headings, `h1` first. Every block id is validated the way
+/// `project` validates the doc id: a block id outside the alphabet
+/// (`Body::is_id_part`: letters, digits, `_`, `-`) and a repeated one fail
+/// the job, so no later builder sees an id it cannot write (review M6).
 fn heading_blocks(doc: &Doc) -> anyhow::Result<Vec<WrittenHeading>> {
     let mut blocks = vec![WrittenHeading {
         block_id: "h1".to_string(),
         text: doc.heading.clone(),
         body: doc.body.clone(),
         id: heading_id(&doc.doc_id, "h1"),
-        contains: plain_id("contains", &doc.doc_id, "h1"),
+        contains: contains_id(&doc.doc_id, "h1"),
     }];
     for extra in &doc.extra_headings {
+        if !Body::is_id_part(&extra.block_id) {
+            anyhow::bail!(
+                "block id must be letters, digits, `_` or `-`, got {:?}",
+                extra.block_id
+            );
+        }
         if !blocks.iter().any(|block| block.block_id == extra.block_id) {
             blocks.push(WrittenHeading {
                 id: heading_id(&doc.doc_id, &extra.block_id),
-                contains: plain_id("contains", &doc.doc_id, &extra.block_id),
+                contains: contains_id(&doc.doc_id, &extra.block_id),
                 block_id: extra.block_id.clone(),
                 text: extra.text.clone(),
                 body: extra.body.clone(),
@@ -469,6 +484,13 @@ fn heading_id(doc_id: &str, block_id: &str) -> String {
     format!("heading:[{}, {}]", quoted(doc_id), quoted(block_id))
 }
 
+/// The edge from a page to one of its headings, keyed by the heading's pair.
+/// A block id may hold a `-`, which a bare key cannot, so this is an array
+/// key like the heading's.
+fn contains_id(doc_id: &str, block_id: &str) -> String {
+    format!("contains:[{}, {}]", quoted(doc_id), quoted(block_id))
+}
+
 fn mention_id(doc_id: &str, block_id: &str, kind: &str, start: i64) -> String {
     format!(
         "mention:[{}, {}, {}, {start}]",
@@ -478,20 +500,18 @@ fn mention_id(doc_id: &str, block_id: &str, kind: &str, start: i64) -> String {
     )
 }
 
+/// `{table}:{docId}{suffix}` with a suffix that is letters and digits. The
+/// `mentions` edge of a page's `h1`.
 fn plain_id(table: &str, doc_id: &str, suffix: &str) -> String {
-    format!("{table}:{doc_id}{}", quoted_bare(suffix))
+    format!("{table}:{doc_id}{suffix}")
 }
 
+/// One part of an array key, quoted. The parts are validated before they get
+/// here (the doc id in `project`, each block id in `heading_blocks`), and
+/// `Body` refuses an id with a part outside `Body::is_id_part`, so a part
+/// that slipped through fails the write instead of panicking (review M6).
 fn quoted(part: &str) -> String {
-    format!("'{}'", quoted_bare(part))
-}
-
-fn quoted_bare(part: &str) -> String {
-    assert!(
-        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-        "record id part {part}"
-    );
-    part.to_string()
+    format!("'{part}'")
 }
 
 fn body_hash(body: &str) -> String {
@@ -534,5 +554,60 @@ mod holder_tests {
         assert!(b.starts_with("venus-graph-node-b-"), "{b}");
         assert!(a.contains(&format!("-{}-", std::process::id())), "{a}");
         assert_ne!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::{heading_blocks, Doc, HeadingBlock};
+
+    fn doc(extras: &[&str]) -> Doc {
+        Doc {
+            doc_id: "doca".to_string(),
+            git_path: "docs/doca.md".to_string(),
+            title: "Title doca".to_string(),
+            indexed_sha: "sha".to_string(),
+            heading: "Overview".to_string(),
+            body: "body".to_string(),
+            extra_headings: extras
+                .iter()
+                .map(|block_id| HeadingBlock {
+                    block_id: block_id.to_string(),
+                    text: "Heading".to_string(),
+                    body: "text".to_string(),
+                })
+                .collect(),
+            mention: "11111111-1111-4111-8111-111111111111".to_string(),
+            remove: false,
+        }
+    }
+
+    /// review M6: a block id with a `-` is kept, and its heading and edge are
+    /// array keys. A block id outside the alphabet fails the job with an
+    /// error that names it, and so does a repeated one, `h1` included.
+    #[test]
+    fn block_ids_follow_the_alphabet() {
+        let blocks = heading_blocks(&doc(&["h-2"])).expect("a block id with a dash");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].block_id, "h-2");
+        assert_eq!(blocks[1].id, "heading:['doca', 'h-2']");
+        assert_eq!(blocks[1].contains, "contains:['doca', 'h-2']");
+        for bad in ["h.2", "h 2", "", "h/2", "h'2"] {
+            let err = heading_blocks(&doc(&[bad])).err().expect(bad);
+            assert!(
+                format!("{err:#}").contains("block id must be"),
+                "{bad:?}: {err:#}"
+            );
+        }
+        for extras in [&["h2", "h2"][..], &["h1"][..]] {
+            let err = heading_blocks(&doc(extras))
+                .err()
+                .expect("a repeated block id");
+            assert!(
+                format!("{err:#}").contains("heading block id h1 repeats")
+                    || format!("{err:#}").contains("heading block id h2 repeats"),
+                "{extras:?}: {err:#}"
+            );
+        }
     }
 }

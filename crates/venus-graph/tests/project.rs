@@ -4,11 +4,12 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use surrealastic::{log_ids, shard_set_id, Cluster, Config, Health};
+use sqlx::PgPool;
+use surrealastic::{log_ids, shard_set_id, Cluster, Config, Health, Layout};
 use venus_graph::{
     commit_set_id, copy_pairs, db_id, ensure_wiki, graph_database, hkey, lease_name,
     legacy_table_names, map_snapshot, migrate_allocation, project, run_job, serve, set_node_url,
@@ -20,6 +21,10 @@ const DOC1: &str = "docb";
 const HKEY0: i64 = 5_494_150_247_110_801_094;
 const HKEY1: i64 = 2_293_668_409_663_586_427;
 const MENTION: &str = "11111111-1111-4111-8111-111111111111";
+
+/// One test at a time through a claimed `graph_jobs` row: each pauses or
+/// depends on the graph node answering.
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[test]
 fn hkey_vectors() {
@@ -86,6 +91,7 @@ async fn migrate_and_new_wiki() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn project_live() {
+    let _guard = LOCK.lock().await;
     let world = world();
     let ws = format!("fix{}", std::process::id());
     let _ready = cluster_pool(&world.pg).await;
@@ -353,6 +359,288 @@ async fn graph_not_acked_job(world: &World, cluster: &Cluster) {
     assert_eq!(left, 0, "Graph not acked: the retried job is recorded");
 }
 
+/// Review M6, E13: a heading block id with a `-` (a slug such as
+/// `getting-started`) is a valid block id, on the graph and on the shard copy.
+/// The job runs in a spawned task, so a panic in `project` fails this test
+/// instead of the process. Before the fix the job panicked at `quoted_bare`
+/// and the row was left `pending` with `owner` set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_input_dash_block_id_is_accepted() {
+    let _guard = LOCK.lock().await;
+    let env = job_world(1).await;
+    pending_row(&env.pool, &env.ws, "sha-dash").await;
+    let mut doc = sample("dashdoc", "sha-dash");
+    doc.extra_headings = vec![HeadingBlock {
+        block_id: "h-2".to_string(),
+        text: "Getting started".to_string(),
+        body: "first steps".to_string(),
+    }];
+    let lsn = committed_job(
+        "Block id with a dash",
+        run_job_caught(&env, vec![doc]).await,
+    );
+    assert!(lsn > 0, "Block id with a dash: commit {lsn}");
+    let left = job_row(&env.pool, &env.ws).await;
+    assert!(
+        left.is_none(),
+        "Block id with a dash: the row is still {left:?}"
+    );
+
+    // A UUID is not a bare identifier: the database name is quoted, the way
+    // `graph_copies` does it.
+    let graph_db = graph_database(&env.ws);
+    let graph = |query: &str| {
+        sql(
+            env.world.graph_port,
+            &format!("USE NS graph DB `{graph_db}`; {query}"),
+        )
+    };
+    let heading = graph("SELECT id FROM heading:['dashdoc', 'h-2'];");
+    assert!(
+        heading.contains("h-2"),
+        "Block id with a dash: graph heading {heading}"
+    );
+    let edge = graph("SELECT id FROM contains:['dashdoc', 'h-2'];");
+    assert!(
+        edge.contains("h-2"),
+        "Block id with a dash: graph edge {edge}"
+    );
+    let children = graph("SELECT VALUE ->contains->heading FROM page:dashdoc;");
+    assert!(
+        children.contains("h-2"),
+        "Block id with a dash: page children {children}"
+    );
+
+    // The search item carries the same ids, and the shard copy takes them.
+    wait_shard(&env.layout, &env.cluster, &env.ws).await;
+    let shard_db = shard_database(&env.ws, LAYOUT_EPOCH, 0);
+    let stored = sql(
+        28731,
+        &format!("USE NS search DB `{shard_db}`; SELECT id FROM heading:['dashdoc', 'h-2'];"),
+    );
+    assert!(
+        stored.contains("h-2"),
+        "Block id with a dash: shard heading {stored}"
+    );
+    drop(env.layout);
+}
+
+/// Review M6, E13: a document with two headings of one block id fails the
+/// same way on every run. The job fails, the row is `failed` with the error
+/// and `owner` released, and the next run does not claim it. Before the fix
+/// the row went back to `pending` with `attempts` 1, 2, 3, ...
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_input_duplicate_block_ids_fail_the_job() {
+    let _guard = LOCK.lock().await;
+    let env = job_world(2).await;
+    pending_row(&env.pool, &env.ws, "sha-dup").await;
+    let mut doc = sample("dupdoc", "sha-dup");
+    doc.extra_headings = vec![
+        HeadingBlock {
+            block_id: "h2".to_string(),
+            text: "Install".to_string(),
+            body: "install steps".to_string(),
+        },
+        HeadingBlock {
+            block_id: "h2".to_string(),
+            text: "Install again".to_string(),
+            body: "twice".to_string(),
+        },
+    ];
+    let err = failed_job("Duplicate block ids", run_job_caught(&env, vec![doc]).await);
+    assert!(
+        format!("{err:#}").contains("heading block id h2 repeats"),
+        "Duplicate block ids: {err:#}"
+    );
+    assert_failed(&env.pool, &env.ws, "Duplicate block ids", 1, "repeats").await;
+
+    // Not re-queued: the next run has nothing to claim, and the row is as it was.
+    let again = failed_job(
+        "Duplicate block ids, second run",
+        run_job_caught(&env, vec![sample("dupdoc", "sha-dup")]).await,
+    );
+    assert!(
+        again.to_string().contains("no pending"),
+        "Duplicate block ids: second run {again:#}"
+    );
+    assert_failed(
+        &env.pool,
+        &env.ws,
+        "Duplicate block ids, second run",
+        1,
+        "repeats",
+    )
+    .await;
+    drop(env.layout);
+}
+
+/// Review M6: a block id outside the alphabet (letters, digits, `_`, `-`)
+/// fails the job the same way, with an error that names the block id. The
+/// extractor's next board brings ids with `.`, a space, or nothing at all.
+/// Before the fix each of them panicked at `quoted_bare`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_input_block_id_outside_the_alphabet_fails_the_job() {
+    let _guard = LOCK.lock().await;
+    let env = job_world(3).await;
+    for block_id in ["h.2", "h 2", "", "h/2"] {
+        let label = format!("Block id {block_id:?}");
+        pending_row(&env.pool, &env.ws, "sha-bad").await;
+        let mut doc = sample("baddoc", "sha-bad");
+        doc.extra_headings = vec![HeadingBlock {
+            block_id: block_id.to_string(),
+            text: "Heading".to_string(),
+            body: "text".to_string(),
+        }];
+        let err = failed_job(&label, run_job_caught(&env, vec![doc]).await);
+        assert!(
+            format!("{err:#}").contains("block id must be"),
+            "{label}: {err:#}"
+        );
+        assert_failed(&env.pool, &env.ws, &label, 1, "block id must be").await;
+    }
+    drop(env.layout);
+}
+
+/// One wiki of one shard with its writer lease held, and the pool its
+/// `graph_jobs` row is in.
+struct JobEnv<'a> {
+    world: &'a World,
+    cluster: Cluster,
+    ws: String,
+    layout: Arc<Layout>,
+    pool: PgPool,
+}
+
+async fn job_world(n: u32) -> JobEnv<'static> {
+    let world = world();
+    let _ready = cluster_pool(&world.pg).await;
+    migrate_allocation(&world.pg).await.expect("migrate");
+    set_node_url(&world.pg, "0", &world.graph_url)
+        .await
+        .expect("graph url");
+    let ws = format!("{n:08}-0000-4000-8000-{:012}", std::process::id());
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let cluster = cluster(&world.pg).await;
+    let layout = venus_graph::open_writer(&cluster, &ws, "venus-graph")
+        .await
+        .expect("open")
+        .expect("lease");
+    let pool = cluster_pool(&world.pg).await;
+    JobEnv {
+        world,
+        cluster,
+        ws,
+        layout: Arc::new(layout),
+        pool,
+    }
+}
+
+/// Run one job in a spawned task, so a panic in `project` comes back here as
+/// an error instead of ending the process (review M6, E13).
+async fn run_job_caught(env: &JobEnv<'_>, docs: Vec<Doc>) -> Result<anyhow::Result<i64>, String> {
+    let layout = Arc::clone(&env.layout);
+    let (pool, ws, holder) = (env.pool.clone(), env.ws.clone(), "venus-graph".to_string());
+    let ran = tokio::spawn(async move { run_job(&layout, &pool, &ws, &holder, &docs).await });
+    match ran.await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            let panic = err.into_panic();
+            let text = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            Err(text.to_string())
+        }
+    }
+}
+
+/// The job ran and failed, as the test expects, and it did not panic.
+fn failed_job(label: &str, outcome: Result<anyhow::Result<i64>, String>) -> anyhow::Error {
+    match outcome {
+        Ok(Ok(lsn)) => panic!("{label}: the job ran, commit {lsn}"),
+        Ok(Err(err)) => err,
+        Err(panic) => panic!("{label}: the job panicked: {panic}"),
+    }
+}
+
+/// The job ran and committed, and it did not panic.
+fn committed_job(label: &str, outcome: Result<anyhow::Result<i64>, String>) -> i64 {
+    match outcome {
+        Ok(Ok(lsn)) => lsn,
+        Ok(Err(err)) => panic!("{label}: the job failed: {err:#}"),
+        Err(panic) => panic!("{label}: the job panicked: {panic}"),
+    }
+}
+
+/// A pending row, as the sidecar's flush leaves it or an operator's reset.
+async fn pending_row(pool: &PgPool, ws: &str, sha: &str) {
+    sqlx::query(
+        "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
+         VALUES ($1::uuid, $2, ARRAY['doc']::text[], 'pending')
+         ON CONFLICT (workspace_id) DO UPDATE
+           SET wiki_sha = EXCLUDED.wiki_sha, state = 'pending', owner = NULL,
+               claimed_at = NULL, fence = NULL, attempts = 0, last_error = NULL",
+    )
+    .bind(ws)
+    .bind(sha)
+    .execute(pool)
+    .await
+    .expect("pending row");
+}
+
+async fn job_row(pool: &PgPool, ws: &str) -> Option<(String, Option<String>, i32, Option<String>)> {
+    sqlx::query_as(
+        "SELECT state, owner, attempts, last_error FROM graph_jobs
+         WHERE workspace_id = $1::uuid",
+    )
+    .bind(ws)
+    .fetch_optional(pool)
+    .await
+    .expect("graph_jobs row")
+}
+
+/// A failure that would repeat ends here: the row is `failed`, `owner` is
+/// released, the error is kept, and the row was not claimed again.
+async fn assert_failed(pool: &PgPool, ws: &str, label: &str, attempts: i32, needle: &str) {
+    let row = job_row(pool, ws)
+        .await
+        .unwrap_or_else(|| panic!("{label}: the row is gone"));
+    let (state, owner, count, last_error) = &row;
+    assert_eq!(state, "failed", "{label}: state, row {row:?}");
+    assert!(owner.is_none(), "{label}: owner {owner:?} is still set");
+    assert_eq!(*count, attempts, "{label}: attempts, row {row:?}");
+    assert!(
+        last_error
+            .as_deref()
+            .is_some_and(|text| text.contains(needle)),
+        "{label}: last_error, row {row:?}"
+    );
+}
+
+/// The wiki's one shard set is caught up on every copy.
+async fn wait_shard(layout: &Layout, cluster: &Cluster, ws: &str) {
+    let set = shard_set_id(&db_id(ws), LAYOUT_EPOCH, 0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = layout.catch_up(&set).await;
+        let rows = cluster.fingerprint(&set).await.unwrap_or_default();
+        let lag = layout.lag().await.unwrap_or_default();
+        let ready = !rows.is_empty()
+            && rows.iter().all(|row| row.contains(":in_sync:"))
+            && !lag.is_empty()
+            && lag.iter().all(|row| row.behind == 0);
+        if ready {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shard did not catch up: {rows:?} {lag:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn schema_hook(world: &World, ws: &str) {
     let page = sql(
         world.graph_port,
@@ -544,6 +832,11 @@ async fn shrinking_doc(
             "Shrinking doc: h2 written to :{port}"
         );
     }
+    let edge = graph("SELECT id FROM contains:['shrk', 'h2'];");
+    assert!(
+        edge.contains("h2"),
+        "Shrinking doc: the h2 edge is keyed by the heading's pair {edge}"
+    );
 
     project(layout, "job-shrink-2", &[sample(DOC, "sha-one")])
         .await
@@ -551,7 +844,7 @@ async fn shrinking_doc(
     wait_caught_up(layout, cluster, ws).await;
     let left = graph("SELECT id FROM heading:['shrk', 'h2'];");
     assert!(!left.contains("shrk"), "Shrinking doc: graph kept h2 {left}");
-    let edge = graph("SELECT id FROM contains:shrkh2;");
+    let edge = graph("SELECT id FROM contains:['shrk', 'h2'];");
     assert!(!edge.contains("shrk"), "Shrinking doc: graph kept the edge {edge}");
     let kept = graph("SELECT id FROM heading:['shrk', 'h1'];");
     assert!(kept.contains("'h1'"), "Shrinking doc: graph lost h1 {kept}");

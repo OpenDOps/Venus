@@ -17,35 +17,85 @@ impl Body {
         Self::default()
     }
 
-    pub fn upsert(mut self, id: &str, content: Value) -> Self {
-        let name = self.bind(content);
-        let id = record_id(id);
-        self.statements
+    /// `upsert` for an id built from text the caller was given. A malformed
+    /// id is an error (`record id …`), so that caller fails its own unit of
+    /// work instead of panicking (review M6).
+    pub fn try_upsert(self, id: &str, content: Value) -> anyhow::Result<Self> {
+        let mut body = self;
+        let name = body.bind(content);
+        let id = record_id(id)?;
+        body.statements
             .push(format!("UPSERT {id} CONTENT ${name};"));
-        self
+        Ok(body)
     }
 
-    pub fn delete(mut self, id: &str) -> Self {
-        let id = record_id(id);
-        self.statements.push(format!("DELETE {id};"));
-        self
+    /// `upsert` for an id written by hand. A malformed id is a programming
+    /// error: it panics.
+    pub fn upsert(self, id: &str, content: Value) -> Self {
+        self.try_upsert(id, content).expect("record id")
     }
 
-    pub fn delete_range(mut self, table: &str, from: i64, to: i64) -> Self {
-        let table = ident(table);
-        self.statements
+    /// `delete` for an id built from text the caller was given (review M6).
+    pub fn try_delete(self, id: &str) -> anyhow::Result<Self> {
+        let mut body = self;
+        let id = record_id(id)?;
+        body.statements.push(format!("DELETE {id};"));
+        Ok(body)
+    }
+
+    /// `delete` for an id written by hand. A malformed id panics.
+    pub fn delete(self, id: &str) -> Self {
+        self.try_delete(id).expect("record id")
+    }
+
+    /// `delete_range` for a table name built from text the caller was given.
+    pub fn try_delete_range(self, table: &str, from: i64, to: i64) -> anyhow::Result<Self> {
+        let mut body = self;
+        let table = ident(table)?;
+        body.statements
             .push(format!("DELETE {table}:{from}..={to};"));
-        self
+        Ok(body)
     }
 
-    pub fn insert_relation(mut self, id: &str, inn: &str, out: &str, content: Value) -> Self {
-        let id = record_id(id);
-        let inn = record_id(inn);
-        let out = record_id(out);
-        let name = self.bind(content);
-        self.statements
+    /// `delete_range` for a table name written by hand. A malformed name panics.
+    pub fn delete_range(self, table: &str, from: i64, to: i64) -> Self {
+        self.try_delete_range(table, from, to).expect("table name")
+    }
+
+    /// `insert_relation` for ids built from text the caller was given.
+    pub fn try_insert_relation(
+        self,
+        id: &str,
+        inn: &str,
+        out: &str,
+        content: Value,
+    ) -> anyhow::Result<Self> {
+        let mut body = self;
+        let id = record_id(id)?;
+        let inn = record_id(inn)?;
+        let out = record_id(out)?;
+        let name = body.bind(content);
+        body.statements
             .push(format!("RELATE {inn}->{id}->{out} CONTENT ${name};"));
-        self
+        Ok(body)
+    }
+
+    /// `insert_relation` for ids written by hand. A malformed id panics.
+    pub fn insert_relation(self, id: &str, inn: &str, out: &str, content: Value) -> Self {
+        self.try_insert_relation(id, inn, out, content)
+            .expect("record id")
+    }
+
+    /// The alphabet of one part of a record id inside an array key, such as
+    /// the block id of `heading:['doc', 'h-2']`: letters, digits, `_`, and `-`.
+    /// The record-id parser accepts these parts, and a caller that builds an
+    /// id from text it was given (a block id) validates that text here. The
+    /// decision is made once (review M6).
+    pub fn is_id_part(part: &str) -> bool {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     }
 
     /// Rendered statements. Parameters stay bound, not interpolated.
@@ -311,17 +361,18 @@ fn rename_params(sql: &str, map: &std::collections::HashMap<String, String>) -> 
     out
 }
 
-fn record_id(id: &str) -> String {
-    assert!(is_record_id(id), "record id must be table:key, got {id}");
-    id.to_string()
+fn record_id(id: &str) -> anyhow::Result<String> {
+    if !is_record_id(id) {
+        bail!("record id must be table:key, got {id}");
+    }
+    Ok(id.to_string())
 }
 
-fn ident(name: &str) -> String {
-    assert!(
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-        "table name {name}"
-    );
-    name.to_string()
+fn ident(name: &str) -> anyhow::Result<String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        bail!("table name must be letters, digits or `_`, got {name}");
+    }
+    Ok(name.to_string())
 }
 
 fn is_record_id(id: &str) -> bool {
@@ -331,6 +382,8 @@ fn is_record_id(id: &str) -> bool {
     is_name(table) && (is_key(key) || is_array_key(key))
 }
 
+/// A bare key: letters, digits, and `_`. A `-` ends the key, so an id built
+/// from a block id is an array key.
 fn is_key(key: &str) -> bool {
     !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -344,7 +397,8 @@ fn is_name(name: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
 }
 
-/// `['doc', 'h1']` or `['doc', 'h1', 'uuid', 0]`. Parts are names or integers.
+/// `['doc', 'h1']` or `['doc', 'h1', 'uuid', 0]`. Parts are id parts
+/// ([`Body::is_id_part`]) or integers.
 fn is_array_key(key: &str) -> bool {
     let Some(inner) = key
         .strip_prefix('[')
@@ -366,7 +420,7 @@ fn is_quoted_name(part: &str) -> bool {
     else {
         return false;
     };
-    !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    Body::is_id_part(inner)
 }
 
 fn is_integer(part: &str) -> bool {
@@ -423,5 +477,54 @@ mod tests {
         assert!(mention
             .sql()
             .contains("UPSERT mention:['doca', 'h1', 'uuid', 0]"));
+    }
+
+    /// review M6: a block id with a `-` is an id part inside an array key. A
+    /// part outside the alphabet, a `-` in a bare key, and a malformed table
+    /// name are errors from the checked builders, not panics.
+    #[test]
+    fn an_id_part_takes_a_dash_and_the_checked_builders_refuse_the_rest() {
+        for part in ["h1", "h-2", "getting_started", "H_1-a"] {
+            assert!(Body::is_id_part(part), "{part}");
+        }
+        for part in ["", "h.2", "h 2", "h/2", "h'2"] {
+            assert!(!Body::is_id_part(part), "{part}");
+        }
+        let dash = Body::new()
+            .try_upsert("heading:['doca', 'h-2']", json!({"text": "a"}))
+            .expect("a dash inside an array key");
+        assert!(dash.sql().contains("UPSERT heading:['doca', 'h-2']"));
+        let dot = Body::new()
+            .try_upsert("heading:['doca', 'h.2']", json!({}))
+            .expect_err("a part outside the alphabet");
+        assert!(
+            format!("{dot:#}").contains("record id must be table:key, got heading:['doca', 'h.2']"),
+            "{dot:#}"
+        );
+        let bare = Body::new()
+            .try_delete("contains:docah-2")
+            .expect_err("a dash in a bare key");
+        assert!(
+            format!("{bare:#}").contains("record id must be"),
+            "{bare:#}"
+        );
+        let edge = Body::new()
+            .try_insert_relation(
+                "contains:['doca', 'h-2']",
+                "page:doca",
+                "heading:['doca', 'h-2']",
+                json!({}),
+            )
+            .expect("a relation between array keys");
+        assert!(edge
+            .sql()
+            .contains("RELATE page:doca->contains:['doca', 'h-2']->heading:['doca', 'h-2']"));
+        let range = Body::new()
+            .try_delete_range("it-em", 1, 4)
+            .expect_err("a table name outside its alphabet");
+        assert!(
+            format!("{range:#}").contains("table name must be"),
+            "{range:#}"
+        );
     }
 }
