@@ -12,8 +12,8 @@ use std::time::Duration;
 use sqlx::PgPool;
 use surrealastic::{apply, ApplyStatus, Body, Cluster, Config, Entry};
 use venus_graph::{
-    claim_job, ensure_wiki, graph_database, lease_name, migrate_allocation, record_sha,
-    set_node_url, write_job, Doc, GRAPH_JOBS_DDL, SURREAL_IMAGE,
+    claim_job, commit_set_id, ensure_wiki, graph_database, lease_name, migrate_allocation,
+    record_sha, run_job, set_node_url, write_job, Doc, GRAPH_JOBS_DDL, SURREAL_IMAGE,
 };
 use venus_sidecar::git::WikiConfig;
 use venus_sidecar::pin::PinMap;
@@ -310,6 +310,127 @@ async fn claimed(pool: &PgPool, ws: &str) -> (Option<String>, i32, Option<i64>) 
         .fetch_one(pool)
         .await
         .expect("graph_jobs row")
+}
+
+/// Review M6: a job that fails on a message `repeats` does not know (here
+/// the commit copy rejects every body, through a fault) is released and
+/// claimed again until `attempts` reaches 10. Then the row is `failed` with
+/// `last_error` and `claim_job` no longer claims it. An operator's reset
+/// makes it pending again with a fresh count, and the next claim runs it.
+/// Before the fix the row was `pending` with `attempts` 10, and the next
+/// claim took it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(feature = "fault")]
+async fn attempt_cap() {
+    use surrealastic::Fault;
+
+    let _guard = LOCK.lock().await;
+    let world = world();
+    unpause_board(world);
+    ready(world).await;
+    let pool = cluster_pool(&world.pg).await;
+    let ws = workspace();
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let cluster = cluster(&world.pg).await;
+    let layout = venus_graph::open_writer(&cluster, &ws, "worker-cap")
+        .await
+        .expect("open")
+        .expect("worker-cap holds the lease");
+    let row = "SELECT state, owner, attempts, last_error FROM graph_jobs
+               WHERE workspace_id = $1::uuid";
+    /// A pending row with the count at zero: the sidecar's flush, or an
+    /// operator's reset.
+    async fn reset(pool: &PgPool, ws: &str) {
+        sqlx::query(
+            "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
+             VALUES ($1::uuid, 'sha-cap', ARRAY['doca']::text[], 'pending')
+             ON CONFLICT (workspace_id) DO UPDATE
+               SET wiki_sha = 'sha-cap', state = 'pending', owner = NULL,
+                   claimed_at = NULL, fence = NULL, attempts = 0, last_error = NULL",
+        )
+        .bind(ws)
+        .execute(pool)
+        .await
+        .expect("pending row");
+    }
+    reset(&pool, &ws).await;
+
+    // Nine failures on an unknown message: each one releases the row.
+    let set = commit_set_id(&ws);
+    cluster.set_fault(&set, "0", Some(Fault::RejectBodyAlways));
+    for attempt in 1..10 {
+        let err = run_job(&layout, &pool, &ws, "worker-cap", &[sample()])
+            .await
+            .expect_err("Attempt cap: the faulted write fails");
+        assert!(
+            format!("{err:#}").contains("rejected the body"),
+            "Attempt cap, attempt {attempt}: {err:#}"
+        );
+        let (state, owner, attempts, last_error): (String, Option<String>, i32, Option<String>) =
+            sqlx::query_as(row)
+                .bind(&ws)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+        assert_eq!(state, "pending", "Attempt cap, attempt {attempt}");
+        assert!(
+            owner.is_none(),
+            "Attempt cap, attempt {attempt}: owner {owner:?}"
+        );
+        assert_eq!(
+            attempts, attempt,
+            "Attempt cap, attempt {attempt}: {attempts}"
+        );
+        assert!(
+            last_error.is_some(),
+            "Attempt cap, attempt {attempt}: last_error"
+        );
+    }
+
+    // The tenth failure is past the cap: the row is failed, not released.
+    let err = run_job(&layout, &pool, &ws, "worker-cap", &[sample()])
+        .await
+        .expect_err("Attempt cap: the tenth failure");
+    assert!(
+        format!("{err:#}").contains("rejected the body"),
+        "Attempt cap: {err:#}"
+    );
+    let (state, owner, attempts, last_error): (String, Option<String>, i32, Option<String>) =
+        sqlx::query_as(row)
+            .bind(&ws)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+    assert_eq!(state, "failed", "Attempt cap: state");
+    assert!(owner.is_none(), "Attempt cap: owner {owner:?} is still set");
+    assert_eq!(attempts, 10, "Attempt cap: attempts");
+    assert!(
+        last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("rejected the body")),
+        "Attempt cap: last_error {last_error:?}"
+    );
+    let next = claim_job(&pool, &ws, "worker-cap")
+        .await
+        .expect("claim after the cap");
+    assert!(next.is_none(), "Attempt cap: a failed row is claimed again");
+
+    // An operator resets the row: pending again, the count starts over, and
+    // the next claim runs it.
+    cluster.set_fault(&set, "0", None);
+    reset(&pool, &ws).await;
+    let lsn = run_job(&layout, &pool, &ws, "worker-cap", &[sample()])
+        .await
+        .expect("Attempt cap: the reset job runs");
+    assert!(lsn > 0, "Attempt cap: commit {lsn}");
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM graph_jobs WHERE workspace_id = $1::uuid")
+            .bind(&ws)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(left, 0, "Attempt cap: the reset job is recorded");
+    drop(layout);
 }
 
 fn sample() -> Doc {

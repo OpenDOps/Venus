@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS graph_jobs (
     last_error TEXT
 )";
 
+/// A job that fails this many times on an error `repeats` does not know
+/// marks its row `failed` (review M6): another claim would fail the same
+/// way. The next flush makes the row `pending` again with the count at 0,
+/// and an operator resets it the same way.
+pub const MAX_ATTEMPTS: i32 = 10;
+
 /// A pending row claimed by the holder of `writer:{workspace_id}`.
 #[derive(Debug, Clone)]
 pub struct GraphJob {
@@ -30,6 +36,8 @@ pub struct GraphJob {
     pub wiki_sha: String,
     pub dirty_doc_ids: Vec<String>,
     pub fence: i64,
+    /// Claims of this row since it was last `pending` from a flush, this one included.
+    pub attempts: i32,
 }
 
 pub async fn ensure_graph_jobs(pool: &PgPool) -> anyhow::Result<()> {
@@ -44,13 +52,14 @@ pub async fn ensure_graph_jobs(pool: &PgPool) -> anyhow::Result<()> {
 /// have `writer:{ws}`, or a holder that still has that lease has the row.
 /// A claim by a holder whose lease is gone (it died, or the lease moved) is
 /// taken over: `owner` becomes this holder and `fence` this lease's fence.
+/// A `failed` row is not claimed until the next flush or an operator resets
+/// it. The table itself is `serve`'s to create, once.
 pub async fn claim_job(
     pool: &PgPool,
     workspace_id: &str,
     holder: &str,
 ) -> anyhow::Result<Option<GraphJob>> {
-    ensure_graph_jobs(pool).await?;
-    let job = sqlx::query_as::<_, (String, String, Vec<String>, i64)>(
+    let job = sqlx::query_as::<_, (String, String, Vec<String>, i64, i32)>(
         "WITH lease AS (
            SELECT fence FROM repl_lease
            WHERE name = $1 AND holder = $2 AND lease_until > now()
@@ -79,7 +88,8 @@ pub async fn claim_job(
          RETURNING g.workspace_id::text AS workspace_id,
                    g.wiki_sha,
                    g.dirty_doc_ids,
-                   COALESCE(g.fence, 0) AS fence",
+                   COALESCE(g.fence, 0) AS fence,
+                   g.attempts",
     )
     .bind(lease_name(workspace_id))
     .bind(holder)
@@ -87,14 +97,15 @@ pub async fn claim_job(
     .fetch_optional(pool)
     .await
     .context("claim graph_jobs")?;
-    Ok(
-        job.map(|(workspace_id, wiki_sha, dirty_doc_ids, fence)| GraphJob {
+    Ok(job.map(
+        |(workspace_id, wiki_sha, dirty_doc_ids, fence, attempts)| GraphJob {
             workspace_id,
             wiki_sha,
             dirty_doc_ids,
             fence,
-        }),
-    )
+            attempts,
+        },
+    ))
 }
 
 /// No fixture documents: remember `wiki_sha` and finish the claim.
@@ -147,10 +158,14 @@ pub async fn write_job(
 
 /// Claim the pending row and run it on a layout this holder already has open.
 ///
-/// A failure that will repeat (a key collision, an invalid doc id) marks the
-/// row `failed` until the next flush. Any other failure, such as a graph write
+/// A failure that will repeat (a key collision, an invalid doc id, a block
+/// id outside its alphabet or repeated, an id `Body` refuses) marks the row
+/// `failed` until the next flush. Any other failure, such as a graph write
 /// that was not acked, releases the claim and leaves the row `pending`, with
-/// `attempts` and `last_error` recorded, so the next claim retries it.
+/// `attempts` and `last_error` recorded, so the next claim retries it. Once
+/// `attempts` reaches [`MAX_ATTEMPTS`] the row is `failed` with `last_error`
+/// instead: a failure that keeps coming back is not retried every second
+/// forever (review M6).
 pub async fn run_job(
     layout: &Layout,
     pool: &PgPool,
@@ -174,6 +189,16 @@ pub async fn run_job(
             mark_failed(pool, &job, holder, &format!("{err:#}")).await?;
             Err(err)
         }
+        Err(err) if job.attempts >= MAX_ATTEMPTS => {
+            mark_failed(
+                pool,
+                &job,
+                holder,
+                &format!("{err:#} (gave up after {} attempts)", job.attempts),
+            )
+            .await?;
+            Err(err)
+        }
         Err(err) => {
             release_pending(pool, &job, holder, &format!("{err:#}")).await?;
             Err(err)
@@ -181,11 +206,16 @@ pub async fn run_job(
     }
 }
 
-/// The same docs would fail the same way on a retry.
+/// The same docs would fail the same way on a retry. Known by the message:
+/// `key collision`, and the errors `project` and `Body` return for a doc id,
+/// a block id, and a record id (review M6).
 fn repeats(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let text = cause.to_string();
-        text.contains("key collision") || text.contains("doc id must be")
+        text.contains("key collision")
+            || text.contains("doc id must be")
+            || text.contains("block id")
+            || text.contains("record id")
     })
 }
 
@@ -234,4 +264,35 @@ async fn mark_failed(
     .await
     .context("graph_jobs failed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::repeats;
+    use anyhow::anyhow;
+
+    /// review M6: a failure that would repeat is known by its message, at any
+    /// depth of the chain, and a write that was not acked, a copy's refusal,
+    /// or a send that timed out are not among them.
+    #[test]
+    fn a_repeating_failure_is_known_by_its_message() {
+        for text in [
+            "key collision",
+            "doc id must be letters and digits",
+            "block id must be letters, digits, `_` or `-`, got \"h.2\"",
+            "heading block id h2 repeats",
+            "record id must be table:key, got heading:['doca', 'h.2']",
+        ] {
+            let err = anyhow!("project ws").context(anyhow!("{text}"));
+            assert!(repeats(&err), "{text}");
+        }
+        for text in [
+            "acked 0 of 1",
+            "the copy rejected the body (fault)",
+            "send to node 0 timed out",
+        ] {
+            let err = anyhow!("project ws").context(anyhow!("{text}"));
+            assert!(!repeats(&err), "{text}");
+        }
+    }
 }
