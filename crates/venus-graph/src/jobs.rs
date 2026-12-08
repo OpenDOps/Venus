@@ -41,7 +41,9 @@ pub async fn ensure_graph_jobs(pool: &PgPool) -> anyhow::Result<()> {
 }
 
 /// `SKIP LOCKED` claim of the pending row. `None` when this holder does not
-/// have `writer:{ws}`, or another claim already has the row.
+/// have `writer:{ws}`, or a holder that still has that lease has the row.
+/// A claim by a holder whose lease is gone (it died, or the lease moved) is
+/// taken over: `owner` becomes this holder and `fence` this lease's fence.
 pub async fn claim_job(
     pool: &PgPool,
     workspace_id: &str,
@@ -58,7 +60,11 @@ pub async fn claim_job(
            FROM graph_jobs g
            WHERE g.workspace_id = $3::uuid
              AND g.state = 'pending'
-             AND (g.owner IS NULL OR g.owner = $2)
+             AND (g.owner IS NULL
+               OR g.owner = $2
+               OR NOT EXISTS (SELECT 1 FROM repl_lease l
+                              WHERE l.name = $1 AND l.holder = g.owner
+                                AND l.lease_until > now()))
              AND EXISTS (SELECT 1 FROM lease)
            FOR UPDATE SKIP LOCKED
            LIMIT 1

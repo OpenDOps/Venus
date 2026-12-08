@@ -168,6 +168,150 @@ async fn one_claim() {
     drop(layout);
 }
 
+/// A claimant that dies between the claim and its release leaves `owner` set on
+/// the pending row (scale-audit M11, E7). The next holder of `writer:{ws}`
+/// takes the row over, after a flush coalesced into it, whether or not the old
+/// holder still holds some other lease. While the claimant's lease is valid,
+/// its claim is untouched: another holder's claim is `None`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dead_claimant_row_is_reclaimed() {
+    let _guard = LOCK.lock().await;
+    let world = world();
+    ready(world).await;
+    let pool = cluster_pool(&world.pg).await;
+    let ws = workspace();
+    ensure_wiki(&world.pg, &ws, 2, 1).await.expect("wiki");
+    let lease = lease_name(&ws);
+    sqlx::query(
+        "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
+         VALUES ($1::uuid, 'sha-flush', $2::text[], 'pending')",
+    )
+    .bind(&ws)
+    .bind(vec![PAGE_DOC_UUID.to_string()])
+    .execute(&pool)
+    .await
+    .expect("pending row");
+
+    // holder-a holds writer:{ws} and claims the row.
+    set_lease(&pool, &lease, "holder-a", 3).await;
+    let job = claim_job(&pool, &ws, "holder-a")
+        .await
+        .expect("claim a")
+        .expect("holder-a claims the row");
+    assert_eq!(job.wiki_sha, "sha-flush", "E7");
+    assert_eq!(job.fence, 3, "E7: the claim carries the lease fence");
+    assert_eq!(
+        claimed(&pool, &ws).await,
+        (Some("holder-a".into()), 1, Some(3)),
+        "E7"
+    );
+
+    // holder-a's lease is valid: holder-b does not hold writer:{ws}, so it has
+    // no claim, and the row stays holder-a's.
+    assert!(
+        claim_job(&pool, &ws, "holder-b")
+            .await
+            .expect("claim b")
+            .is_none(),
+        "E7: a live holder's claim is untouched"
+    );
+    assert_eq!(
+        claimed(&pool, &ws).await,
+        (Some("holder-a".into()), 1, Some(3)),
+        "E7: a live holder's claim is untouched"
+    );
+
+    // holder-a dies. Its lease runs out; nobody holds writer:{ws}; no claim.
+    sqlx::query("UPDATE repl_lease SET lease_until = now() - interval '1 second' WHERE name = $1")
+        .bind(&lease)
+        .execute(&pool)
+        .await
+        .expect("lease ran out");
+    assert!(
+        claim_job(&pool, &ws, "holder-b")
+            .await
+            .expect("claim b, nobody holds the lease")
+            .is_none(),
+        "E7: the claim needs the lease"
+    );
+
+    // holder-b takes writer:{ws}. holder-a may still hold another lease (a
+    // second workspace the same process serves, or `monitor`): the row follows
+    // writer:{ws}, not the holder's name. A flush coalesces into the pending
+    // row and keeps its owner, as the sidecar does.
+    set_lease(&pool, &lease, "holder-b", 4).await;
+    sqlx::query(
+        "INSERT INTO repl_lease (name, holder, fence, lease_until)
+         VALUES ($1, 'holder-a', 1, now() + interval '1 minute')",
+    )
+    .bind(lease_name("other-wiki"))
+    .execute(&pool)
+    .await
+    .expect("holder-a holds another lease");
+    let wiki = tempfile::tempdir().expect("wiki");
+    let flushed = flush_wiki(&pool, &ws, &WikiConfig::new(wiki.path())).await;
+    assert!(flushed.committed, "E7: the flush commits");
+    let sha = flushed.sha.expect("sha");
+    assert_eq!(
+        claimed(&pool, &ws).await,
+        (Some("holder-a".into()), 1, Some(3)),
+        "E7: a pending row keeps its owner across a flush"
+    );
+
+    let job = claim_job(&pool, &ws, "holder-b")
+        .await
+        .expect("claim b again")
+        .expect("E7: the new holder reclaims the row of a dead claimant");
+    assert_eq!(
+        job.wiki_sha, sha,
+        "E7: the coalesced sha is what is claimed"
+    );
+    assert_eq!(job.fence, 4, "E7: the reclaim carries holder-b's fence");
+    assert_eq!(
+        claimed(&pool, &ws).await,
+        (Some("holder-b".into()), 2, Some(4)),
+        "E7: the row is holder-b's now"
+    );
+
+    // holder-b finishes the job: the row it owns goes away.
+    assert_eq!(
+        record_sha(&pool, &job, "holder-b").await.expect("record"),
+        sha
+    );
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM graph_jobs WHERE workspace_id = $1::uuid")
+            .bind(&ws)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(left, 0, "E7");
+}
+
+/// What `claim_lease` writes for `holder` on lease `name`: a fence and a lease
+/// that runs for a minute.
+async fn set_lease(pool: &PgPool, name: &str, holder: &str, fence: i64) {
+    sqlx::query(
+        "UPDATE repl_lease
+         SET holder = $2, fence = $3, lease_until = now() + interval '1 minute'
+         WHERE name = $1",
+    )
+    .bind(name)
+    .bind(holder)
+    .bind(fence)
+    .execute(pool)
+    .await
+    .expect("lease");
+}
+
+/// `owner`, `attempts`, `fence` of the wiki's `graph_jobs` row.
+async fn claimed(pool: &PgPool, ws: &str) -> (Option<String>, i32, Option<i64>) {
+    sqlx::query_as("SELECT owner, attempts, fence FROM graph_jobs WHERE workspace_id = $1::uuid")
+        .bind(ws)
+        .fetch_one(pool)
+        .await
+        .expect("graph_jobs row")
+}
+
 fn sample() -> Doc {
     Doc {
         doc_id: "doca".into(),
