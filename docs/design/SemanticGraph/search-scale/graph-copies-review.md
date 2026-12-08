@@ -1,5 +1,8 @@
 # Graph copies review
 
+> **Merged (2026-12-06).** This file's findings are merged into [scale-audit.md](./scale-audit.md), which is the record to work from. This file stays as the record of its own run; its old ids map to the merged ids through the [merged issue index](./scale-audit.md#merged-issue-index).
+
+
 This review covers the code that [plan.md](./plan.md#13-step-graph-copies) step 13 added (2026-12-04): three graph copies with `ack` 2, majority takeover, short-of-ack and refused paths on a 3-copy set, the `lost` hook, and graph reads through the router. The rules are in [scale.md](../scale.md): replica sets and policy, guarded write, writer takeover, divergence, read path, and replacement and join.
 
 Code is referenced by function name in [writer.rs](../../../../crates/surrealastic/src/writer.rs), [layout.rs](../../../../crates/surrealastic/src/layout.rs), [router.rs](../../../../crates/surrealastic/src/router.rs), [http.rs](../../../../crates/surrealastic/src/http.rs), [allocation.rs](../../../../crates/venus-graph/src/allocation.rs), [project.rs](../../../../crates/venus-graph/src/project.rs), [jobs.rs](../../../../crates/venus-graph/src/jobs.rs), and [main.rs](../../../../crates/venus-graph/src/main.rs). Issues marked **Live** happen whenever `GRAPH_COPIES=3` runs today. **Latent** issues need a larger graph, a non-dev environment, or a later step (extraction, step 14).

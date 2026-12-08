@@ -19,7 +19,7 @@ Board 2 fills the store from git and ties pages together. Board 3 draws that gra
 
 ## Gate
 
-[M4](../M4/README.md) closed, and M5 [step 7](../SemanticGraph/search-scale/plan.md#7-step-enqueue) done (`graph_jobs` after `last_flushed`). M5 steps 9–14 run beside this milestone. They do not change the item these boards write. The vector sweep also waits for M5 step 8. Locate’s keyword path waits for extraction. Its meaning path also waits for the vector sweep. Each board’s own gate is in its plan.
+[M4](../M4/README.md) closed, and M5 [step 7](../SemanticGraph/search-scale/plan.md#7-step-enqueue) done (`graph_jobs` after `last_flushed`). M5 steps 8–13 are done; its [audit](../SemanticGraph/search-scale/scale-audit.md) fixes and steps 14–15 run beside this milestone. They do not change the item these boards write. The vector sweep also waits for M5 step 8. Locate’s keyword path waits for extraction. Its meaning path also waits for the vector sweep. Each board’s own gate is in its plan.
 
 ## Steps
 

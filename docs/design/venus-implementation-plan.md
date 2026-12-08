@@ -263,7 +263,7 @@ Spine (do in order). Parallel AB1–AB5 are not this list: [agentic-binding](./A
 | M3.0 | [Venus hub](#m30--venus-hub-replace-keck-week) | done 2026-09-13 |
 | M3 | [Git snapshotter](#m3--git-snapshotter-week) | done 2026-09-14 |
 | M4 | [Folder tree + links + product header](#m4--folder-tree--links--product-header-12-weeks) | done (close-out 2026-10-08) |
-| M5 | [Semantic graph backend (SurrealDB + surrealastic)](#m5--semantic-graph-backend-surrealdb--surrealastic-6-weeks) | in progress (steps 1–10 done 2026-11-30; step 10 recover needs a reaudit before step 11) |
+| M5 | [Semantic graph backend (SurrealDB + surrealastic)](#m5--semantic-graph-backend-surrealdb--surrealastic-6-weeks) | in progress (steps 1–13 done 2026-12-04; whole-system audit 2026-12-04–06 with decisions taken and written into scale.md; the audit's fix order runs before step 14) |
 | M6 | [Semantic graph: extraction, view, vectors, model edges](#m6--semantic-graph-extraction-view-vectors-model-edges-7-weeks) | not started |
 | M7 | [Lease + freeze](#m7--lease--freeze-week) | not started |
 | M8 | [Comment-commit](#m8--comment-commit-markdown-only-2-weeks) | not started |
@@ -349,7 +349,7 @@ Parallel track (not this exit): after the commit, [LifeIndexing](./Agents/LifeIn
 
 ### M5 — Semantic graph backend: SurrealDB + surrealastic (6 weeks)
 
-**Status:** in progress — steps 1–10 done (step 10, recover, 2026-11-30). [Step 10](./SemanticGraph/search-scale/plan.md#10-step-recover) needs a reaudit before [step 11](./SemanticGraph/search-scale/plan.md#11-step-monitor). Steps 11–15 are not started. Milestone: [M5/README.md](./M5/README.md). Step-by-step: board 1 of the semantic graph, [search-scale/plan.md](./SemanticGraph/search-scale/plan.md). Board: [SS.state.yaml](./SemanticGraph/search-scale/SS.state.yaml). Design: [SemanticGraph](./SemanticGraph/README.md), [store.md](./SemanticGraph/store.md), [scale.md](./SemanticGraph/scale.md), [search-scale](./SemanticGraph/search-scale/README.md). **Gate:** [search-scale — gate](./SemanticGraph/search-scale/plan.md#gate). [M4](./M4/README.md) is closed.
+**Status:** in progress — steps 1–13 done (step 13, three graph copies, 2026-12-04); steps 14–15 (backup and archive, split) not started. The shipped system was audited as a whole on 2026-12-04–06 ([scale-audit.md](./SemanticGraph/search-scale/scale-audit.md), 69 open issues); decisions D1–D6, D8–D12, and D14–D16 are taken and written into [scale.md](./SemanticGraph/scale.md), D7 and D13 are open, and the audit's fix order runs before step 14. Milestone: [M5/README.md](./M5/README.md). Step-by-step: board 1 of the semantic graph, [search-scale/plan.md](./SemanticGraph/search-scale/plan.md). Board: [SS.state.yaml](./SemanticGraph/search-scale/SS.state.yaml). Design: [SemanticGraph](./SemanticGraph/README.md), [store.md](./SemanticGraph/store.md), [scale.md](./SemanticGraph/scale.md), [search-scale](./SemanticGraph/search-scale/README.md). **Gate:** [search-scale — gate](./SemanticGraph/search-scale/plan.md#gate). [M4](./M4/README.md) is closed.
 
 The storage backend the wiki graph and word search run on. No extractor yet: fixture docs only.
 

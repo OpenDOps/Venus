@@ -1,0 +1,66 @@
+# Shared input step: the work directory, the scope, and the rule register
+
+Used by every review skill as its Step 0 and Step 1 — [design-code-review-v2](../design-code-review-v2/SKILL.md), [security-audit-review](../security-audit-review/SKILL.md) — so that all of them start from the same artifacts and the same ids. What they produce here is what the shared downstream steps consume: the decision gate ([decision-gate.md](decision-gate.md)), the report ([report.md](report.md)), and spec sync ([spec-sync.md](spec-sync.md)).
+
+## 0. Work directory and artifacts
+
+A review is a multi-step job that can be long and can be interrupted (context limits, permission prompts, a crashed session). Every step therefore writes its output as **markdown files in one work directory**, and every later step reads only those file — never the conversation history.
+
+- **Location:** `--workdir <dir>` if given; else `<target-document-dir>/.review-work/<target-stem>/` (for example `docs/.../search-scale/.review-work/scale-audit/`). Create it on start; add `.review-work/` to the repository's `.gitignore` if it is not ignored already. Two reviews of the same target (a design review and a security audit) use **the same** directory when they run one after the other: the second reuses `01-scope.md` and `01-rules.md`, and adds its own pass files.
+- **One markdown file per step and per role pass**, each starting with the header in [templates/artifact-header.md](templates/artifact-header.md) (`step`, `role`, `status: complete|partial`, `date`, `inputs`), so a file is self-contained and resumable. A `partial` file is re-done from scratch; a `complete` one is never repeated.
+- **Ledger:** [templates/run-ledger.md](templates/run-ledger.md) is `00-run.md`: target, step, flags, work directory, review path, a status row per step (`pending` / `in_progress` / `complete` / `skipped`), and a log line per finished step. Update it after every step; `resume` reads it and continues at the first incomplete step.
+- **Shared names, numbered by step, not by skill:**
+
+| File | Step | Written by | Contents |
+| --- | --- | --- | --- |
+| `00-run.md` | 0 | every skill | the ledger |
+| `01-scope.md` | 1 | every skill | roadmap scope (shipped vs. deferred), documents read by authority level |
+| `01-rules.md` | 1 | every skill | the **rule register** (§1) |
+| `02-context.md` | 2 | the skill's code read | code map, Domain Context Profile or attack-surface map, locus inventory, coverage map; the register's `code locus` column filled |
+| `03-*.md` | 3 | each role pass or phase | findings in the shared finding format, the coverage grid or ledger of that pass, proposed experiments |
+| `04-verification.md`, `04-experiments.md` | 4 | the parent | verified findings with a verdict per candidate, merges, `--known` table, chains; experiments with outcomes. A skill adds its own `04-<name>.md` (rules, scanner output) |
+| `05-decisions.md` | 5 | every skill | decisions, option notes, the two matrices, verdicts ([decision-gate.md](decision-gate.md)) |
+| `06-spec-sync.md` | 7 | spec sync | [spec-sync.md](spec-sync.md) |
+| `07-fixes/` | fixes | implement-fixes | [implement-fixes](../implement-fixes/SKILL.md) |
+
+A skill may add files with its own suffix (`03-security-hunters.md`, `04-rules.md`, `architecture.md`, `coverage-ledger.json`); it never renumbers or renames the shared ones.
+
+## 1. Scope, roadmap check, documents by authority level, rule register
+
+1. **Read the target document** (and the documents it links as its design, when the target is a single step or a plan). If a plan has several steps and none was named, ask which step or whether to review the whole document.
+2. **Scope-vs-roadmap check.** Inspect sibling plan, roadmap, board/state, and non-goals files — in every mode; `--blind` excludes prior *review/audit/issues* files, never the plan or roadmap — to separate **shipped scope** from **explicitly deferred or unstarted milestones**. Record deferred items as roadmap context, so stubs and unimplemented future steps are never misreported as live defects.
+3. **Collect the documents by authority level.** Follow the target's links: the design of record (level 1), the subplans that refine it (level 2), the implementation plan and its board/state (level 3), the READMEs (level 4). Use every level the project has; a missing level is recorded as missing, never invented. The minimum is the design document — when the target *is* the plan, follow it up to its design; when the project has only a design, that is the register's source. A lower level may refine a higher one, never contradict it.
+4. **Build the rule register** (`R1`, `R2`, …) for the shipped scope — one row per normative statement:
+
+```
+step:    1
+role:    parent
+status:  complete
+date:    <YYYY-MM-DD HH:MM>
+inputs:  <documents read, by level>
+
+levels present: design, subplan, plan, readme        (list what exists; "none found" for the rest)
+
+| id | level | source | statement | kind | code locus (filled in Step 2) |
+| --- | --- | --- | --- | --- | --- |
+| R1 | design | design.md#takeover | "Fewer than that reachable: that set's writes wait." | rule | writer.rs::claim |
+| R2 | design | design.md#interfaces | hooks: `on_lost(set, tags)` — owner redoes discarded work | interface | owner.rs::on_lost |
+| R3 | plan | plan.md#12-step-join | Do not remove a copy before its successor is `in_sync`. | do-not | layout.rs::place_set |
+| R4 | plan | plan.md#gate | Exit: two processes, one dies, the other writes within one lease. | exit | tests/ha.rs |
+```
+
+   - **Stable ids.** Numbered once per review and never renumbered; a rule added later (a recheck, a spec sync) gets the next number. The `source` column carries the exact heading anchor, so an id can be re-derived from a later revision. Later steps cite ids, never prose.
+   - **`kind`** ∈ `rule` | `invariant` | `do-not` | `table-row` (a table cell that states behaviour) | `default` (a knob, its value and meaning) | `interface` (hook signatures, API surface, table and field shapes, record formats, env and CLI names) | `ownership` (who does what, who never does what) | `acceptance` (a documented scenario and its test) | `gate` | `exit` | `deferred` (a rule of a step that is not shipped; visible, never blocking).
+   - **What to collect:** every functional requirement, invariant, Do-not, behaviour-stating table row, default, interface, ownership line, non-functional target (latency, memory, durability, availability), acceptance scenario with its test command, and every plan gate and exit criterion. For a security audit, also every rule that states who may write what, what is validated, and what is fenced: those are the invariants the hunters check.
+5. **Persist:** write `01-scope.md` and `01-rules.md`; mark step 1 `complete` in `00-run.md`.
+
+## 2. What the later steps owe the register
+
+- **Step 2 (code read):** fill the `code locus` column — the function that implements each rule, or `not found` (a rule with no locus is either unimplemented or not found yet; both are findings) — and key the coverage map by rule id (rule id → test, what it proves, what it misses).
+- **Findings** carry a `rules` field: the ids the code breaks and the ids the fix touches.
+- **Decisions** cite rules per option in the option notes ([decision-gate.md](decision-gate.md)).
+- **Spec sync** edits the documents through the register's anchors and keeps it current.
+
+## 3. `--known <file>` (optional, any review)
+
+A plain list of earlier finding titles, one per line (see [templates/known-findings.example.md](templates/known-findings.example.md)): questions, not conclusions, so it is compatible with `--blind`. During verification, each title is located in the code and recorded as `reproduced → <issue id>` (or a linked sibling issue), `already fixed`, `not reproducible (why)`, or `untested (blocked)`. A known finding that is not reproduced is an explicit row, never a silent omission; a `--known` title is never promoted to an issue without re-verifying it in source.

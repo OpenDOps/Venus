@@ -1,6 +1,6 @@
 # Adaptive review reference: domain profile, universal role lenses, rubrics
 
-Used by [SKILL.md](SKILL.md). Every checklist here is **domain-agnostic** — derive concrete checks, extreme values, and edge-case tests by instantiating these principles against the **Domain Context Profile** built in Step 2.
+Used by [SKILL.md](SKILL.md); the rule register, the decision gate, and criteria C1–C7 are in the shared modules [../review-core/rule-register.md](../review-core/rule-register.md) and [../review-core/decision-gate.md](../review-core/decision-gate.md); the review skeleton in [../review-core/templates/review-template.md](../review-core/templates/review-template.md). Every checklist here is **domain-agnostic** — derive concrete checks, extreme values, and edge-case tests by instantiating these principles against the **Domain Context Profile** built in Step 2.
 
 ---
 
@@ -16,6 +16,10 @@ Extract these five items from the reviewed document and source files before spaw
 3. **Trust boundaries & actors:** every input producer (untrusted user, operator/config/env, peer service, persisted storage, third-party API, filesystem/OS) and where its input enters the code.
 4. **Dev-vs-production delta:** what holds in local tests (loopback addresses, small fixtures, single process/node, fast reliable links, clean shutdown, happy-path identifiers, privileged defaults) vs. real deployments.
 5. **Stateful entities & configuration knobs:** every state machine (entities and their states), persistent metadata store, and tunable limit/timeout/threshold.
+
+### Rule register (Step 1) — what the documents promise
+
+Every normative statement of the shipped scope becomes one register row with a stable id (`R1`, `R2`, …), an authority level (design > subplan > plan > readme), its source anchor, and a kind (`rule`, `invariant`, `do-not`, `table-row`, `default`, `interface`, `ownership`, `acceptance`, `gate`, `exit`). Build it from every design, subplan, plan, and README the project has, following the target's links; a missing level is recorded, never invented, and the minimum is the design document. Steps 2–5 cite these ids: the Coverage map, the `CHECKED` grid's conformance rows, each finding's **Where**, and the Decision × rule matrix. Format and example: [../review-core/rule-register.md](../review-core/rule-register.md).
 
 ### Locus inventory (Step 2) — where a checklist item can land
 
@@ -38,6 +42,7 @@ Each role agent fills one row per **(its checklist items) × (applicable loci)**
 ```
 | checklist item | locus (file::function) | verdict | note |
 | --- | --- | --- | --- |
+| Architect / spec conformance / R7 | store.rs::load_set | finding → M8 | code breaks R7 (ack unbounded) |
 | Security / numeric extremes | store.rs::load_set (ack) | finding → M8 | ack = 0 acks nothing |
 | Security / numeric extremes | writer.rs::fence_read_set (peer fence) | clean | raise_fence bounded (or: finding → H5) |
 | Architect / cardinality | router.rs::pick_pair | finding → H4 | pair truncated to 2 of 3 |
@@ -56,7 +61,7 @@ Goal: verify the design, state machines, ownership, resource physics, and deploy
 ### Universal checklist
 
 1. **Spec conformance and cross-feature contradictions.**
-   - Every documented requirement, invariant, and Do-not rule maps to an enforced code path, not a comment or caller convention.
+   - Every documented requirement, invariant, and Do-not rule (a register id) maps to an enforced code path, not a comment or caller convention; a finding names the ids it breaks.
    - Rules from different subsystems or earlier steps still hold when running concurrently (e.g., background maintenance vs. foreground traffic, recovery vs. normal mutations, retries vs. idempotency).
    - Flag silent doc/code drift where implementation quietly takes a cheaper or narrower path than promised.
 
@@ -183,7 +188,7 @@ Create a decision (`D1`, `D2`, …) **only** when:
 
 **"Why does this exist?" invariant check:** Before proposing to remove, bypass, or relax an existing lock, guard, serialization gate, check, or workaround, trace its comments, callers, and underlying library/protocol semantics to prove *what invariant it currently protects*. Never recommend removing a protective mechanism without proving the invariant still holds or specifying the replacement mechanism that preserves it.
 
-Every decision includes: **In one sentence**, **Surrounding context & data flow** (with a Mermaid diagram when ≥ 2 components/actors interact, plus how the recommended option changes it), **Options** (recommended first, in bold), and **Impact**.
+Every decision includes: **In one sentence**, **Surrounding context & data flow** (with a Mermaid diagram when ≥ 2 components/actors interact, plus how the recommended option changes it), **Options** (recommended first, in bold), **Impact**, and — from the decision gate in Step 5b — an **Auto-take verdict** (`auto-takeable` or `needs-human (Cn)`) with the register and experiment ids it rests on. A decision whose recommended option rewrites a level-1 rule, pre-empts another decision's option, or moves the architecture is `needs-human` however clear the choice looks.
 
 ---
 
@@ -192,6 +197,7 @@ Every decision includes: **In one sentence**, **Surrounding context & data flow*
 - Place the review next to the reviewed document (`<topic>-review.md` or `--out`).
 - **Intermediate artifacts:** every step writes markdown to one work directory (`<review-dir>/.review-work/<review-stem>/`, or `--workdir`); `00-run.md` holds the status ledger; steps 4 and 5 read only the artifacts, never conversation memory, so an interrupted run resumes from disk with `resume <workdir>`. Each artifact starts with `step`, `role`, `status: complete|partial`, `date`, `inputs`.
 - Reference code by relative file link and function/type name (never line numbers).
+- Every role pass runs as a subagent named after its role — `review architect`, `review security`, `review performance` — as the Agent tool's `description`, never its `name` parameter or `isolation`; a fresh agent for a gap re-prompt is `review <role> #<n>` ([../review-core/README.md](../review-core/README.md), Subagent names).
 - Use stable GitHub-compatible anchors (`## C1. <Title>`, `### D1. <Title>`); never duplicate `### Dn.` headings inside issue bodies — link to the top-level decision.
 - Verify all internal and cross-file markdown anchors resolve cleanly before finishing.
 - Never speculate: every kept issue cites a verified code path (and, where tested in Step 4c, an empirical outcome).

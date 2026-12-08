@@ -10,7 +10,7 @@ Contract of *what* is linked (heading binds, edge types, clocks, pack): [LifeInd
 | [extract.md](./extract.md) | In-document graph: tree-sitter, Aho–Corasick, regex, optional ONNX NER |
 | [connect.md](./connect.md) | Direct references between pages, then background semantic binds |
 | [store.md](./store.md) | SurrealDB graph schema, clocks, Compose |
-| [scale.md](./scale.md) | Graph store vs search projection. **Surrealastic** replicates each database and places integer keys across shards. Venus writes once per job. |
+| [scale.md](./scale.md) | Graph store vs search projection. **Surrealastic** replicates each database and places integer keys across shards. Venus writes once per job. The decisions of the 2026-12 audit are written in; the open issues are in [search-scale/scale-audit.md](./search-scale/scale-audit.md). |
 | [locate.md](./locate.md) | Search. A small model points at the heading whose blocks bear on the question. The graph builds the context. A heavy model answers. Indexing is [board 6](./semantic/README.md). |
 
 ## Boards
@@ -19,7 +19,7 @@ Each board has its own design (`README.md`) and step-by-step plan (`plan.md`). T
 
 | # | Board | Milestone | Lands |
 | --- | --- | --- | --- |
-| 1 | [search-scale](./search-scale/README.md) ([plan](./search-scale/plan.md)) | [M5](../M5/README.md) | `surreal-search` cluster on surrealastic: shards, copies, HA default (3 nodes, `replica_count = 1`), router, recovery, backups, split. `graph_jobs` after `last_flushed`. |
+| 1 | [search-scale](./search-scale/README.md) ([plan](./search-scale/plan.md)) | [M5](../M5/README.md) | `surreal-search` cluster on surrealastic: shards, copies, HA default (3 nodes, `replica_count = 1`), router, recovery, backups, split. `graph_jobs` after `last_flushed`. Steps 1–13 done; the 2026-12 [audit](./search-scale/scale-audit.md) (decisions taken, fix order) runs before steps 14–15. |
 | 2 | [extraction](./extraction/README.md) ([plan](./extraction/plan.md)) | [M6](../M6/plan.md) | Pages, headings, mentions, and `links_to` inside a page and across pages. |
 | 3 | [graph-view](./graph-view/README.md) ([plan](./graph-view/plan.md)) | [M6](../M6/plan.md) | Sigma.js WebGL view of that graph. |
 | 4 | [tantivy](./tantivy/README.md) ([plan](./tantivy/plan.md)) | Optional, no milestone yet | Tantivy replaces SurrealDB `SEARCH` on the search shards. |

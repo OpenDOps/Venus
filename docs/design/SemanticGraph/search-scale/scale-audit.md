@@ -1,10 +1,10 @@
 # Search cluster audit: design, code, and security
 
-This audit is the merged record of three passes over the whole search cluster: the design in [scale.md](../scale.md) and its subplans ([plan.md](./plan.md) steps 1–13, [recover.md](./recover.md), [divergence.md](./divergence.md)), and every source file of [surrealastic](../../../../crates/surrealastic/src) and [venus-graph](../../../../crates/venus-graph/src). The first pass (2026-12-04) read the system as one whole for limits that show up only at scale, per-file performance problems, and invalid, oversized, or wrongly marshalled inputs. The second pass (2026-12-04, `design-code-review`) and the third (2026-12-05, `design-code-review-v2`, run blind without reading the other two) reviewed scale.md against the code with three role passes each. Their findings are merged here: identical findings are one issue, every step, fix, and test of each pass is kept, and the four decisions already taken keep their status. The three runs stay on record as [scale-audit-pass1](./scale-audit-pass1.md) (the first pass, as this file stood before the merge), [scale-audit-skilled](./scale-audit-skilled.md), and [scale-audit-v2](./scale-audit-v2.md). The mapping from their ids to this file's is in [Merged issue index](#merged-issue-index).
+This audit is the merged record of the reviews of the search cluster: the design in [scale.md](../scale.md) and its subplans ([plan.md](./plan.md) steps 1–13, [recover.md](./recover.md), [divergence.md](./divergence.md)), every source file of [surrealastic](../../../../crates/surrealastic/src) and [venus-graph](../../../../crates/venus-graph/src), and the code that plan steps 12 and 13 added. Three passes covered scale.md and the whole system: the first (2026-12-04) read the system as one whole for limits that show up only at scale, per-file performance problems, and invalid, oversized, or wrongly marshalled inputs; the second (2026-12-04, `design-code-review`) and the third (2026-12-05, `design-code-review-v2`, run blind without reading the other two) reviewed scale.md against the code with three role passes each. The step reviews of plan step 12 (the third node and placement, 2026-12-04) and step 13 (graph copies, 2026-12-04) are merged in as well. All findings are merged here: identical findings are one issue, every step, fix, and test of each review is kept, and the four decisions already taken keep their status. The reviews stay on record as [scale-audit-pass1](./scale-audit-pass1.md) (the first pass, as this file stood before the first merge), [scale-audit-skilled](./scale-audit-skilled.md), [scale-audit-v2](./scale-audit-v2.md), [third-node-issues](./third-node-issues.md), and [graph-copies-review](./graph-copies-review.md). The mapping from their ids to this file's is in [Merged issue index](#merged-issue-index).
 
 **Scope.** Steps 1–13 are shipped. Step 14 (archive, nightly export, point-in-time restore, `rebuild` from backup) and step 15 (split, epoch rebuild, trigger) are not started and are not reviewed as bugs; where live code has a seam for them (`shard_count_next` dual apply, `trim_graph`, `flip_epoch`, `REPL_ARCHIVE_URL`) only what runs today is judged. `serve` consuming `graph_jobs` rows without reading markdown is by design (the extraction board is next).
 
-**Method.** Static read in the first two passes; the third ran 18 edge-case experiments written as scratch tests against the `graph` profile and removed afterwards (the three source files that carried in-module scratch tests were restored to their recorded byte sizes and the working-tree diff hash re-checked). The repo's own live suites were **not** re-run in any pass. Findings already tracked in [steps-1-9-issues](./steps-1-9-issues.md), [recover-spec-review](./recover-spec-review.md), [monitor-issues](./monitor-issues.md), [third-node-issues](./third-node-issues.md), and [graph-copies-review](./graph-copies-review.md) are linked, not repeated. Rechecked and found clean: the guarded script, its bound parameters, its check order and transaction; lane ordering and one entry in flight per copy; the occupied-lsn and hole paths for genuine rejections; the refused ladder for live writes; takeover's read set, fence storage, reference election, and fence-first ordering; the snapshot slot, `L0`, import, and lease-fenced switch; catch-up fence handling, prefix checks, and one job per lane; refill paging by key; retention floors, pins, and arithmetic; `_layout_rids` shrink semantics; build slot ordering; placement rules, scoring, zone rule, and id reuse; the monitor state transitions and lease guard; router eligibility, candidate choice, hedge, failover, and RAII; the position sweep; lease claim, renew rules, and the one-statement claim; parameterised Postgres (every data value in [store.rs](../../../../crates/surrealastic/src/store.rs) is a bound parameter); `switch_copy_databases`; rendezvous scoring; `accept_sql`'s five refusals; Venus input validation (`doc_id`, `literal()`, `accepted_rid`); `Body::append` parameter renaming; `Unsettle::drop`; the lock discipline in `Writer::write`'s issue path; the record bounds in `journal.rs`; `fault` feature gating; no secrets in error text.
+**Method.** Static read in the first two passes; the third ran 18 edge-case experiments written as scratch tests against the `graph` profile and removed afterwards (the three source files that carried in-module scratch tests were restored to their recorded byte sizes and the working-tree diff hash re-checked). The repo's own live suites were **not** re-run in any pass; the step 12 and 13 scenarios passed when those steps landed (`cargo test -p venus-graph --test third_node`, `--test graph_copies --features fault`). Findings already closed in [steps-1-9-issues](./steps-1-9-issues.md), [recover-spec-review](./recover-spec-review.md), and [monitor-issues](./monitor-issues.md) are not repeated. Rechecked and found clean: the guarded script, its bound parameters, its check order and transaction; lane ordering and one entry in flight per copy; the occupied-lsn and hole paths for genuine rejections; the refused ladder for live writes; takeover's read set size, fence storage, reference election, and fence-first ordering; the snapshot slot, `L0`, import, and lease-fenced switch; catch-up fence handling, prefix checks, and one job per lane; refill paging by key; retention floors, pins, and arithmetic; `_layout_rids` shrink semantics; build slot ordering; placement rules, rendezvous homes, replacements after the delay, removal gated on successors being `in_sync`, monotonic `repl_node_seq` ids, zone rule, and id reuse; the five step 13 fixes listed in plan.md (majority read set size, catch-up divergence check, `is_commit_set`, repair source, relation `in`/`out` import); the monitor state transitions and lease guard; router eligibility, candidate choice, hedge, failover, and RAII; the position sweep; lease claim, renew rules, and the one-statement claim; parameterised Postgres (every data value in [store.rs](../../../../crates/surrealastic/src/store.rs) is a bound parameter); `switch_copy_databases`; rendezvous scoring; `accept_sql`'s five refusals; Venus input validation (`doc_id`, `literal()`, `accepted_rid`); `Body::append` parameter renaming; `Unsettle::drop`; the lock discipline in `Writer::write`'s issue path; the record bounds in `journal.rs`; `fault` feature gating; no secrets in error text.
 
 **Code map.**
 
@@ -23,7 +23,7 @@ This audit is the merged record of three passes over the whole search cluster: t
 
 Code is referenced by function name, because line numbers move. **Live** issues happen in the dev shape today. **Latent** issues name the precondition they need.
 
-**Progress (2026-12-05).** Open: C1–C2, H1–H15, M1–M21, L1–L15. Decisions taken: D1–D4. Open decisions: D5–D9. Verification experiments: 15 confirmed, 1 disproved, 2 blocked.
+**Progress (2026-12-08).** Open: C3, H1–H2, H4–H19, M1–M5, M7–M10, M12–M25, L1–L22. In progress: C1–C2. Done: H3, M6, M11. Parked: M15 (deferred to plan step 15 by its own fix). Decisions taken: D1–D6, D8–D12, D14–D16. Open decisions: D7, D13 (H14 fix 3 and H18 fix 1 wait for them). Verification experiments: 15 confirmed, 1 disproved, 2 blocked.
 
 ## Domain context profile
 
@@ -39,19 +39,26 @@ Code is referenced by function name, because line numbers move. **Live** issues 
 
 ## Decisions
 
-Decisions to make before implementing the fixes that depend on them. D1–D4 were taken on 2026-12-04, each the recommended option, and keep that status; their fixes below follow those choices. The open decisions list the recommended option first.
+Decisions to make before implementing the fixes that depend on them. D1–D4 were taken on 2026-12-04 and D5, D6, D8–D12, D14–D16 on 2026-12-06, each the recommended option; they keep that status, and the fixes below follow those choices. The open decisions (D7, D13) list the recommended option first. Decision gate (criteria C1–C7, skill v2.2): 13 auto-takeable, 3 needs-human (D4 taken by hand, D7 and D13 open). Rule ids `Rn` refer to the rule register `.review-work/scale-audit/01-rules.md`, built from the documents as of commit 8a10fb52 (before the decisions landed; its last column records what each decision changed); the option notes and both matrices are in `.review-work/scale-audit/05-decisions.md`.
 
-| # | Question | Options | Issue | Status |
-| --- | --- | --- | --- | --- |
-| [D1](#d1-what-happens-to-a-tip-lsn-whose-outcome-is-unknown) | What happens to a tip lsn whose outcome is unknown after transport errors? | **Taken:** keep it occupied and resend the same body until ack. Closed: convert it to a `hole`; roll the head back and reissue the lsn | [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there) | Taken |
-| [D2](#d2-who-checks-a-body-read-back-from-a-peer) | Who checks a body read back from a peer's `_repl_log` before it is replayed? | **Taken:** the writer. Reserved tables are off limits, and a digest of the log row is compared at replay. Closed: the guard alone | [H5](#h5-a-body-read-from-a-peer-is-replayed-under-the-writers-fence-with-only-the-denylist), [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there), [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table) | Taken |
-| [D3](#d3-is-a-job-larger-than-one-entry-one-unit) | Is a job larger than one entry one unit, or may its committed chunks stand alone? | **Taken:** fan out each chunk as it commits, and split at document boundaries. Closed: whole-job fan-out | [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard) | Taken |
-| [D4](#d4-how-much-maintenance-traffic-shares-the-live-socket) | How much maintenance traffic shares the socket that carries live entries? | **Taken:** a per-node pool, and maintenance reads on their own sockets. Closed: one socket per (node, database) | [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads), [H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection) | Taken |
-| [D5](#d5-what-bounds-a-peer-supplied-fence) | What bounds a fence a copy reports to a claim? | Refuse to raise the lease fence past `current + 1 << 20` and fail the claim (recommended) · Raise without bound and rely on the operator (today) | [H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever) | Open |
-| [D6](#d6-when-a-shard-body-is-refused-by-every-copy) | When every copy of a shard refuses the same body, skip it or hold the shard? | Park the commit in a dead-letter list, mark the shard yellow with the reason, keep applying later commits (recommended) · Hold the shard's queue and retry with backoff | [M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever) | Open |
-| [D7](#d7-store-each-item-body-once-on-the-commit-set) | Store each item body once on the commit set? | Keep `_layout_commit.items` without the body and read it from the commit's `_repl_log` row (recommended) · Keep the body in both tables (today) | [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed) | Open |
-| [D8](#d8-keep-or-rebuild-a-silent-survivor-of-a-wiped-majority) | When a graph majority reads empty at a claim and the one copy that still holds history is silent, keep it or let the divergent-copy rule rebuild it from the empty reference? | Quarantine the survivor for the operator (recommended) · Keep today's behaviour and document it | [C2](#c2-a-silent-survivor-of-a-wiped-graph-majority-is-rebuilt-from-an-empty-reference-and-destroyed) | Open |
-| [D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14) | Trim `_layout_commit` on a graph commit set before step 14 archives `_repl_log`? | Trim by its own floor now (recommended) · Keep both until step 14 and fix the doc | [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed) | Open |
+| # | Question | Options | Issue | Verdict | Status |
+| --- | --- | --- | --- | --- | --- |
+| [D1](#d1-what-happens-to-a-tip-lsn-whose-outcome-is-unknown) | What happens to a tip lsn whose outcome is unknown after transport errors? | **Taken:** keep it occupied and resend the same body until ack. Closed: convert it to a `hole`; roll the head back and reissue the lsn | [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there) | auto-takeable | 🟢 Taken |
+| [D2](#d2-who-checks-a-body-read-back-from-a-peer) | Who checks a body read back from a peer's `_repl_log` before it is replayed? | **Taken:** the writer. Reserved tables are off limits, and a digest of the log row is compared at replay. Closed: the guard alone | [H5](#h5-a-body-read-from-a-peer-is-replayed-under-the-writers-fence-with-only-the-denylist), [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there), [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table) | auto-takeable | 🟢 Taken |
+| [D3](#d3-is-a-job-larger-than-one-entry-one-unit) | Is a job larger than one entry one unit, or may its committed chunks stand alone? | **Taken:** fan out each chunk as it commits, and split at document boundaries. Closed: whole-job fan-out | [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard) | auto-takeable | 🟢 Taken |
+| [D4](#d4-how-much-maintenance-traffic-shares-the-live-socket) | How much maintenance traffic shares the socket that carries live entries? | **Taken:** a per-node pool, and maintenance reads on their own sockets. Closed: one socket per (node, database) | [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads), [H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection) | needs-human (C1) | 🟢 Taken |
+| [D5](#d5-what-bounds-a-peer-supplied-fence) | What bounds a fence a copy reports to a claim? | **Taken:** refuse to raise the lease fence past `current + 1 << 20` and fail the claim; bound `Moved` per copy by `REPL_DOWN_MS`. Closed: raise without bound and rely on the operator (today) | [H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever) | auto-takeable | 🟢 Taken |
+| [D6](#d6-when-a-shard-body-is-refused-by-every-copy) | When every copy of a shard refuses the same body, skip it or hold the shard? | **Taken:** park the commit in a dead-letter list per shard, mark the set yellow with the reason, keep applying later commits. Closed: hold the shard's queue and retry with backoff | [M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever) | auto-takeable | 🟢 Taken |
+| [D7](#d7-store-each-item-body-once-on-the-commit-set) | Store each item body once on the commit set? | Keep `_layout_commit.items` without the body and read it from the commit's `_repl_log` row (recommended) · Keep the body in both tables (today) | [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed) | needs-human (C1) | 🟡 Open |
+| [D8](#d8-keep-or-rebuild-a-silent-survivor-of-a-wiped-majority) | When a graph majority reads empty at a claim and the one copy that still holds history is silent, keep it or let the divergent-copy rule rebuild it from the empty reference? | **Taken:** quarantine the survivor for the operator (`failed` with reason `survivor`, never rebuilt). Closed: keep today's behaviour and document it | [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference) | auto-takeable | 🟢 Taken |
+| [D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14) | Trim `_layout_commit` on a graph commit set before step 14 archives `_repl_log`? | **Taken:** trim it by its own floor now; `_repl_log` waits for step 14. Closed: keep both until step 14 and fix the doc | [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed) | auto-takeable | 🟢 Taken |
+| [D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true) | What should `Layout` and `serve` do once `writer.is_stopped()` is true? | **Taken:** exit `Layout` tasks on `is_stopped()`, drop the dead layout in `serve`, and reconcile/re-claim periodically. Closed: only exit tasks on `is_stopped()` and keep the dead layout until restart | [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease), [H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything) | auto-takeable | 🟢 Taken |
+| [D11](#d11-where-does-the-graph-quorum-wait-happen-on-restart) | Where does the graph quorum wait happen on restart? | **Taken:** start router and monitor first **and** gate writes on an unfinished quorum. Closed: keep `Layout::open` blocking; only reorder `serve` startup | [H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything) | auto-takeable | 🟢 Taken |
+| [D12](#d12-should-draining-remove-a-copy-when-no-spare-zone-exists-to-preserve-setcopies) | Should draining remove a copy when no spare zone exists to preserve `set.copies`? | **Taken:** refuse removal (keep the copy on the draining node and warn) unless forced via `remove_node`. Closed: remove the copy anyway as long as `ack` copies remain `in_sync` | [H17](#h17-draining-below-copies-zones-silently-shrinks-redundancy) | auto-takeable | 🟢 Taken |
+| [D13](#d13-how-should-a-joining-copy-at-applied_lsn--0-be-filled) | How should a `joining` copy at `applied_lsn = 0` be filled? | Snapshot when `to > REPL_CATCHUP_BATCH` (or always for `joining` when `to > 0`), replay below that (recommended) · Keep replay-until-trimmed and update docs to match | [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish) | needs-human (C1) | 🟡 Open |
+| [D14](#d14-when-does-ack-move-from-1-to-2-as-copies-join) | When does `ack` move from 1 to 2 as copies join? | **Taken:** keep `ack` at 1 until 2 copies are `in_sync`, then promote `ack` to 2. Closed: raise `copies` and `ack` together and accept write stalls during join | [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish) | auto-takeable | 🟢 Taken |
+| [D15](#d15-which-copies-count-toward-a-takeover-quorum-when-ack--1) | Which copies count toward a takeover quorum when `ack > 1`? | **Taken:** non-`joining` copies with a `_repl:state` row; fall back to empty only when all `copies` answer empty. Closed: any non-`joining` copy (exclude `joining` only) | [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference) | auto-takeable | 🟢 Taken |
+| [D16](#d16-how-does-lost-tell-serve-which-docs-to-re-project) | How does `lost` tell `serve` which docs to re-project? | **Taken:** read item ids from `_layout_commit:{common+1}..` on the divergent copy and merge into `graph_jobs.dirty_doc_ids`. Closed: encode doc ids into `Entry.tag` | [M22](#m22-lost-cannot-re-run-the-lost-docs-in-production) | auto-takeable | 🟢 Taken |
 
 ### D1. What happens to a tip lsn whose outcome is unknown
 
@@ -80,9 +87,13 @@ sequenceDiagram
 
 **How the decision changes it.** The head never moves back over a sent lsn. The diagram ends after the timeout with the lsn occupied. `settle_short` resends B1 until `ack` copies hold it, and the re-run job receives lsn N+1.
 
+**What each option touches.** o1 (taken): restores R68; strengthens R36, R37, R38, R64; amends nothing. o2: contradicts R36 and R68 (a hole while a copy may hold the body) — dropped. o3: contradicts R38, R64, R8 (a second body under a body still on a copy) — dropped.
+
 **Taken (2026-12-04).** Keep the lsn occupied and resend the same body until ack. A transport miss on a sent lane is an unknown outcome, not a rollback. `settle_short` already does this for the short-of-ack case, so no new state is added. The caller waits, then gets `Ok`. Closed: converting the lsn to a `hole`, and rolling the head back.
 
 **Impact.** Safety: removes a silent divergence that no later check detects. Availability: a write with an unknown outcome holds the set's gate for the length of the resend loop instead of returning an error at once. D2's digest is the second line for the copies that already hold the first body.
+
+**Auto-take verdict:** auto-takeable — o1 restores R68 and strengthens R36, R37, R38, R64; a transport miss is never a rollback. No interface change; compatible with D2 and D6; recover.md steps 3–4 strengthened, not amended. Evidence: R36, R37, R38, R64, R68. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -92,9 +103,13 @@ sequenceDiagram
 
 **Surrounding context & data flow.** Catch-up reads `_repl_log` rows from a source copy and rebuilds each body with `Body::from_logged`, which applies no builder checks; the only gate before `link::apply` is `accept_sql`, a denylist of four patterns. The body is spliced into the guarded script before `UPDATE _repl:state`, so a body of `DELETE _repl:state` makes the trailing update match nothing: the copy reports position 0, the next entry answers `gap at 0`, and catch-up restarts from 1 onto the same row. A snapshot export is root-executed SurrealQL from the source node, posted by `http::import` with the root credentials.
 
+**What each option touches.** o1 (taken): strengthens R8, R10, R12; adds to R11; `_repl_log` gains `digest` (an additive field). o2: touches no rule; leaves [H5](#h5-a-body-read-from-a-peer-is-replayed-under-the-writers-fence-with-only-the-denylist) and [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table) open.
+
 **Taken (2026-12-04).** The writer checks a body read back from a peer before it is replayed. Reserved tables (`_repl`, `_repl_log`, `_layout*`) may not appear in a replayed statement. The `define()` head rule applies to logged DDL. `_repl_log` stores a digest of its body, and the guard's `already` branch compares it. Closed: leaving the check to the guard alone.
 
 **Impact.** One digest per log row (about 32 bytes). A stricter replay gate can refuse an entry an older release wrote, and that copy goes to `refused` rather than skipping the entry.
+
+**Auto-take verdict:** auto-takeable — o1 strengthens R8, R10, R12 and adds to R11; the `digest` field is additive (C2). Evidence: R8, R10, R11, R12. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -112,9 +127,13 @@ flowchart LR
     C1 ==>|"taken: fan out per chunk"| S["shards apply lsn 10's items (search behind, not missing)"]
 ```
 
+**What each option touches.** o1 (taken): adds per-entry fan-out; strengthens R32; R31 holds per entry. o2: touches no rule; [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard) stays.
+
 **Taken (2026-12-04).** Fan out each chunk as soon as it commits, and cut chunks at document boundaries. Pre-validate the whole job (key collision, document ids) before the first chunk. Search may sit one chunk behind the graph, which the design already allows. Closed: holding fan-out until every chunk of the job has committed.
 
 **Impact.** `Layout::write` changes shape: the chunk loop and the fan-out interleave. `lag()` is truthful during a multi-chunk job, not only after it.
+
+**Auto-take verdict:** auto-takeable — o1 adds per-entry fan-out and strengthens R32; R31 holds per entry. Evidence: R31, R32; the step 6 "Entry limit" scenario. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -124,9 +143,13 @@ flowchart LR
 
 **Surrounding context & data flow.** `Cluster::conns` holds one `Conn` per node per process, and every query function holds `conn.gate` across its await because each script starts with `USE NS … DB …`, which is per-connection session state. All of a process's writers and the router share that `Cluster`. A refill's page writes for wiki A, a catch-up read for wiki B, and a `Layout::open` page read all queue on the same gate as wiki C's live entry and its `@@` read. The lane's 8 s timeout counts the gate wait; a router read timeout calls `drop_node`, which disconnects the socket the writer lanes use.
 
+**What each option touches.** o1 (taken by hand): amends R40 at level 1 (the transport rule: one multiplexed connection becomes a gated live connection plus a maintenance pool); strengthens R43. o2: amends R40 too.
+
 **Taken (2026-12-04).** A per-node pool of a few sockets, and a strict split. Live entries stay alone on the gated socket. Catch-up reads, refill page reads, `_layout_commit` pages, retention, the row verify, and router reads use maintenance sockets. The lane's timeout starts when the query is sent, not when the job is dequeued. The per-node throughput bound is stated in scale.md. Closed: one socket per (node, database).
 
 **Impact.** One more dial per node for the maintenance socket, which `maint_conns` already dials. The router no longer drops a writer's socket on a read timeout. An entry no longer times out before it is sent, which removes that trigger of C1.
+
+**Auto-take verdict:** needs-human (C1) — o1 amends R40 at level 1: the transport rule itself changes. Taken by hand on 2026-12-04, which is the right path for a design change. Evidence: R40, R43. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -141,7 +164,13 @@ flowchart LR
 - **Raise only past a bounded distance (`current + 1 << 20`) and fail the claim with an error otherwise; bound `Moved` per copy by `REPL_DOWN_MS`, then treat the copy as unseen (recommended).** A genuine Postgres restore from an old backup (recover review L8) still passes; a hostile number needs an operator.
 - **Raise without bound (today).** Simple, and one bad copy can make the wiki's lease unclaimable.
 
+**What each option touches.** o1 (taken): strengthens R51; adds to R17 (a moving copy is unseen after `REPL_DOWN_MS`). o2: keeps the letter of R51; a corrupt copy can brick the lease ([H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever)).
+
+**Taken (2026-12-06).** Refuse to raise the lease fence past `current + (1 << 20)` (and past `i64::MAX − 1`): the claim fails with a clear error and the lease is left alone. A copy that keeps reporting a moved `applied_lsn` is bounded by `REPL_DOWN_MS` per copy, then treated as unseen, as `admit_unseen` does. No design rule bounds the raise today, and a genuine Postgres restore from an old backup still passes. Closed: raising without bound.
+
 **Impact.** None in normal operation; a clear error path for a corrupt copy.
+
+**Auto-take verdict:** auto-takeable — o1 strengthens R51 (a bounded raise) and adds to R17; no interface change; a restore from an old backup still passes. Evidence: R17, R51. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -156,7 +185,13 @@ flowchart LR
 - **Park the commit in a dead-letter list per shard, mark the set yellow with the reason, keep applying later commits (recommended).** Word search lacks that item until an operator acts, and the condition is visible.
 - **Hold the queue and retry with backoff.** "Search is behind or equal" holds for the item, but the whole shard is behind for as long as the body is refused, and nothing surfaces it.
 
+**What each option touches.** o1 (taken): adds shard parking after R28's hole rule; adds to R33, R86. o2: touches no rule; the whole shard stays behind ([M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever)).
+
+**Taken (2026-12-06).** Park the commit in a per-shard dead-letter list, mark the set yellow with the reason in `repl_copy.reason`, keep applying later commits, and back the pump off when it repeats; the refill skips a parked item and records it. This is the design's own rule for a body every copy refuses (a `hole`: successors keep their lsns), applied to a shard, with visibility. scale.md's write path gains one sentence: word search lacks that item until an operator acts. Closed: holding the shard's queue and retrying with backoff.
+
 **Impact.** One new per-shard list and one reason column value; the refill skips a parked item.
+
+**Auto-take verdict:** auto-takeable — o1 adds shard parking after the design's own `hole` rule (R28) and adds to R33, R86; contradicts nothing; compatible with D1, D3, D9. Evidence: R28, R33, R86. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -172,7 +207,11 @@ flowchart LR
 - **Keep the body in both tables (today).** One less read on refill, 25 % more disk and a larger log.
 - **Make `_layout_item` a projection of `_layout_commit`** (a later design change, if the per-commit read is too slow): drops the `_layout_item` upsert's copy from the log.
 
+**What each option touches.** o1: amends R62 at level 1 (the documented `_layout_commit.items` shape) and couples the `_repl_log` and `_layout_commit` floors. o2: touches no rule (status quo).
+
 **Impact.** Refill latency on a shard behind the oldest retained commit; nothing on the write path. Open only if [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)'s fix 3 is not accepted as written.
+
+**Auto-take verdict:** needs-human (C1) — o1 amends R62 at level 1, the documented `_layout_commit.items` shape, and couples the two retention floors; with D9 taken the queue is bounded, so the saving is no longer urgent. Evidence: R59, R60, R62. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -207,7 +246,13 @@ sequenceDiagram
 - **Quarantine the survivor (recommended).** When `restarted` is set for a commit set, any configured copy outside the read set whose Postgres `applied_lsn` is above 0 is marked `failed` with a new reason (`survivor`) the moment it answers, is never a write target, catch-up source, or rebuild target, and the writer logs one line telling the operator how to export it. The set runs on the empty majority as today. Costs: one more `FailReason` and a branch in `note_out`; the operator must act (export, then `remove_node` or a manual clear) before that copy is recycled.
 - **Keep today's behaviour and document it.** Zero code; scale.md gains a row ("a majority wiped, the last copy silent: its history is discarded, every job re-run from git, model edges lost until step 14"). Leaves the irreversible loss in place for the one scenario where the data still exists.
 
+**What each option touches.** o1 (taken): strengthens R1, R20, R66; adds a `survivor` reason to R29 and R53 (additive) and a restore-table row. o2: touches no rule; the last acked copy is deleted ([C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)).
+
+**Taken (2026-12-06).** Quarantine the survivor. When `restarted` is set for a commit set, any configured copy outside the read set whose Postgres `applied_lsn` is above 0 is marked `failed` with the new reason `survivor` the moment it answers; it is never a write target, catch-up source, or rebuild target, and the writer logs one line telling the operator how to export it. The set runs on the empty majority as today. With D15 and D11 taken this case is mostly prevented at the claim; the quarantine remains the guard for a claim that legitimately restarted at 0 and a copy that later shows up with data. scale.md's restore table gains the row. Closed: keeping today's behaviour.
+
 **Impact.** Safety over automatic recovery for a rare double fault; no change to the quorum rule, the fence rule, or the live write path. Step 14's backups make the quarantine less critical but do not remove the case (a restore point older than the lost edges). Unchanged: Divergent copy handling in every other case ([M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text) is about recognising the reply, not what to do with it).
+
+**Auto-take verdict:** auto-takeable — o1 strengthens R1, R20, R66 and adds a `survivor` reason (R29, R53, additive) and a restore-table row; compatible with D15, D11, D16. Evidence: R1, R20, R29, R53, R66. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -233,7 +278,229 @@ flowchart LR
 - **Trim `_layout_commit` by its floor now (recommended).** Split the early return: run the `commit_through` / `layout_commit_through` computation and the `DELETE _layout_commit:..=` for graph sets, keep `_repl_log` whole until step 14. Safe because a shard behind the oldest `_layout_commit` is refilled from `_layout_item` by design, and a point-in-time restore replays `_repl_log`, not the queue. Also count `_layout_commit` in `alert_log_size`. Cost: a few lines in `retain` and a recover.md line.
 - **Keep both until step 14 and fix the doc.** Say in scale.md that `_layout_commit` on a graph set is unbounded until the archive lands. Costs disk on a 1 GB cap and leaves `REPL_LOG_ALERT` undercounting.
 
+**What each option touches.** o1 (taken): restores R60, R61; amends R70 at level 2, which already contradicted R60. o2: contradicts R60 — dropped.
+
+**Taken (2026-12-06).** Split `retain`'s early return: on a graph commit set, `_layout_commit` is trimmed by its own floor (the lowest shard cursor, bounded by `REPL_LOG_RETAIN` / `REPL_LOG_RETAIN_SECS`) and counted in `alert_log_size`, while `_repl_log` stays whole until step 14's archive. This is what scale.md's Log retention already says; the recover.md step 9 sentence that `serve` does not trim graph commit sets narrows to `_repl_log`. Closed: keeping both until step 14.
+
 **Impact.** Halves the unbounded growth of every graph volume in `serve`; no operator-visible change otherwise. Unchanged: the `_repl_log` floor, pins, and the step-14 archive seam.
+
+**Auto-take verdict:** auto-takeable — o1 restores R60 and R61 and amends R70 at level 2 only, a line that already contradicted R60; o2 contradicted R60 and is dropped. Amendment: the recover.md step 9 sentence (landed 2026-12-06). Evidence: R59, R60, R61, R70. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
+
+---
+
+### D10. What should `Layout` and `serve` do once `writer.is_stopped()` is true?
+
+**In one sentence.** Once a writer's lease has moved to another process, the old `Layout` in `serve` should notice, stop every background task, throw itself away, and let `serve` try to claim that workspace again later — instead of keeping a dead layout alive running placement and probes against Postgres and SurrealDB until restart.
+
+**Surrounding context & data flow.** Two mechanisms protect the cluster: the **fence** protects the data log (copies reject guarded writes from a lower fence), while the **lease** protects the Postgres map (`repl_copy.state`, membership) and out-of-band `REMOVE DATABASE` drops. When P2 takes `writer:{ws}` from P1, P1's `spawn_renew` (or a `Fenced` reply) sets `Writer.stopped = true`. Every *data* path checks `stopped`, so writes stop — but `Layout` has its own `stop` flag set only in `Drop`, and `serve` keeps `held` layouts alive forever without checking `is_stopped()`.
+
+| Dead layout task | Today after `writer.stopped = true` | Outcome |
+| --- | --- | --- |
+| `pump` | `writer.write(shard)` → `writer stopped` every 200 ms | Harmless spin while queue is non-empty |
+| `probe`, `watch` | `mark_down` → `set_copy_state("lagging")`; catch-up bails | Unfenced map write; overwrites `in_sync` that P2 just wrote |
+| `sweep` | `set_copy_position` is lease-fenced → 0 rows | Harmless |
+| `place` | `add_joining_copy`, `remove_copy_row` (unfenced), `remove_database` (destructive) | Races P2 on `joining` rows and can drop a live database under P2 |
+
+```mermaid
+sequenceDiagram
+    participant P1 as P1 serve
+    participant PG as repl_lease
+    participant P2 as P2 serve
+    P2->>PG: claim writer:ws → fence 8
+    P1->>PG: renew → no row → stopped = true
+    Note over P1: Recommended: Layout tasks exit; serve drops the layout
+    loop every 3 s (standby)
+        P1->>PG: open_writer_with → None (P2 holds it)
+    end
+    Note over P2: P2 dies; lease expires after 10 s
+    P1->>PG: open_writer_with → fence 9
+    Note over P1: P1 is the writer again; claim_job resumes
+```
+
+**Options.**
+
+- **Exit `Layout` background tasks on `is_stopped()`, expose `Layout::is_stopped()`, and have `serve` drop stopped layouts and retry claim every renew interval (recommended).** Closes C3's safety hole (backed by the SQL fencing of the same fix against TOCTOU) and makes two-process HA symmetric: a standby that lost or never held a lease actually takes over when the active holder dies, matching [README.md](./README.md#running-venus-graph-serve). Re-claims should run per workspace so a graph quorum wait ([H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)) cannot block other wikis or `claim_job`.
+- **Only exit `Layout` tasks on `is_stopped()`, with no reconcile loop in `serve`.** Smaller change inside `surrealastic` and fully fixes C3's safety half, but leaves the workspace permanently unwritable on that process until restart (one-shot failover in HA).
+
+**What each option touches.** o1 (taken): restores R3, R55, R82, R83; strengthens R45, R56. o2: restores R3, R55 but amends R83 (the workspace stays unwritable until restart).
+
+**Taken (2026-12-06).** Exit every `Layout` background task when `writer.is_stopped()` is true, expose `Layout::is_stopped()`, and have `serve` drop stopped layouts and re-run `open_writer_with` per workspace on a backoff of at least `renew`. The task exit and the SQL lease fencing (C3) can land first; the `serve` reconcile second. scale.md's Roles already require it. Closed: exiting tasks only and keeping the dead layout until restart.
+
+**Impact.** Adds one failed `claim_lease` per unheld workspace every 3 s (same class as renew, never on the per-write or per-read path). Lease semantics, fences, router, and monitor do not change; Option B is a strict subset of Option A so task-exit + SQL fencing can land first and `serve` reconcile second.
+
+**Auto-take verdict:** auto-takeable — o1 restores R3, R55, R82, R83 and strengthens R45, R56; no interface change; compatible with D11, D12. Evidence: R3, R45, R55, R56, R82, R83; E14. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
+
+---
+
+### D11. Where does the graph quorum wait happen on restart?
+
+**In one sentence.** `venus-graph serve` must not block read routing, failure monitoring, or healthy workspaces behind one wiki's graph quorum wait — and ideally a layout opens with the graph set gated on writes while search shards and probes stay live.
+
+**Surrounding context & data flow.** Today `project::serve` opens every workspace layout serially before starting `Monitor` and `Router`. Inside `Layout::open`, `Cluster::claim` → `Writer::load_set` → `Writer::fence_read_set` loops forever whenever 1 of 3 graph nodes answers (because `any_answer == true` disables the `config.down` escape hatch). As a result, losing 2 graph nodes before a `serve` restart kills reads from the surviving graph copy, kills all search queries, stops the monitor lease for the whole cluster, and blocks every other wiki in `VENUS_GRAPH_WORKSPACES`.
+
+```mermaid
+flowchart LR
+    S["serve startup"] -->|"Today"| A["open(ws1) blocks on quorum →<br/>ws2, Monitor, Router never start"]
+    S -->|"Recommended"| B["1. Start Monitor & Router<br/>2. Open layouts concurrently<br/>3. Unresolved quorum gates writes only"]
+```
+
+**Options.**
+
+- **Start `Monitor` and `Router` first AND gate writes on an unfinished quorum inside `Writer` (recommended).** Matches [scale.md — writer takeover](../scale.md#writer-takeover) ("that set's writes wait; reads continue") even across a single-process restart, keeps search shards/probes/placement alive for the affected wiki, and isolates workspaces from one another.
+- **Keep `Layout::open` blocking on quorum; only reorder `serve` to start `Monitor`/`Router` first and spawn layout opens in background tasks.** Smaller change in `surrealastic` and preserves the existing `quorum_wait` test contract where `open_writer_with` itself blocks until quorum returns, but leaves that wiki's shard probes, queue pump, and placement dormant until 2 graph nodes answer.
+
+**What each option touches.** o1 (taken): restores R16, R20, R22, R58, R75. o2: amends R22 at level 1 (`Layout::open` keeps blocking).
+
+**Taken (2026-12-06).** `serve` starts `Monitor` and `Router` first and opens workspaces concurrently, and a set whose majority does not answer within `REPL_DOWN_MS` finishes its claim with writes gated (`quorum_pending`: no head chosen and no lsn issued until the majority read and fence complete), exactly as scale.md's Writer takeover step 2 and failure detection already say. The `graph_copies.rs` `quorum_wait` test asserts that the first write waits while reads succeed. Closed: keeping `Layout::open` blocking and only reordering start-up.
+
+**Impact.** No change to safety or fencing: no graph lsn is ever issued before a majority is fenced and read. If Option 1 is chosen, `graph_copies.rs`'s `quorum_wait` test updates to assert that the first *write* waits (while reads succeed) instead of asserting that `open_writer_with` hangs.
+
+**Auto-take verdict:** auto-takeable — o1 restores R16, R20, R22, R58, R75 (writes wait, reads continue, the claim returns); o2 would amend R22 at level 1. Evidence: R16, R20, R22, R58, R75. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
+
+---
+
+### D12. Should draining remove a copy when no spare zone exists to preserve `set.copies`?
+
+**In one sentence.** Draining a node must not silently drop a replica set below its configured `copies` when no spare zone can host a replacement.
+
+**Surrounding context & data flow.** `homes(set_id, set.copies, &members)` filters out `draining` and `removed` nodes. When an operator drains a node in a cluster with no spare zone (for example, draining 2 of 3 search nodes with `copies = 2`, or draining 1 of 3 graph nodes with `copies = 3`), `homes` returns fewer than `set.copies` nodes. Today `place_set` computes `ready` only over that shrunk `wanted` list (`wanted.iter().filter(|n| !replaced(n)).all(in_sync)`), which is already `true` on the remaining copies — so `place_set` deletes the draining copy immediately with no successor.
+
+```mermaid
+flowchart LR
+    D["drain_node(N) when spare zones = 0"] --> H["homes() returns k < set.copies"]
+    H -->|"Today: ready checks only<br/>the k remaining copies → true"| R1["Draining copy deleted;<br/>set runs permanently at k < copies<br/>(can drop graph below ack)"]
+    H -->|"Recommended: require<br/>in_sync count >= set.copies"| R2["Draining copy kept + warning;<br/>operator adds node or uses remove_node"]
+```
+
+**Options.**
+
+- **Block copy removal on a `draining` node if removing it would drop the set below `set.copies` `in_sync` copies, and log a warning (recommended).** Honors [plan.md step 12](./plan.md#12-step-third-node) ("Do not: Remove a copy before its successor is `in_sync`"), prevents accidental double-drain outages, and still lets an operator force-remove a dead node via `remove_node`.
+- **Allow draining down to `ack` copies (status quo allows down to 1 copy regardless of `ack`).** Lets an operator drain a node in a constrained cluster without adding a replacement first, at the cost of silently losing redundancy (or halting `ack > 1` graph writes if two nodes are drained).
+
+**What each option touches.** o1 (taken): strengthens R44, R45, R73; adds a successor condition to R78 and R85. o2: touches no rule; a silent loss of redundancy.
+
+**Taken (2026-12-06).** `place_set` removes a copy on a `draining` node only when `wanted` still holds at least `set.copies` non-replaced `in_sync` copies (a real successor exists); otherwise it keeps the copy and logs one warning per set, and the node stays `draining`. `remove_node` remains the operator's force path. The README's taking-a-node-out note says so. Closed: removing the copy anyway as long as `ack` copies remain `in_sync`.
+
+**Impact.** Normal drains with a spare zone (like step 12's 3-node search cluster draining 1 node) behave identically. Constrained drains fail safe instead of shrinking the replica set.
+
+**Auto-take verdict:** auto-takeable — o1 strengthens R44, R45, R73 and adds a successor condition to R78 (level 3) and R85 (readme), neither of which contradicted a level-1 rule; compatible with D14. Amendments: the README clause and the plan step 12 bullet (landed). Evidence: R44, R45, R73, R78. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
+
+---
+
+### D13. How should a `joining` copy at `applied_lsn = 0` be filled?
+
+**In one sentence.** An empty `joining` copy (`applied_lsn = 0`) should initialize via `/export` + `/import` snapshot plus tail catch-up once the source is more than one batch ahead, instead of replaying up to a million historical log rows one transaction at a time.
+
+**Surrounding context & data flow.** Both step 12 (search node join and delayed replacement) and step 13 (1-to-3 graph scale-up) call `Layout::place_set` → `add_joining_copy` → `writer.start_catch_up` with `rebuild: false`. Inside `LaneCopy::catch_up`, a snapshot is triggered *only* when the source's `_repl_log` range read returns empty (i.e. lsn 1 was already trimmed). Because search sets retain up to `REPL_LOG_RETAIN = 1M` entries (24 h) and graph sets are never trimmed before step 14, almost every join and replacement replays the full history transaction by transaction over WebSocket — rewriting superseded versions of every doc repeatedly and blocking on a single lane.
+
+```mermaid
+flowchart LR
+    J["New joining copy (applied = 0,<br/>head = 500 000, log untrimmed)"] -->|"Today: rebuild = false"| R1["Replays 500 000 txns sequentially<br/>(never snapshots while lsn 1 exists)"]
+    J -->|"Recommended: to > REPL_CATCHUP_BATCH"| R2["GET /export + POST /import at L0<br/>then replay only L0+1..=head"]
+```
+
+**Options.**
+
+- **Snapshot whenever `applied == 0` and `to > REPL_CATCHUP_BATCH` (or always for `joining` when `to > 0`), replay below that (recommended).** Matches [plan.md step 12](./plan.md#12-step-third-node) and [scale.md — replacement and join](../scale.md#replacement-and-join) ("filled by snapshot from an in-sync copy plus catch-up"), respects `REPL_MAX_BUILDS_PER_NODE`, and fixes [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish) with the same change.
+- **Keep replay-until-trimmed and update the docs.** Avoids snapshot temp-file and build-slot overhead on small/medium logs, but makes joining and replacement O(history) on active wikis.
+
+**What each option touches.** o1: restores R13, R47, R49, R79, R80, R84 but amends R48 and R50 at level 1. o2: the mirror image.
+
+**Impact.** One change in `LaneCopy::catch_up` closes the step 12 and step 13 cases ([H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish)). Fresh or small wikis (`head <= REPL_CATCHUP_BATCH`) still take the fast replay path without an HTTP export.
+
+**Auto-take verdict:** needs-human (C1) — o1 restores R13, R47, R49, R79, R80, R84 but amends R48 and R50 at level 1: the design says both things about when an empty copy snapshots, and o2 is the mirror image. A person chooses which line changes. Evidence: R13, R47, R48, R50. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
+
+---
+
+### D14. When does `ack` move from 1 to 2 as copies join?
+
+**In one sentence.** Raising a wiki from 1 graph copy to 3 should keep `ack = 1` until a second copy is actually `in_sync`, instead of raising `ack` to 2 immediately and stalling every write while the new copies populate.
+
+**Surrounding context & data flow.** `set_graph_copies(ws, 3)` runs one `UPDATE repl_set SET copies = 3, ack = 2`. On the next placement pass, `Layout::place_set` calls `writer.refresh_policy(&set)` *before* the new copies finish filling. Because graph logs are untrimmed (and `start_catch_up` replays from lsn 1 instead of snapshotting — see [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish)), only node 0 is `in_sync` while nodes 4 and 5 spend minutes replaying history. The very next write commits on node 0, enters `settle_short` waiting for a 2nd ack, occupies its lsn, and blocks all further writes until a join finishes.
+
+```mermaid
+sequenceDiagram
+    participant Op as set_graph_copies(3)
+    participant W as Writer / place_set
+    participant G0 as :28730 (in_sync)
+    participant G4 as :28734 (joining)
+    Note over Op,G4: Today: copies=3, ack=2 set at once → writes stall until G4 finishes
+    Note over Op,G4: Recommended:
+    Op->>W: copies = 3 (ack stays 1)
+    W->>G4: snapshot + catch-up (live writes still ack on G0)
+    G4-->>W: in_sync (now 2 in_sync copies)
+    W->>W: promote repl_set.ack = 2 (majority active)
+```
+
+**Options.**
+
+- **Two-step policy promotion: raise `copies` to 3 first, then promote `ack` to 2 automatically once ≥ 2 copies are `in_sync` (recommended).** Zero write downtime during a live 1-to-3 scale-up, and pairs cleanly with snapshotting empty `joining` copies.
+- **Raise `copies` and `ack` together (today).** One SQL statement, and every live graph write blocks for the full duration of the first copy's join (and risks [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference) if restarted mid-join).
+
+**What each option touches.** o1 (taken): adds the promotion rule; R5, R6, R54 unchanged; amends R77, a Done description. o2: keeps R77; every write stalls for the join ([H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish)).
+
+**Taken (2026-12-06).** `set_graph_copies` raises `copies` first; `place_set` promotes `repl_set.ack` to the majority atomically once that many copies are `in_sync`. During the window durability is 1-of-1, as before the scale-up, and with D15 taken the joining copies are not counted toward the read set. The README and plan step 13 say that `ack` follows the copies. Closed: raising `copies` and `ack` together.
+
+**Impact.** During the join window durability remains 1-of-1 (same as before the scale-up started); the moment a second copy reaches `in_sync`, `ack = 2` engages without operator intervention.
+
+**Auto-take verdict:** auto-takeable — o1 adds the promotion rule with R5, R6, R54 unchanged and amends only R77, a level-3 Done description (a dated bullet); compatible with D15, which it relies on, and with both options of D13. Amendments: the README and plan step 13 sentences (landed). Evidence: R5, R6, R54, R77. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
+
+---
+
+### D15. Which copies count toward a takeover quorum when `ack > 1`?
+
+**In one sentence.** A majority takeover on a 3-copy graph set must only count copies that have actually joined and hold a `_repl:state` row — never empty `joining` copies or wiped disks — unless every configured copy answers empty.
+
+**Surrounding context & data flow.** For `ack = 2` on `copies = 3`, takeover durability rests on quorum intersection: any read of `copies − ack + 1 = 2` copies overlaps any acknowledged write pair. That math only holds if every copy in the read set was a candidate member of the write quorum. Today, `read_one` converts a missing database or missing `_repl:state` row into `CopyRead::Empty(Seen { applied: 0, applied_fence: 0, row: false })`, and `fence_read_set` inserts it straight into `confirmed`. `reference_of` filters out `lagging`, `refused`, and `failed`, but not `joining` or `row: false`; `promote_at_head` then flips those empty copies to `in_sync`.
+
+```mermaid
+flowchart LR
+    PG["repl_copy:<br/>G0 in_sync (lsn 500)<br/>G4 joining (empty)<br/>G5 joining (empty)"] --> F["fence_read_set<br/>needs 2 answers"]
+    F -->|"Today: G4 & G5 confirm<br/>as Empty (0,0)"| R1["reference = (0,0)<br/>G4 & G5 → in_sync<br/>Next write = lsn 1<br/>G0 wiped as divergent"]
+    F -->|"Recommended: ignore joining<br/>and Empty while any copy has row"| R2["Waits for G0 (row: true)<br/>G0 kept as truth<br/>G4 & G5 filled from G0"]
+```
+
+This happens in two real cases: (1) a restart mid-scale-up from 1 to 3 copies while node 0 misses the 400 ms `PROBE_DIAL` or is `down`; (2) two graph volumes wiped while the one surviving volume is briefly slow or `down`.
+
+**Options.**
+
+- **Non-`joining` copies with a `_repl:state` row, falling back to empty only when all `copies` answer empty (recommended).** Closes both the mid-join restart hazard and the double-wipe + slow-survivor hazard. A brand-new wiki or a deliberate all-copies-wiped rebuild still opens cleanly at lsn 0 because every copy answers `Empty`.
+- **Any non-`joining` copy (exclude `joining` only).** Fixes the 1-to-3 scale-up case with a smaller diff, but two wiped disks plus one slow survivor can still outvote and erase the survivor.
+
+**What each option touches.** o1 (taken): strengthens R16, R18, R24, R74. o2: strengthens R16 and R18 partly; the double-wipe case stays ([C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)).
+
+**Taken (2026-12-06).** A majority read set on an `ack > 1` set counts only non-`joining` copies that hold a `_repl:state` row; an `Empty` (`row: false`) copy counts only when every configured non-`joining` copy answered empty (a brand-new set or an all-copies-wiped rebuild). `reference_of` never elects a `joining` copy and prefers `row: true`. scale.md's Writer takeover step 2 states it. Closed: excluding `joining` copies only.
+
+**Impact.** If two of three graph disks are permanently lost at once, takeover now waits for the third copy (or operator restore from step 14 backup) instead of silently restarting from 0. Normal takeovers with ≥ 2 populated copies are unchanged.
+
+**Auto-take verdict:** auto-takeable — o1 strengthens R16, R18, R24, R74: the overlap argument holds only for copies that were ack candidates. Evidence: R16, R18, R20, R24, R74. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
+
+---
+
+### D16. How does `lost` tell `serve` which docs to re-project?
+
+**In one sentence.** When a divergent graph copy is discarded, `lost` needs to hand `venus-graph serve` the actual affected `doc_id`s from `_layout_commit` so `graph_jobs.dirty_doc_ids` re-projects them, rather than passing only the workspace UUID.
+
+**Surrounding context & data flow.** Under `run_job` (`jobs.rs`), every commit is tagged with `job.workspace_id`. When `report_lost` reads the discarded tail on a divergent copy, it hands `[workspace_id]` to `GraphOwner::lost`, which calls `requeue(pool, ws)`. If `graph_jobs` has no row left (the common case after a flush completed), `requeue` inserts `wiki_sha = '', dirty_doc_ids = '{}'`; if a newer row exists, it keeps only the newer flush's `dirty_doc_ids`. Either way, `main.rs`'s claim loop deletes the empty row via `record_sha`, and once extraction lands, `dirty_doc_ids` will not contain the docs from the lost commit. Meanwhile, `_layout_commit:{lsn}` on the divergent copy already stores every item's opaque `item` string (= `doc_id` in Venus) for every commit in the discarded tail.
+
+```mermaid
+flowchart LR
+    DC["Divergent graph copy<br/>_repl_log & _layout_commit<br/>(lsn > common)"] -->|"Today: tags = [ws_uuid]"| Q1["requeue: dirty_doc_ids = '{}'<br/>lost docs never re-projected"]
+    DC -->|"Recommended: tags + item ids<br/>from _layout_commit:{common+1}.."| Q2["requeue: merge item ids into<br/>graph_jobs.dirty_doc_ids"]
+```
+
+**Options.**
+
+- **Read affected `item` ids from `_layout_commit:{common+1}..` on the divergent copy (or pass them into `lost`) and merge them into `graph_jobs.dirty_doc_ids` (recommended).** Keeps `surrealastic` free of Venus types (`item` is already an opaque string in `_layout_commit`), keeps `Entry.tag` small on bulk commits, and aligns with [scale.md — divergence](../scale.md#divergence) ("re-derive from the current source").
+- **Encode job and doc ids into `Entry.tag`.** Avoids changing the `Owner::lost` signature, but bloats `tag` on bulk jobs (up to 256 docs per commit) and still requires `requeue` to parse `tag` and merge into `dirty_doc_ids`.
+
+**What each option touches.** o1 (taken): adds an optional `items` parameter to the hook (R2, R25, R72, R76, additive); strengthens R26. o2: keeps the hook; tags bloat on bulk jobs.
+
+**Taken (2026-12-06).** Before a divergent commit-set copy is dropped, the writer reads the item ids of its tail from `_layout_commit:{common+1}..` (paged, beside the log tags) and passes them to `lost` (`Owner::lost` gains the item ids; `item` stays an opaque string in surrealastic). `requeue` merges them, deduplicated, into `graph_jobs.dirty_doc_ids` and keeps a non-empty `wiki_sha`; `serve` never deletes a re-queued row that names docs without projecting them. scale.md's Divergence says `lost` receives tags and item ids. Closed: encoding doc ids into `Entry.tag`.
+
+**Impact.** Affects only the commit-set divergence path (`report_lost` → `GraphOwner::lost` → `requeue`). No per-write overhead.
+
+**Auto-take verdict:** auto-takeable — o1 adds an optional `items` parameter to the hook (R2, R25, R72, R76: additive, C2) and strengthens R26; the documented semantics of `lost` are unchanged. The weakest of the set: a hook signature change. Amendments: divergence.md step 4 and plan step 13 (landed). Evidence: R2, R25, R26, R72, R76. Matrices: `.review-work/scale-audit/05-decisions.md` (option notes, decision × rule, decision × decision); rule register: `.review-work/scale-audit/01-rules.md`.
 
 ---
 
@@ -243,77 +510,93 @@ Ordered by severity. Role: the pass that found it (`Architect`, `Security`, `Per
 
 | # | Severity | Issue | Role / Kind | When | Decision | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there) | Critical | A rolled-back lsn is reissued while a copy may hold the first body; the guard's `already` drops the second body there | Architect / Correctness | Live (lost reply + other targets failing) | D1 taken, D2 taken | Open |
-| [C2](#c2-a-silent-survivor-of-a-wiped-graph-majority-is-rebuilt-from-an-empty-reference-and-destroyed) | Critical | A silent survivor of a wiped graph majority is rebuilt from an empty reference and destroyed | Architect / Data loss | Latent (two graph copies wiped while the third is silent at the claim) | D8 | Open |
-| [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes) | High | Engine, I/O, and statement errors are classified by substring: engine errors count as body rejections and link words eject nodes | Security / Classification | Live (E1, E9); Latent (hole on overlapping writes) | — | Open |
-| [H2](#h2-one-oversized-document-wedges-a-wikis-writes) | High | One oversized document wedges a wiki's writes | Robustness | Live | — | Open |
-| [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table) | High | A malformed stored body is replayed as empty, skipped, or fails every refill, depending on the table | Security / Unmarshalling | Latent (corrupt or Display-mangled row) | D2 taken | Open |
-| [H4](#h4-verify_rows-splices-table-names-a-peer-returns-into-sql-sent-to-other-copies) | High | `verify_rows` splices table names a peer returns into SQL sent to other copies | Security / Injection | Latent (compromised or buggy copy) | — | Open |
-| [H5](#h5-a-body-read-from-a-peer-is-replayed-under-the-writers-fence-with-only-the-denylist) | High | A body read from a peer is replayed under the writer's fence with only the denylist | Security / Poisoning | Latent (compromised source copy) | D2 taken | Open |
-| [H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever) | High | A copy can push the lease fence to `i64::MAX`, and a copy that never settles holds the claim forever | Security / Validation | Latent (corrupt or hostile copy) | D5 | Open |
-| [H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal) | High | The health probe rejects hostnames and TLS URLs and needs an IP literal | Cross-role / Deployment | Latent (blocks TLS and multi-host) | — | Open |
-| [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard) | High | A job larger than one entry strands its committed chunks off every shard | Architect / Correctness | Live (multi-chunk job, later chunk fails) | D3 taken | Open |
-| [H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor) | High | `serve` never reclaims a writer lease and opens layouts before the router and monitor | Architect / Availability | Live | — | Open |
-| [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads) | High | One gated socket per node serialises every wiki's writes and reads | Performance / Concurrency | Live | D4 taken | Open |
-| [H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands) | High | Retention scans and trims under a 400 ms cap inline on the write path, so a trim of more than a few thousand rows never lands | Cross-role / Scale | Live (a trim range past a few thousand entries) | — | Open |
-| [H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths) | High | Whole-log reads on the claim and rebuild paths | Cross-role / Scale | Latent (graph log past ~64 MiB) | — | Open |
-| [H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection) | High | Catch-up reads a whole batch of bodies by count through the live socket, and a slice over 64 MiB resets the connection | Security / Scale | Live (gate hold); Latent (slice over 64 MiB) | D4 taken | Open |
-| [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed) | High | The graph set stores every item body four times per commit, and neither `_repl_log` nor `_layout_commit` is ever trimmed | Architect / Scale | Live | D7, D9 | Open |
-| [H15](#h15-commit-chunking-is-quadratic-in-items-and-statements-past-256-items-about-16-ms-per-item) | High | Commit chunking is quadratic in items and statements: past 256 items about 16 ms per item | Performance / CPU | Live (seconds on a few hundred real documents) | — | Open |
-| [M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics) | Medium | Degenerate map rows: `ack = 0` acks a write with nothing committed, `shard_count = 0` panics | Security / Validation | Latent (operator SQL, restored backup) | — | Open |
-| [M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards) | Medium | Operator strings reach SurrealQL as identifiers and HTTP as headers, and `LIKE` patterns as wildcards | Security / hardening | Latent (non-dev) | — | Open |
-| [M3](#m3-the-body-rule-is-a-denylist-of-four-patterns) | Medium | The body rule is a denylist of four patterns | Security / hardening | Latent | — | Open |
-| [M4](#m4-rids-are-deleted-with-no-table-allowlist) | Medium | `rids` are deleted with no table allowlist | Security / poisoning | Live (needs a wrong `rids`) | — | Open |
-| [M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text) | Medium | Guard replies are recognised by substring in arbitrary server text | Security / Classification | Live, rare (E3) | — | Open |
-| [M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever) | Medium | Bad inputs panic instead of failing the job, and a repeating job error is retried every second forever | Cross-role / Robustness | Live (the retry); Latent (the panic, E13) | — | Open |
-| [M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever) | Medium | A shard entry every copy refuses blocks that shard's queue forever | Architect / Dead state | Latent (schema-refused shard body) | D6 | Open |
-| [M8](#m8-repairs-have-no-retry-and-refused_again-is-never-repaired-or-replaced) | Medium | Repairs have no retry, and `refused_again` is never repaired or replaced | Architect / Dead state | Live (transient repair failure); Latent (second refusal) | — | Open |
-| [M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder) | Medium | A catch-up refusal never enters the refused repair ladder | Architect / Dead state | Latent (schema drift while a copy was down) | — | Open |
-| [M10](#m10-rebuild_queue-errors-fail-layoutopen-so-a-slow-search-copy-takes-the-graphs-writer-down) | Medium | `rebuild_queue` errors fail `Layout::open`, so a slow search copy takes the graph's writer down | Architect / Availability | Latent (commit copy over 400 ms at open) | — | Open |
-| [M11](#m11-copy-state-writes-are-not-lease-guarded-and-a-fenced-layout-keeps-writing) | Medium | Copy-state writes are not lease-guarded and a fenced layout keeps writing | Cross-role / Authority | Live (window after a lease moves; E14) | — | Open |
-| [M12](#m12-a-graph_jobs-row-is-stranded-when-its-claimant-dies) | Medium | A `graph_jobs` row is stranded when its claimant dies | Architect / Dead state | Live (E7) | — | Open |
-| [M13](#m13-the-shard-backlog-is-unbounded-in-memory-loaded-whole-at-takeover-and-drained-inline-on-the-write-path) | Medium | The shard backlog is unbounded in memory, loaded whole at takeover, and drained inline on the write path | Performance / Memory | Live after a shard outage; Latent (long outage, large backlog) | — | Open |
-| [M14](#m14-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send) | Medium | The guarded-write reply echoes every row, and every entry is validated, serialised, and echoed several times per send | Performance | Live | — | Open |
-| [M15](#m15-the-position-sweep-fires-notify-repl_map-for-every-moved-copy-every-process-reloads-the-whole-map) | Medium | The position sweep fires `NOTIFY repl_map` for every moved copy; every process reloads the whole map | Performance | Live | — | Open |
-| [M16](#m16-reads-after-a-database-switch-fail-as-statement-errors-instead-of-failing-over) | Medium | Reads after a database switch fail as statement errors instead of failing over | Architect / Availability | Latent (map-reload window) | — | Open |
-| [M17](#m17-every-write-costs-every-shard-a-transaction-cursor-only-for-shards-without-items) | Medium | Every write costs every shard a transaction, cursor-only for shards without items | Performance / Scale | Latent (many shards) | — | Open |
-| [M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer) | Medium | The snapshot transport trusts its temp file, a truncated transfer, and an unbounded peer | Scale / Security | Live (temp file); Latent (shared host; truncation; black hole) | — | Open |
-| [M19](#m19-reader-inputs-have-no-size-limits) | Medium | Reader inputs have no size limits | Security / DoS | Latent (needs a caller) | — | Open |
-| [M20](#m20-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only) | Medium | Every connection signs in as SurrealDB root, and reads are not proved read-only | Security | Live | — | Open |
-| [M21](#m21-the-http-client-reads-responses-whole-and-has-no-response-size-cap) | Medium | The HTTP client reads responses whole and has no response size cap | Security / OOM | Latent (bad node) | — | Open |
-| [L1](#l1-default-root-credentials-and-plaintext-transport) | Low | Default root credentials and plaintext transport | Security | Latent (non-dev) | — | Open |
-| [L2](#l2-numeric-environment-values-wrap-silently-and-configuration-knobs-accept-zero) | Low | Numeric environment values wrap silently, and configuration knobs accept zero | Robustness | Latent (misconfiguration) | — | Open |
-| [L3](#l3-serve-handles-only-ctrl-c) | Low | `serve` handles only Ctrl-C | Robustness | Live | — | Open |
-| [L4](#l4-the-dev-shape-is-seeded-into-every-deployment) | Low | The dev shape is seeded into every deployment | Architect / Deployment | Latent (production node ids differ) | — | Open |
-| [L5](#l5-node-ids-sort-as-text) | Low | Node ids sort as text | Robustness | Latent (≥ 10 nodes) | — | Open |
-| [L6](#l6-an-epoch-flip-opens-in_sync-copies-on-empty-databases) | Low | An epoch flip opens `in_sync` copies on empty databases | Robustness | Latent (all graph copies wiped) | — | Open |
-| [L7](#l7-sql-text-and-node-responses-reach-the-log) | Low | SQL text and node responses reach the log | Security / info | Live | — | Open |
-| [L8](#l8-dials-have-no-timeout-single-flight-or-negative-cache-a-black-holed-node-costs-8-s-per-queued-entry-and-a-paused-copy-hangs-the-job-runner) | Low | Dials have no timeout, single-flight, or negative cache; a black-holed node costs 8 s per queued entry and a paused copy hangs the job runner | Performance / Async | Latent (partition) | — | Open |
-| [L9](#l9-small-hardening-gaps) | Low | Small hardening gaps | Security / Robustness | Latent | — | Open |
-| [L10](#l10-clusterensure-recreates-the-old-database-name-after-every-switch) | Low | `Cluster::ensure` recreates the old database name after every switch | Architect / Hygiene | Latent (any rebuilt copy) | — | Open |
-| [L11](#l11-the-row-verify-pulls-50-full-rows-per-table-per-copy-on-the-probe-task-serially-over-all-sets) | Low | The row verify pulls 50 full rows per table per copy on the probe task, serially over all sets | Performance | Live | — | Open |
-| [L12](#l12-query_json-makes-three-copies-of-every-result-set-items-are-cloned-about-eight-times-before-the-first-send) | Low | `query_json` makes three copies of every result set; items are cloned about eight times before the first send | Performance | Live | — | Open |
-| [L13](#l13-small-postgres-sql-and-polling-costs) | Low | Small Postgres, SQL, and polling costs | Performance | Live | — | Open |
-| [L14](#l14-a-refill-reads-every-_layout_item-row-with-its-body) | Low | A refill reads every `_layout_item` row with its body | Performance / Scale | Latent (large wiki) | — | Open |
-| [L15](#l15-design-rules-with-no-code-and-journalrs-with-no-design) | Low | Design rules with no code, and `journal.rs` with no design | Architect / Conformance | Live (planned steps) | — | Open |
+| [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there) | Critical | A rolled-back lsn is reissued while a copy may hold the first body; the guard's `already` drops the second body there | Architect / Correctness | Live (lost reply + other targets failing) | D1 taken, D2 taken | 🟡 In progress |
+| [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference) | Critical | Empty or `joining` copies count as the takeover quorum, and a silent survivor of a wiped majority is rebuilt from an empty reference | Architect / Data loss | Live (a restart mid-scale-up while joining copies are empty; two graph copies wiped while the survivor is slow or down) | D15 taken, D8 taken | 🟡 In progress |
+| [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease) | Critical | A fenced writer's layout keeps acting: placement and probe write copy state and membership, and drop databases, without the lease | Cross-role / Authority | Live (the window after a lease moves; E14) | D10 taken | 🔴 Open |
+| [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes) | High | Engine, I/O, and statement errors are classified by substring: engine errors count as body rejections and link words eject nodes | Security / Classification | Live (E1, E9); Latent (hole on overlapping writes) | — | 🔴 Open |
+| [H2](#h2-one-oversized-document-wedges-a-wikis-writes) | High | One oversized document wedges a wiki's writes | Robustness | Live | — | 🔴 Open |
+| [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table) | High | A malformed stored body is replayed as empty, skipped, or fails every refill, depending on the table | Security / Unmarshalling | Latent (corrupt or Display-mangled row) | D2 taken | 🟢 Done |
+| [H4](#h4-verify_rows-splices-table-names-a-peer-returns-into-sql-sent-to-other-copies) | High | `verify_rows` splices table names a peer returns into SQL sent to other copies | Security / Injection | Latent (compromised or buggy copy) | — | 🔴 Open |
+| [H5](#h5-a-body-read-from-a-peer-is-replayed-under-the-writers-fence-with-only-the-denylist) | High | A body read from a peer is replayed under the writer's fence with only the denylist | Security / Poisoning | Latent (compromised source copy) | D2 taken | 🔴 Open |
+| [H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever) | High | A copy can push the lease fence to `i64::MAX`, and a copy that never settles holds the claim forever | Security / Validation | Latent (corrupt or hostile copy) | D5 taken | 🔴 Open |
+| [H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal) | High | The health probe rejects hostnames and TLS URLs and needs an IP literal | Cross-role / Deployment | Latent (blocks TLS and multi-host) | — | 🔴 Open |
+| [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard) | High | A job larger than one entry strands its committed chunks off every shard | Architect / Correctness | Live (multi-chunk job, later chunk fails) | D3 taken | 🔴 Open |
+| [H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything) | High | `serve` never reclaims a writer lease, opens layouts before the router and monitor, and one wiki's quorum wait blocks everything | Architect / Availability | Live | D10 taken, D11 taken | 🔴 Open |
+| [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads) | High | One gated socket per node serialises every wiki's writes and reads | Performance / Concurrency | Live | D4 taken | 🔴 Open |
+| [H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands) | High | Retention scans and trims under a 400 ms cap inline on the write path, so a trim of more than a few thousand rows never lands | Cross-role / Scale | Live (a trim range past a few thousand entries) | — | 🔴 Open |
+| [H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point) | High | Whole-log reads on the claim and rebuild paths: `report_lost`, `log_fences(1..=tip)`, and `divergence_point` | Cross-role / Scale | Live on any graph with a history; Latent past ~64 MiB | — | 🔴 Open |
+| [H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection) | High | Catch-up reads a whole batch of bodies by count through the live socket, and a slice over 64 MiB resets the connection | Security / Scale | Live (gate hold); Latent (slice over 64 MiB) | D4 taken | 🔴 Open |
+| [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed) | High | The graph set stores every item body four times per commit, and neither `_repl_log` nor `_layout_commit` is ever trimmed | Architect / Scale | Live | D7, D9 taken | 🔴 Open |
+| [H15](#h15-commit-chunking-is-quadratic-in-items-and-statements-past-256-items-about-16-ms-per-item) | High | Commit chunking is quadratic in items and statements: past 256 items about 16 ms per item | Performance / CPU | Live (seconds on a few hundred real documents) | — | 🔴 Open |
+| [H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops) | High | `NOTIFY repl_map` storms Postgres: every position write and 0-row update notifies, `place_all` runs per notice and stalls on serial drops | Performance / Load | Live (amplified with multiple workspaces and shards) | — | 🔴 Open |
+| [H17](#h17-draining-below-copies-zones-silently-shrinks-redundancy) | High | Draining below `copies` zones silently shrinks redundancy | Architect / Placement | Live | D12 taken | 🔴 Open |
+| [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish) | High | New and replacement copies join by full log replay instead of snapshot, and `ack` rises before they finish | Architect / Scale | Live (any untrimmed log; a live 1-to-3 scale-up) | D13, D14 taken | 🔴 Open |
+| [H19](#h19-a-divergent-reply-before-ack-rebuilds-inline-on-the-write-path) | High | A `divergent` reply before ack rebuilds inline on the write path | Performance / Availability | Live | — | 🔴 Open |
+| [M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics) | Medium | Degenerate map rows: `ack = 0` acks a write with nothing committed, `shard_count = 0` panics | Security / Validation | Latent (operator SQL, restored backup) | — | 🔴 Open |
+| [M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards) | Medium | Operator strings reach SurrealQL as identifiers and HTTP as headers, and `LIKE` patterns as wildcards | Security / hardening | Latent (non-dev) | — | 🔴 Open |
+| [M3](#m3-the-body-rule-is-a-denylist-of-four-patterns) | Medium | The body rule is a denylist of four patterns | Security / hardening | Latent | — | 🔴 Open |
+| [M4](#m4-rids-are-deleted-with-no-table-allowlist) | Medium | `rids` are deleted with no table allowlist | Security / poisoning | Live (needs a wrong `rids`) | — | 🔴 Open |
+| [M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text) | Medium | Guard replies are recognised by substring in arbitrary server text | Security / Classification | Live, rare (E3) | — | 🔴 Open |
+| [M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever) | Medium | Bad inputs panic instead of failing the job, and a repeating job error is retried every second forever | Cross-role / Robustness | Live (the retry); Latent (the panic, E13) | — | 🟢 Done |
+| [M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever) | Medium | A shard entry every copy refuses blocks that shard's queue forever | Architect / Dead state | Latent (schema-refused shard body) | D6 taken | 🔴 Open |
+| [M8](#m8-repairs-have-no-retry-refused_again-is-never-repaired-or-replaced-and-a-rebuild-stopped-by-node-is-down-strands-the-copy-failed) | Medium | Repairs have no retry, `refused_again` is never repaired or replaced, and a rebuild stopped by `node is down` strands the copy `failed` | Architect / Dead state | Live (transient repair failure; the `node is down` follow-up); Latent (second refusal) | — | 🔴 Open |
+| [M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder) | Medium | A catch-up refusal never enters the refused repair ladder | Architect / Dead state | Latent (schema drift while a copy was down) | — | 🔴 Open |
+| [M10](#m10-rebuild_queue-errors-fail-layoutopen-so-a-slow-search-copy-takes-the-graphs-writer-down) | Medium | `rebuild_queue` errors fail `Layout::open`, so a slow search copy takes the graph's writer down | Architect / Availability | Latent (commit copy over 400 ms at open) | — | 🔴 Open |
+| [M11](#m11-a-graph_jobs-row-is-stranded-when-its-claimant-dies) | Medium | A `graph_jobs` row is stranded when its claimant dies | Architect / Dead state | Live (E7) | — | 🟢 Done |
+| [M12](#m12-the-shard-backlog-is-unbounded-in-memory-loaded-whole-at-takeover-and-drained-inline-on-the-write-path) | Medium | The shard backlog is unbounded in memory, loaded whole at takeover, and drained inline on the write path | Performance / Memory | Live after a shard outage; Latent (long outage, large backlog) | — | 🔴 Open |
+| [M13](#m13-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send) | Medium | The guarded-write reply echoes every row, and every entry is validated, serialised, and echoed several times per send | Performance | Live | — | 🔴 Open |
+| [M14](#m14-reads-after-a-database-switch-fail-as-statement-errors-instead-of-failing-over) | Medium | Reads after a database switch fail as statement errors instead of failing over | Architect / Availability | Latent (map-reload window) | — | 🔴 Open |
+| [M15](#m15-every-write-costs-every-shard-a-transaction-cursor-only-for-shards-without-items) | Medium | Every write costs every shard a transaction, cursor-only for shards without items | Performance / Scale | Latent (many shards) | — | 🔴 Open |
+| [M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer) | Medium | The snapshot transport trusts its temp file, a truncated transfer, and an unbounded peer | Scale / Security | Live (temp file); Latent (shared host; truncation; black hole) | — | 🔴 Open |
+| [M17](#m17-reader-inputs-have-no-size-limits) | Medium | Reader inputs have no size limits | Security / DoS | Latent (needs a caller) | — | 🔴 Open |
+| [M18](#m18-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only) | Medium | Every connection signs in as SurrealDB root, and reads are not proved read-only | Security | Live | — | 🔴 Open |
+| [M19](#m19-the-http-client-reads-responses-whole-and-has-no-response-size-cap) | Medium | The HTTP client reads responses whole and has no response size cap | Security / OOM | Latent (bad node) | — | 🔴 Open |
+| [M20](#m20-unwanted-joining-rows-are-never-garbage-collected) | Medium | Unwanted `joining` rows are never garbage-collected | Architect / Dead state | Live | — | 🔴 Open |
+| [M21](#m21-remove_copy_rows-never-the-last-copy-subquery-races-under-read-committed) | Medium | `remove_copy_row`'s "never the last copy" subquery races under `READ COMMITTED` | Architect / Race | Latent (two concurrent removals on one set) | — | 🔴 Open |
+| [M22](#m22-lost-cannot-re-run-the-lost-docs-in-production) | Medium | `lost` cannot re-run the lost docs in production | Architect / Correctness | Live (`serve`) | D16 taken | 🔴 Open |
+| [M23](#m23-late-divergent-on-a-graph-set-is-dropped-by-settle_late) | Medium | Late `divergent` on a graph set is dropped by `settle_late` | Architect / Correctness | Live | — | 🔴 Open |
+| [M24](#m24-common_against-picks-the-first-in_sync-copy-in-map-order-and-can-skip-lost) | Medium | `common_against` picks the first `in_sync` copy in map order and can skip `lost` | Architect / Correctness | Live | — | 🔴 Open |
+| [M25](#m25-rederive_head-bypasses-quorum-and-extra-tail-rules) | Medium | `rederive_head` bypasses quorum and extra-tail rules | Architect / Authority | Live (rare) | — | 🔴 Open |
+| [L1](#l1-default-root-credentials-and-plaintext-transport) | Low | Default root credentials and plaintext transport | Security | Latent (non-dev) | — | 🔴 Open |
+| [L2](#l2-numeric-environment-values-wrap-silently-and-configuration-knobs-accept-zero) | Low | Numeric environment values wrap silently, and configuration knobs accept zero | Robustness | Latent (misconfiguration) | — | 🔴 Open |
+| [L3](#l3-serve-handles-only-ctrl-c) | Low | `serve` handles only Ctrl-C | Robustness | Live | — | 🔴 Open |
+| [L4](#l4-the-dev-shape-is-seeded-into-every-deployment-and-graph_copies-is-unvalidated) | Low | The dev shape is seeded into every deployment, and `GRAPH_COPIES` is unvalidated | Architect / Deployment | Latent (production node ids differ) | — | 🔴 Open |
+| [L5](#l5-node-ids-sort-as-text) | Low | Node ids sort as text | Robustness | Latent (≥ 10 nodes) | — | 🔴 Open |
+| [L6](#l6-an-epoch-flip-opens-in_sync-copies-on-empty-databases) | Low | An epoch flip opens `in_sync` copies on empty databases | Robustness | Latent (all graph copies wiped) | — | 🔴 Open |
+| [L7](#l7-sql-text-and-node-responses-reach-the-log) | Low | SQL text and node responses reach the log | Security / info | Live | — | 🔴 Open |
+| [L8](#l8-dials-have-no-timeout-single-flight-or-negative-cache-a-black-holed-node-costs-8-s-per-queued-entry-and-a-paused-copy-hangs-the-job-runner) | Low | Dials have no timeout, single-flight, or negative cache; a black-holed node costs 8 s per queued entry and a paused copy hangs the job runner | Performance / Async | Latent (partition) | — | 🔴 Open |
+| [L9](#l9-small-hardening-gaps) | Low | Small hardening gaps | Security / Robustness | Latent | — | 🔴 Open |
+| [L10](#l10-clusterensure-recreates-the-old-database-name-after-every-switch) | Low | `Cluster::ensure` recreates the old database name after every switch | Architect / Hygiene | Latent (any rebuilt copy) | — | 🔴 Open |
+| [L11](#l11-the-row-verify-pulls-50-full-rows-per-table-per-copy-on-the-probe-task-serially-over-all-sets) | Low | The row verify pulls 50 full rows per table per copy on the probe task, serially over all sets | Performance | Live | — | 🔴 Open |
+| [L12](#l12-query_json-makes-three-copies-of-every-result-set-items-are-cloned-about-eight-times-before-the-first-send) | Low | `query_json` makes three copies of every result set; items are cloned about eight times before the first send | Performance | Live | — | 🔴 Open |
+| [L13](#l13-small-postgres-sql-and-polling-costs) | Low | Small Postgres, SQL, and polling costs | Performance | Live | — | 🔴 Open |
+| [L14](#l14-a-refill-reads-every-_layout_item-row-with-its-body) | Low | A refill reads every `_layout_item` row with its body | Performance / Scale | Latent (large wiki) | — | 🔴 Open |
+| [L15](#l15-design-rules-with-no-code-and-journalrs-with-no-design) | Low | Design rules with no code, and `journal.rs` with no design | Architect / Conformance | Live (planned steps) | — | 🔴 Open |
+| [L16](#l16-remove_copy-drops-the-lane-while-catch-up-is-in-flight) | Low | `remove_copy` drops the lane while catch-up is in flight | Performance / Async | Live | — | 🔴 Open |
+| [L17](#l17-drained_nodes-marks-an-empty-draining-node-removed-on-the-first-tick) | Low | `drained_nodes` marks an empty `draining` node `removed` on the first tick | Robustness | Live | — | 🔴 Open |
+| [L18](#l18-nodestateparse-silently-maps-unknown-text-to-down) | Low | `NodeState::parse` silently maps unknown text to `Down` | Robustness | Latent (schema drift or manual DB edit) | — | 🔴 Open |
+| [L19](#l19-probe_node-reads-one-arbitrary-database-and-treats-does-not-exist-as-healthy) | Low | `probe_node` reads one arbitrary database and treats "does not exist" as healthy | Robustness | Live | — | 🔴 Open |
+| [L20](#l20-test-coverage-gaps-in-compose-third_node-and-graph_copies) | Low | Test coverage gaps in `compose`, `third_node`, and `graph_copies` | Test coverage | Live | — | 🔴 Open |
+| [L21](#l21-reallocate_delay-can-start-late-when-listen-repl_map-is-blocked) | Low | `reallocate_delay` can start late when `LISTEN repl_map` is blocked | Robustness | Latent (LISTEN down while `REPL_MAP_RELOAD_MS` is 30 s) | — | 🔴 Open |
+| [L22](#l22-implied_element_field-tolerates-in-and-out-for-every-table) | Low | `implied_element_field` tolerates `in` and `out` for every table | Robustness | Latent | — | 🔴 Open |
 
 ## Fix order
 
-1. **C1** with **H3**. The only finding that silently diverges copies on an honest path, and the swallowed parse error that advances a copy whose data change never happened. Taken D1: no head rollback over a sent lsn; resend the same body until ack. Taken D2: a digest on the log row. Abort the apply task on timeout. Fail on an unparseable or malformed stored body.
-2. **H1**, then **H2** and **M6**. Reply and error classification by variant feeds the refused, hole, and rebuild decisions everywhere else; it is local and makes the next fixes observable. Then the two ways one bad document takes a wiki's writes or its job loop down: the oversized-document wedge, and the panic / endless retry in `run_job`.
-3. **H4**, **H5**, **H6**, **M1**, **M2**, **M3**, **M4**. Trust boundaries at the peer and the Postgres row edge: the identifier allowlist in `verify_rows`, reserved tables off limits to replayed bodies, a fence ceiling (D5), policy row validation, identifier and header validation, the body allowlist, the `rids` allowlist.
-4. **H8**, **M7**, **M8**, **M9**, **M10**, **H9**, **M11**, **M12**, **M5**. Dead states and availability on the layout and the writer. Taken D3: fan out each chunk as it commits, and split at document boundaries. Then the dead-letter for refused shard entries (D6), repair retry, the catch-up refusal ladder, best-effort `rebuild_queue`, the lease reclaim in `serve`, the lease predicate on copy-state writes, the stranded `graph_jobs` row, and the guard marker.
-5. **H11**, **H12**, **H13**, **H14**, **M13**. The log is the one resource the design leaves unbounded until step 14: a trim that lands, paged claim and rebuild reads, a byte bound on catch-up slices, the graph set's storage (D7, D9), and a bounded backlog.
-6. **H10**, **M14**, **M15**, **H15**. Throughput. Taken D4: a per-node pool, live entries alone on the gated socket, maintenance on its own sockets. Then the reply echo and the per-send work, row-level notify triggers, and incremental chunk sizing.
-7. **H7**, **M18**, **M19**, **M20**, **M21**, **L1**, **L4**. Before any non-loopback deployment: the probe, the snapshot transport, reader caps, least privilege, the HTTP client, the credentials, the seeded dev shape.
-8. **C2** with **D8**. Decide, then quarantine; before step 14 gives a backup.
-9. **M16**, **M17**, **L2**, **L3**, **L5**–**L15**. Correctness windows, polling costs, and cleanups.
+1. **C1 with H3.** The only finding that silently diverges copies on an honest path, and the swallowed parse error that advances a copy whose data change never happened. Taken D1: no head rollback over a sent lsn; resend the same body until ack. Taken D2: a digest on the log row. Abort the apply task on timeout. Fail on an unparseable or malformed stored body. H3 🟢 **Done on 2026-12-07** (commit `2690ead2`); C1 🟡 **In progress** since 2026-12-07.
+2. **C2 with D15 and D8 taken, then C3 with D10 taken.** Data loss on a restart mid-scale-up or a double wipe with one slow node (fix before enabling `GRAPH_COPIES=3` anywhere), and a dead writer's unfenced copy-state, membership, and database-drop writes. Count only copies that hold a state row toward a quorum, quarantine the survivor, exit the layout's tasks when the writer stops, and fence every map write on the lease. C2 🟡 **In progress** since 2026-12-08.
+3. **H1**, then **H2** and **M6.** Reply and error classification by variant feeds the refused, hole, and rebuild decisions everywhere else; it is local and makes the next fixes observable. Then the two ways one bad document takes a wiki's writes or its job loop down: the oversized-document wedge, and the panic / endless retry in `run_job`. M6 🟢 **Done on 2026-12-08** (commit `d47b1e74`).
+4. **H4**, **H5**, **H6**, **M1**, **M2**, **M3**, **M4**. Trust boundaries at the peer and the Postgres row edge: the identifier allowlist in `verify_rows`, reserved tables off limits to replayed bodies, a fence ceiling (D5 taken), policy row validation, identifier and header validation, the body allowlist, the `rids` allowlist.
+5. **H8**, **M7**, **M8**, **M9**, **M10**, **H9**, **H18**, **H17**, **H19**, **M20**, **M21**, **M22**, **M23**, **M24**, **M25**, **M11**, **M5**. Dead states and availability on the layout and the writer. Taken D3: fan out each chunk as it commits, and split at document boundaries. Then the dead-letter for refused shard entries (D6 taken), repair retry and the post-switch `lagging` state, the catch-up refusal ladder, best-effort `rebuild_queue`, the lease reclaim and start-up order in `serve` (D10, D11 taken), snapshot joins and `ack` promotion (D14 taken; D13 open), safe draining (D12 taken), the rebuild off the write path, garbage-collected `joining` rows, the locked copy removal, what `lost` receives (D16 taken), late and mis-sourced divergence handling, `rederive_head`'s read set, the stranded `graph_jobs` row, and the guard marker. M11 🟢 **Done on 2026-12-08** (commit `2936bf06`).
+6. **H11**, **H12**, **H13**, **H14**, **M12**. The log is the one resource the design leaves unbounded until step 14: a trim that lands, paged claim, rebuild, and `report_lost` reads, a byte bound on catch-up slices, the graph set's storage (D9 taken; D7 open), and a bounded backlog.
+7. **H10**, **M13**, **H16**, **H15**. Throughput. Taken D4: a per-node pool, live entries alone on the gated socket, maintenance on its own sockets. Then the reply echo and the per-send work, the `NOTIFY repl_map` storm and placement off the notice loop, and incremental chunk sizing.
+8. **H7**, **M16**, **M17**, **M18**, **M19**, **L1**, **L4**. Before any non-loopback deployment: the probe, the snapshot transport, reader caps, least privilege, the HTTP client, the credentials, the seeded dev shape. M17 🔴 **Open** (attempt 1 was lost to a gateway rate limit (429) at its first regression test; it resumes when a worker frees (width 2)).
+9. **M14**, **M15**, **L2**, **L3**, **L5**–**L22**. Correctness windows, polling costs, logging, and test coverage.
 
 ---
 
 ## C1. A rolled-back lsn is reissued while a copy may hold the first body; the guard's `already` drops the second body there
 
-**Severity:** Critical. **Role:** Architect. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** Critical. **Role:** Architect. **When:** Live. **Status:** 🟡 In progress (since 2026-12-07, implement-fixes, branch `fix/scale-audit-C1`). [Back to summary](#issues)
 
 **Where:** [scale.md — when a write does not reach ack](../scale.md#when-a-write-does-not-reach-ack) ("That lsn stays the head and stays occupied by that body"), [scale.md — guarded write](../scale.md#guarded-write) (`already`). Code: `Writer::write` (the `rollback_head` branch), `Mover::settle_short`, `LaneCopy::send`, `LaneCopy::catch_up` (`applied >= job.to` returns `Ok`), `Mover::finish` (`applied = max(reached, to)`), `guard::script` (`already` compares `(lsn, fence)` only).
 
@@ -345,15 +628,44 @@ Ordered by severity. Role: the pass that found it (`Architect`, `Security`, `Per
 
 ---
 
-## C2. A silent survivor of a wiped graph majority is rebuilt from an empty reference and destroyed
+## C2. Empty or `joining` copies count as the takeover quorum, and a silent survivor of a wiped majority is rebuilt from an empty reference
 
-**Severity:** Critical. **Role:** Architect. **When:** Latent (two of three graph copies wiped while the third is paused or `down` at the claim). **Status:** Open. [Back to summary](#issues)
+**Severity:** Critical. **Role:** Architect. **Kind:** Data loss. **When:** Live (a restart or lease move while `GRAPH_COPIES=3` joining copies are still empty and node 0 is slow or `down`; two graph volumes wiped while the survivor is briefly slow or `down`); Latent for the silent-survivor variant (two of three graph copies wiped while the third is paused or `down` at the claim). **Status:** 🟡 In progress (since 2026-12-08, implement-fixes, branch `fix/scale-audit-C2`). [Back to summary](#issues)
 
-**Where:** [Writer takeover](../scale.md#writer-takeover) and [Restore, case by case](../scale.md#restore-case-by-case) cover "every copy" and "one copy" only. Code: `Writer::load_set` (`restarted`), `Layout::open` (`flip_epoch`), `Mover::note_out` → `fail_at` → `Mover::rebuild` → `LaneCopy::snapshot` → `report_lost` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `GraphOwner::lost` in [project.rs](../../../../crates/venus-graph/src/project.rs).
+**Where:** [scale.md — writer takeover](../scale.md#writer-takeover) steps 2 and 4 ("any majority overlaps any acknowledged pair"), [scale.md — replacement and join](../scale.md#replacement-and-join) ("a `joining` copy is filled by snapshot from an in-sync copy"), [Restore, case by case](../scale.md#restore-case-by-case) (covers "every copy" and "one copy" only). Code: `Writer::fence_read_set`, `read_one`, `reference_of`, `Writer::promote_at_head`, `Writer::load_set` (`restarted`), `Mover::note_out` → `common_against` → `fail_at` → `Mover::rebuild` → `LaneCopy::snapshot` → `report_lost` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `Layout::open` (`flip_epoch`), `Layout::place_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `GraphOwner::lost` in [project.rs](../../../../crates/venus-graph/src/project.rs).
 
-**Affects.** The only remaining copy of acked graph history, including model edges that are not in git and have no backup before step 14.
+**Affects.** The acked graph history, including model edges that are not in git and have no backup before step 14. Shards keep their cursors at the old head, so new commits starting at 1 are skipped as behind the cursor.
 
-**Flow.**
+**Flow. Case 1: empty `joining` copies outvote the populated copy (a restart mid-scale-up).**
+
+1. A wiki starts with 1 graph copy on node 0 at lsn 500. `set_graph_copies(ws, 3)` sets `copies = 3, ack = 2`.
+2. Placement (`Layout::place_set`) inserts `joining` rows for nodes 4 and 5 in `repl_copy`, before their databases are created or filled.
+3. `serve` restarts (or the writer lease moves) while nodes 4 and 5 are still empty and node 0 is `down` or misses `PROBE_DIAL` (400 ms).
+4. `fence_read_set` computes `majority = read_set_need(2, 3) = 2`. `read_one` sees no database on nodes 4 and 5 and returns `CopyRead::Empty(Seen { applied: 0, applied_fence: 0, row: false, pg_state: "joining" })`.
+5. `fence_read_set` inserts both into `confirmed`. `confirmed.len() >= 2` is true, so the claim returns without node 0.
+6. `reference_of` filters out `lagging`, `refused`, and `failed`; it does **not** filter out `joining` or `row: false`. It elects node 4 at `(0, 0)` as the reference.
+7. `promote_at_head` marks nodes 4 and 5 `in_sync` in memory and Postgres. Because `ack > 1` and `read` is non-empty, `load_set` leaves `unseen` empty. Pool health becomes **green** on two empty databases.
+8. The next write issues lsn 1 under the new fence and acks on nodes 4 and 5.
+9. Node 0 returns, receives an entry expecting `prev = 1` (or catches up), and hits `divergent`. `Mover::note_out` computes `common = 0`, rebuilds node 0 **from an empty copy**, calls `report_lost` for the entire history, and `drop_database` deletes node 0's database containing all 500 acked commits.
+
+```mermaid
+sequenceDiagram
+    participant W as New writer
+    participant G0 as :28730 (in_sync, lsn 500, slow/down)
+    participant G4 as :28734 (joining, empty)
+    participant G5 as :28735 (joining, empty)
+    W->>G4: _repl:state
+    G4-->>W: Empty (0, 0)
+    W->>G5: _repl:state
+    G5-->>W: Empty (0, 0)
+    Note over W: confirmed = 2 >= majority (2)
+    Note over W: reference = G4 (0, 0), G4 & G5 promoted in_sync
+    W->>G4: write lsn 1 → ok
+    W->>G5: write lsn 1 → ok (acked)
+    Note over G0: returns → divergent → rebuilt from G4 → 500 acked commits dropped
+```
+
+**Flow. Case 2: a wiped majority and a silent survivor.**
 
 1. Copies A and B are wiped; C's node is `down` or paused. A new writer claims.
 2. `load_set`: the read set is A and B (a majority for `ack` 2), both read "no row" → `restarted`, head 0, `owner.rebuild` (a no-op until step 14); `Layout::open` flips the shards to a new epoch. On an `ack > 1` set a copy outside the read set is not tracked as unseen.
@@ -362,37 +674,95 @@ Ordered by severity. Role: the pass that found it (`Architect`, `Security`, `Per
 
 ```mermaid
 sequenceDiagram
-    participant W as new writer
-    participant A as copy A (wiped, at 0)
-    participant C as copy C (survivor, holds 1..=1000)
-    W->>A: fence, reference (0, 0)
-    Note over W: restarted: head 0, shards to a new epoch
-    W->>C: entry 1, prev 0, new fence
-    C-->>W: divergent
-    W->>C: report_lost: SELECT * FROM _repl_log, lost(all tags)
-    W->>A: export (empty)
-    W->>C: import, switch, remove old database
-    Note over A,C: every acked entry and model edge is gone
+    participant W as new writer (claim)
+    participant A as copy A (wiped)
+    participant B as copy B (wiped)
+    participant C as copy C (survivor, paused)
+    Note over W,B: Today: read set A, B read empty
+    W->>A: _repl:state
+    A-->>W: none
+    W->>B: _repl:state
+    B-->>W: none
+    Note over W: restarted, head 0, epoch flip
+    C->>C: resumes
+    W->>C: entry 1, prev 0
+    C-->>W: divergent (holds 1..=1000)
+    W->>C: snapshot from A at L0 0, lost(all tags), remove old database
+    Note over W,C: Recommended: when restarted and C.applied_lsn > 0
+    Note over W,C: mark C failed (survivor), never rebuild, log for the operator
 ```
 
-**Fix.**
+The quorum is honoured in both cases, but the entries the surviving copy holds were acked when the other two copies were alive (scale.md: "A graph write that was acknowledged survives the loss of any one copy"); losing two copies is outside that promise, yet the data is still there and the layer is the thing that deletes it. scale.md's restore table covers "every copy" and "one copy", not "a majority wiped or still empty, the last copy silent or slow".
 
-1. In `load_set`, when `restarted` is set for a commit set, record every configured copy outside the read set whose `repl_copy.applied_lsn` is above 0 as a survivor; `note_out`/`rebuild` refuse to rebuild such a copy, mark it `failed` with reason `survivor`, and log the export command.
-2. Add `survivor` to `FailReason` and the `repl_copy_reason_check`; placement treats it like `version` (left alone).
-3. Record the case in scale.md's restore table.
-4. **Test:** live on `graph` with `GRAPH_COPIES=3` (`graph_copies.rs` harness): write five jobs, wipe G0 and G4, pause G5, take over; resume G5, write once; assert G5 still holds `_repl_log` 1..=5, its row is `failed`/`survivor`, `lost_jobs()` is empty, and the writer logged the export hint. Sketch kept as E17.
+**Fix.** Follows [D15](#d15-which-copies-count-toward-a-takeover-quorum-when-ack--1) and [D8](#d8-keep-or-rebuild-a-silent-survivor-of-a-wiped-majority), both taken.
 
-**Trade-offs.** The set stays on two fresh copies until an operator acts; a survivor row is never recycled automatically.
+1. Exclude `joining` copies (in `repl_copy.state`) from `live` in `fence_read_set`, from `reference_of`, and from `promote_at_head`. A `joining` copy has never been part of an ack quorum ([D15](#d15-which-copies-count-toward-a-takeover-quorum-when-ack--1)).
+2. In `fence_read_set`, a `CopyRead::Empty` (`row: false`) copy does not count toward `majority` when `ack > 1` unless **every** configured non-`joining` copy of the set answered `Empty` (the genuine brand-new set or all-copies-wiped rebuild case).
+3. In `reference_of`, never elect a `joining` copy; prefer any copy with `row: true` over `row: false`.
+4. For a claim that was nevertheless `restarted` with a configured copy outside the read set: in `load_set`, record every such copy whose `repl_copy.applied_lsn` is above 0 as a survivor; `note_out`/`rebuild` refuse to rebuild such a copy, mark it `failed` with reason `survivor`, and log the export command ([D8](#d8-keep-or-rebuild-a-silent-survivor-of-a-wiped-majority)). Add `survivor` to `FailReason` and the `repl_copy_reason_check`; placement treats it like `version` (left alone).
+5. Record both cases in scale.md's restore table, and state in [Writer takeover](../scale.md#writer-takeover) step 2 that the majority read set is formed from non-`joining` copies that hold `_repl:state` (or all configured copies when every copy is empty).
+6. **Test:** live on `graph` with `GRAPH_COPIES=3` (`graph_copies.rs` harness): (a) a takeover while nodes 4 and 5 are empty/`joining` and node 0 is slow/`down` keeps node 0 as the reference and fills 4 and 5 from it; (b) three graph copies, two wiped, the third paused at the claim: write five jobs, wipe G0 and G4, pause G5, take over; resume G5, write once; assert G5 still holds `_repl_log` 1..=5, its row is `failed`/`survivor`, `lost_jobs()` is empty, and the writer logged the export hint. Sketch kept as E17.
 
-**Decision:** [D8. Keep or rebuild a silent survivor of a wiped majority](#d8-keep-or-rebuild-a-silent-survivor-of-a-wiped-majority).
+**Trade-offs.** If two of three graph volumes are permanently wiped and lost at once, the claim now waits for the surviving third copy (or an operator restore) instead of silently restarting from 0: the safe behaviour for a majority-acked durable store. For the survivor, the set stays on two fresh copies until an operator acts; a survivor row is never recycled automatically.
 
-**Source:** [scale-audit-v2](./scale-audit-v2.md) C1.
+**Decisions:** [D8](#d8-keep-or-rebuild-a-silent-survivor-of-a-wiped-majority) taken, [D15](#d15-which-copies-count-toward-a-takeover-quorum-when-ack--1) taken.
+
+**Merges:** scale-audit-v2 C1; graph-copies-review C1.
+
+---
+
+## C3. A fenced writer's layout keeps acting: placement and probe write copy state and membership, and drop databases, without the lease
+
+**Severity:** Critical. **Role:** Cross-role. **Kind:** Authority. **When:** Live (the window between a lease moving and the old writer's next renew tick — a GC pause, a partition to Postgres but not to SurrealDB; two `serve` processes; any writer that receives a real `fenced` reply or `StoredFence`). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [scale.md — roles](../scale.md#roles) ("Writer: Never writes without the lease"), [scale.md — failure detection](../scale.md#failure-detection) ("Copy state is written by that wiki's writer"), [scale.md — replacement and join](../scale.md#replacement-and-join). Code: `Layout::open` (`place`, `probe`, `sweep`, `pump`, `watch` tasks), `Layout::place_set`, `Layout::probe_set`, `remove_database` / `built_databases` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Writer::mark_lagging`, `promote_at_head`, `finish`, `fail_at`, `force_lagging` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `store::set_copy_state`, `store::fail_copy`, `store::add_joining_copy`, `store::remove_copy_row` (plain, unfenced `INSERT`/`UPDATE`/`DELETE`, unlike `set_copy_position`, `set_node_state` and `switch_copy_databases`) in [store.rs](../../../../crates/surrealastic/src/store.rs); `main` in [main.rs](../../../../crates/venus-graph/src/main.rs).
+
+**Affects.** `repl_copy.state` and membership as the new writer and the router read them; the live database of a copy the new writer serves; pool health.
+
+**Flow.**
+
+1. Process P1 holds `writer:{ws}` and runs `Layout` with five background tasks (`pump`, `probe`, `sweep`, `place`, `watch`). P1 stalls past its 10 s lease (or receives `fenced`); process P2 claims `writer:{ws}` with `fence + 1` and promotes copies to `in_sync` in Postgres. P1's `spawn_renew` sees `Ok(None)` and sets `writer.stopped = true`.
+2. Every *data* path checks `stopped`, so writes stop. `Layout` has its own `stop` flag set only in `Drop for Layout`, and `venus-graph serve` stores `served.layouts` for the lifetime of the process and never checks `writer.is_stopped()` (zero callers outside tests). The layout's pump, probe, sweep, placement, and watch tasks keep running.
+3. **Unfenced `lagging` writes (no race needed).** P1's `probe_set` keeps calling `mark_down` → `force_lagging` → `store::set_copy_state(..., "lagging")` against Postgres for any node its own probe cannot reach, overwriting the `in_sync` P2 just wrote. The new writer's memory says `in_sync`, so it never rewrites the row; the router excludes the copy until a writer restart. E14: after the lease moved, the old writer's `force_lagging` set the row to `lagging`.
+4. **Membership writes.** P1's `place` task keeps waking on `place_kick` (from `watch_nodes`) and on the probe timer while any node is `down`. `place_set` runs against Postgres with no lease check: it calls `store::add_joining_copy`, inserting `joining` rows and spawning lanes on P1's stopped writer (P1's `start_catch_up` fails at the first batch with `writer stopped`), while the `INSERT` fires `NOTIFY repl_map`, waking P2's placement to race on the same copy.
+5. **Destructive removal.** If P1 decided a copy is unwanted before stalling, or computes a stale `wanted` set from a snapshot taken before a node came back or a copy reached `in_sync`, P1 calls `store::remove_copy_row` and `remove_database`: it deletes a `repl_copy` row and runs `REMOVE DATABASE IF EXISTS` on a database P2 is actively serving. If P2 has already re-added a `joining` copy on that node (under the set's base database name), P1's `REMOVE DATABASE IF EXISTS` deletes P2's newly created database.
+6. **TOCTOU after an `is_stopped()` check.** Even once `place_set` checks `writer.is_stopped()`, P1's thread can pause right before calling `add_joining_copy` or `remove_copy_row`, lose its lease to P2, and then resume and execute the SQL. `switch_copy_databases` and `set_copy_position` already guard their writes with the `repl_lease (name, holder, fence, lease_until > now())` predicate; `add_joining_copy`, `remove_copy_row`, `set_copy_state`, and `fail_copy` execute bare statements.
+7. **Database removal skips the copy build lock.** `place_set` removes the `repl_copy` row, calls `writer.remove_copy`, then runs `remove_database` and `built_databases` → `remove_database` directly against the node: neither acquires `cluster.copy_build(set_id, node)` nor verifies that the lease is still held at `self.writer.fence()`. In-process, if a snapshot or `refill_one` was mid-build on that copy, `built_databases` drops the second database out from under the running import.
+
+```mermaid
+sequenceDiagram
+    participant P1 as Old serve P1 (stopped, fence 5)
+    participant PG as Postgres (repl_copy)
+    participant P2 as New serve P2 (active, fence 6)
+    participant N3 as :28733
+    Note over P2: P2 takes writer:{ws} (fence 6); P1 sets writer.stopped = true
+    Note over P1: Layout tasks keep running (stop is only set on Drop)
+    PG-->>P1: NOTIFY repl_map
+    P1->>PG: add_joining_copy / remove_copy_row (unfenced!)
+    P1->>N3: REMOVE DATABASE IF EXISTS (unfenced!)
+    P1->>PG: set_copy_state("lagging") from probe_set
+    Note over P2,N3: P2's active copy is marked lagging or dropped under it
+```
+
+**Fix.** Follows [D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true), taken.
+
+1. Check `inner.writer.is_stopped()` at the top of every `Layout` background loop (`place`, `probe`, `pump`, `sweep`, `watch`) and exit the task immediately when `true`. Also return early in `place_set` and `probe_set` if `self.writer.is_stopped()`.
+2. Add the `repl_lease` predicate (`holder`, `fence`, `lease_until > now()`) to `set_copy_state`, `fail_copy`, `add_joining_copy`, `remove_copy_row` and `set_copy_position`, threading `(lease, holder, fence)` from the writer — the same `FOR SHARE OF l` check `store::switch_copy_databases` uses. If the fenced statement affects 0 rows because the lease moved, treat it as a fence loss and stop placement.
+3. Hold `cluster.copy_build(set_id, node)` around the database drop for that copy. Only drop databases built under fences `<= self.writer.fence()` (reusing `built_fence`), with the lease still held (`remove_copy_row` succeeded under the lease fence) and `!writer.is_stopped()` right before `REMOVE DATABASE`. Bound the dial/drop with `PROBE_DIAL`, or run it off the placement loop ([H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops)).
+4. In `venus-graph serve`, detect stopped layouts (expose `Layout::is_stopped()`), drop them, and periodically attempt to re-claim leases ([D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true), [H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)).
+5. **Test:** E14 as a regression: after the lease moves, `force_lagging` from the old writer leaves `repl_copy.state` at `in_sync`. Live (`layout_live` or `third_node`): a stopped writer's placement is a no-op — `add_joining_copy` and `remove_copy_row` under a moved lease affect 0 rows, and no `REMOVE DATABASE` reaches the node.
+
+**Trade-offs.** One `repl_lease` primary-key lookup per state or membership transition (never on the per-write or per-read path). A stale writer's in-memory state no longer reaches Postgres, which is the intent.
+
+**Decision:** [D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true) taken.
+
+**Merges:** scale-audit-v2 M3; third-node-issues C1, M1, M2.
 
 ---
 
 ## H1. Engine, I/O, and statement errors are classified by substring: engine errors count as body rejections and link words eject nodes
 
-**Severity:** High. **Role:** Security. **When:** Live (the misclassification: E1, E9); Latent for the hole consequence (overlapping writes on one set plus a socket reset). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Security. **When:** Live (the misclassification: E1, E9); Latent for the hole consequence (overlapping writes on one set plus a socket reset). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [Occupied lsn](./recover.md#3-occupied-lsn) ("A copy refused the body when its transaction failed with anything other than a guard reply, a transport error, or a resource error") and [Hole](./recover.md#4-hole) ("the hole is used only when every copy **rejected** the body"). Code: `SendError::from_query`, `transient_message`, `resource_message`, `query_json`, `query_json_last` in [link.rs](../../../../crates/surrealastic/src/link.rs); `Writer::write` (`every_copy_rejected`, `queue_hole`), `Mover::on_body_error`, `repair` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `fail_kind`, `is_link` in [router.rs](../../../../crates/surrealastic/src/router.rs). The guard's own words are a sibling issue, [M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text).
 
@@ -423,7 +793,7 @@ sequenceDiagram
 
 ## H2. One oversized document wedges a wiki's writes
 
-**Severity:** High. **Kind:** Robustness. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Kind:** Robustness. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — write path](../scale.md#write-path) ("packs stay within `REPL_ENTRY_DOCS` and `REPL_ENTRY_BYTES`"), [scale.md — when a write does not reach ack](../scale.md#when-a-write-does-not-reach-ack). Code: `commit_chunks` in [layout.rs](../../../../crates/surrealastic/src/layout.rs), `LaneCopy::send` and `Mover::settle_short` in [writer.rs](../../../../crates/surrealastic/src/writer.rs), `project` in [project.rs](../../../../crates/venus-graph/src/project.rs).
 
@@ -450,7 +820,9 @@ sequenceDiagram
 
 ## H3. A malformed stored body is replayed as empty, skipped, or fails every refill, depending on the table
 
-**Severity:** High. **Role:** Security. **When:** Latent (a `_repl_log.body`, `_layout_commit.items[]` entry, or `_layout_item.body` that is missing, not an object, a JSON `null`, or mangled by the `Display` fallback parser: hand edit, corrupt restore, an older writer). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Security. **When:** Latent (a `_repl_log.body`, `_layout_commit.items[]` entry, or `_layout_item.body` that is missing, not an object, a JSON `null`, or mangled by the `Display` fallback parser: hand edit, corrupt restore, an older writer). **Status:** 🟢 Done (2026-12-07, commit `2690ead2` on `sg-search-cluster`). [Back to summary](#issues)
+
+**Actual (2026-12-07, commit `2690ead2`, the merge of `fdef50d0`).** One policy for all three tables: a stored body that does not parse fails the read, naming the row. `Body::from_logged` refuses parameters that are present but not an object. `link::query_logged` (new) reads `_repl_log`, `_layout_commit` and `_layout_item` rows without the `Display` fallback (`SELECT … <string> id AS id`), so a reply that does not convert is an error, never text to parse. `layout.rs`: `log_rows`/`entry_from_log` (new) and `entries_from_log` now return `Result` (`logged body at lsn {lsn} does not parse: …`, one log line per bad row; a `base` checkpoint and a `hole` still read); `tags_from_log` (new); `items_from`/`item_from` return `Result` (`logged item {key} does not parse`); `read_commits` and `ItemPages::next` name the row. `writer.rs`: `LaneCopy::catch_up` fails at the bad row after the entries before it landed, and the copy stays `lagging`; `Mover::repair_refused` propagates it; `report_lost` reads tags only, so a corrupt body can neither shorten the tag list nor block `lost`. Tests added: `src/layout.rs` `a_malformed_logged_body_fails_the_read`, `a_malformed_commit_item_fails_the_read`, `a_missing_logged_body_fails_the_read`, `a_log_read_that_is_not_rows_fails`, `tags_are_read_without_a_body`; `src/body.rs` `logged_params_must_be_an_object`; `src/link.rs` `a_record_id_row_is_not_json`; `tests/recover.rs` `a_malformed_logged_body_fails_the_catch_up`; `tests/layout_live.rs` `a_malformed_commit_item_fails_the_queue_rebuild`, `a_malformed_item_body_fails_the_refill`. Before the change: a `body: "garbage"` row became one entry with 0 statements; a malformed `_layout_commit.items[]` entry was dropped (`left: 1, right: 2`); non-object params were read as none; the catch-up returned `Ok` with the mangled `_repl_log:5` replayed as `{statements: []}` and the copy advanced; `Layout::open` returned `Ok` with the entry dropped; the refill failed with `logged body has no statements`, naming no key. After the merge: unit 64 lib (fault) + 23 `layout` + 6 `pure` + 2 venus-graph lib passed on the base; the three live tests re-run in the slot on the branch (1 + 2 passed); the agent's full suites `recover` 89, `layout_live` 57, `live` 13 passed (`.review-work/scale-audit/07-fixes/H3.md`). No stalls. Fix 1's "`report_lost` reads a tag range and fails the snapshot if it cannot" is H12's paged read, still open.
 
 **Where:** [scale.md — item table](../scale.md#item-table), [scale.md — the log](../scale.md#the-log). Code: `entries_from_log` (`Body::from_logged(…).ok().unwrap_or_default()`), `items_from` (`filter_map(… .ok())`), `ItemPages::next` (`Body::from_logged(…)?`) in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Body::from_logged` in [body.rs](../../../../crates/surrealastic/src/body.rs); `link::query_json`, `surreal_display_json`, `Disp::parse_string` in [link.rs](../../../../crates/surrealastic/src/link.rs). The sibling paths `item_from` and `ItemPages::next` propagate the error; `entries_from_log` swallows it and `items_from` skips it.
 
@@ -465,7 +837,7 @@ sequenceDiagram
 
 **Fix.**
 
-1. Make a `from_logged` failure skip the row and fail the job (`anyhow::bail!("logged body at lsn {lsn} does not parse")`), as `ItemPages::next` already does. One policy for all three tables: refuse loudly (a `failed` copy, or a marked set, with a reason and one log line per bad row); never substitute an empty body and never skip silently. `report_lost` reads a tag range and fails the snapshot if it cannot ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths)).
+1. Make a `from_logged` failure skip the row and fail the job (`anyhow::bail!("logged body at lsn {lsn} does not parse")`), as `ItemPages::next` already does. One policy for all three tables: refuse loudly (a `failed` copy, or a marked set, with a reason and one log line per bad row); never substitute an empty body and never skip silently. `report_lost` reads a tag range and fails the snapshot if it cannot ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point)).
 2. For rows that carry bodies, drop the `Display` fallback (re-read with `from_value`, or a typed `take`), or make `Disp::parse_string` honour `\'` and `\"` and refuse on a leftover.
 3. **Test:** unit: `entries_from_log(&json!([{"id":"_repl_log:5","fence":1,"tag":"t","body":"garbage"}]), 1)` returns no entry (today one entry with an empty body). Integration: after a catch-up over such a row the target's `_repl_log:5.body` is not `{statements: []}`. Live: corrupt one `_layout_item.body` on the commit set, wipe a shard; the refill names the key and marks the set, and a bad `_repl_log.body` is never replayed as empty.
 
@@ -477,7 +849,7 @@ sequenceDiagram
 
 ## H4. `verify_rows` splices table names a peer returns into SQL sent to other copies
 
-**Severity:** High. **Role:** Security. **When:** Latent (a compromised or badly buggy copy that is the lowest node id among a set's in-sync copies, since `verify_rows` picks the reference in node order). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Security. **When:** Latent (a compromised or badly buggy copy that is the lowest node id among a set's in-sync copies, since `verify_rows` picks the reference in node order). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** Code: `Mover::verify_rows` and `Mover::schema_info` in [writer.rs](../../../../crates/surrealastic/src/writer.rs), `guard::quote_ident` in [guard.rs](../../../../crates/surrealastic/src/guard.rs), `Cluster::maint_raw` in [cluster.rs](../../../../crates/surrealastic/src/cluster.rs), `link::raw` in [link.rs](../../../../crates/surrealastic/src/link.rs).
 
@@ -505,9 +877,9 @@ sequenceDiagram
 
 ## H5. A body read from a peer is replayed under the writer's fence with only the denylist
 
-**Severity:** High. **Role:** Security. **When:** Latent (a compromised source copy chosen as catch-up source, or an owner body that names a `_repl*` table). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Security. **When:** Latent (a compromised source copy chosen as catch-up source, or an owner body that names a `_repl*` table). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** Code: `LaneCopy::catch_up`, `LaneCopy::snapshot`, `Mover::repair_refused` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `entries_from_log`, `replay_tail` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Body::from_logged`, `accept_sql` in [body.rs](../../../../crates/surrealastic/src/body.rs); `link::apply` and `link::run_body` in [link.rs](../../../../crates/surrealastic/src/link.rs); `http::import` in [http.rs](../../../../crates/surrealastic/src/http.rs). The denylist itself is tracked as [scale-audit M6](./scale-audit-pass1.md#m6-the-body-rule-is-a-denylist-of-four-patterns); this issue is the replay sink.
+**Where:** Code: `LaneCopy::catch_up`, `LaneCopy::snapshot`, `Mover::repair_refused` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `entries_from_log`, `replay_tail` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Body::from_logged`, `accept_sql` in [body.rs](../../../../crates/surrealastic/src/body.rs); `link::apply` and `link::run_body` in [link.rs](../../../../crates/surrealastic/src/link.rs); `http::import` in [http.rs](../../../../crates/surrealastic/src/http.rs). The denylist itself is tracked as [M3](#m3-the-body-rule-is-a-denylist-of-four-patterns); this issue is the replay sink.
 
 **Affects.** A peer's stored body can delete a target's `_repl:state` or `_repl_log` rows, leaving the copy at position 0 in a catch-up loop with the log pinned, or rewrite its data under the writer's own fence. A snapshot dump is root-executed SurrealQL from the source node.
 
@@ -535,7 +907,7 @@ sequenceDiagram
 
 ## H6. A copy can push the lease fence to `i64::MAX`, and a copy that never settles holds the claim forever
 
-**Severity:** High. **Role:** Security. **When:** Latent (one corrupted or hostile copy in the read set, any copy). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Security. **When:** Latent (one corrupted or hostile copy in the read set, any copy). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — Postgres tables](../scale.md#postgres-tables) (the fence is a high-water mark), recover review [L8](./recover-spec-review.md#l8-a-postgres-restore-stops-every-claim-until-the-fence-catches-up) (the raise exists for a Postgres restore). Code: `Writer::fence_read_set`, `fence_one`, `StoredFence` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `Cluster::claim_with`, `Cluster::fence_past` in [cluster.rs](../../../../crates/surrealastic/src/cluster.rs); `store::raise_fence`, `store::claim_lease` in [store.rs](../../../../crates/surrealastic/src/store.rs).
 
@@ -548,7 +920,7 @@ sequenceDiagram
 3. A copy answering `i64::MAX − 1` puts the lease at `i64::MAX`. Monotonic and permanent: the next holder change computes `fence + 1`, which overflows, and every later claim errors until an operator edits Postgres.
 4. In the same loop, a copy that accepts the fence write and then answers the re-read with a different `applied_lsn` yields `FenceCopy::Moved`; the loop skips its sleep while `moved` is true and has no iteration bound.
 
-**Fix.**
+**Fix.** Follows [D5](#d5-what-bounds-a-peer-supplied-fence), taken.
 
 1. Refuse to raise past `current + (1 << 20)` or past `i64::MAX - 1`; fail the claim with a clear error and leave the lease alone.
 2. Bound `Moved` per copy by `REPL_DOWN_MS`, then treat the copy as unseen and continue with the rest, as `admit_unseen` does.
@@ -556,7 +928,7 @@ sequenceDiagram
 
 **Trade-offs.** A genuine restore from a backup whose fence is more than the cap above the lease needs an operator; that is the right place for one.
 
-**Decision:** [D5](#d5-what-bounds-a-peer-supplied-fence).
+**Decision:** [D5](#d5-what-bounds-a-peer-supplied-fence) taken.
 
 **Source:** [scale-audit-skilled](./scale-audit-skilled.md) H5.
 
@@ -564,7 +936,7 @@ sequenceDiagram
 
 ## H7. The health probe rejects hostnames and TLS URLs and needs an IP literal
 
-**Severity:** High. **Role:** Cross-role. **Kind:** Design. **When:** Latent in dev; blocks the documented TLS and multi-host setup (any `repl_node.url` that is not a bare `IP:port` or `http://IP:port`: a container or DNS name, or the `wss://` form scale.md designs for production). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Cross-role. **Kind:** Design. **When:** Latent in dev; blocks the documented TLS and multi-host setup (any `repl_node.url` that is not a bare `IP:port` or `http://IP:port`: a container or DNS name, or the `wss://` form scale.md designs for production). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — protocol](../scale.md#protocol) ("TLS (`rustls`) when a node is on another host"), [scale.md — failure detection](../scale.md#failure-detection) (probe: `GET /health` plus one row), [scale.md — placement](../scale.md#placement) ("Production zone is the host"). Code: `probe`, `node_ready` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); consumers `Inner::probe_urls`, `cursor`, `cursor_answered`, `oldest_commit`, `refill_trimmed`, and `probe_node` in [monitor.rs](../../../../crates/surrealastic/src/monitor.rs). Related: `tls_config` and `dial` in [link.rs](../../../../crates/surrealastic/src/link.rs); the `REPL_TLS_CA` comment in [config.rs](../../../../crates/surrealastic/src/config.rs).
 
@@ -593,7 +965,7 @@ sequenceDiagram
 
 ## H8. A job larger than one entry strands its committed chunks off every shard
 
-**Severity:** High. **Role:** Architect. **When:** Live (a job over `REPL_ENTRY_DOCS` items or `REPL_ENTRY_BYTES` whose later chunk fails — above all a repeating error such as `key collision`). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Architect. **When:** Live (a job over `REPL_ENTRY_DOCS` items or `REPL_ENTRY_BYTES` whose later chunk fails — above all a repeating error such as `key collision`). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — write path](../scale.md#write-path) step 1 ("One entry on the commit set … the `_layout_item` upserts and deletes"; "Not acked (or `key collision`): the call fails, and nothing is sent to a shard"). Code: `Layout::write`, `commit_chunks`, `rebuild_queue` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Body::split_bytes` in [body.rs](../../../../crates/surrealastic/src/body.rs); `project` in [project.rs](../../../../crates/venus-graph/src/project.rs) and `run_job` (`mark_failed` on `repeats`) in [jobs.rs](../../../../crates/venus-graph/src/jobs.rs).
 
@@ -629,35 +1001,56 @@ flowchart LR
 
 ---
 
-## H9. `serve` never reclaims a writer lease and opens layouts before the router and monitor
+## H9. `serve` never reclaims a writer lease, opens layouts before the router and monitor, and one wiki's quorum wait blocks everything
 
-**Severity:** High. **Role:** Architect. **When:** Live (two `serve` processes, or any writer that receives a real `fenced` reply or `StoredFence`). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Architect. **Kind:** Availability. **When:** Live (two `serve` processes, or any writer that receives a real `fenced` reply or `StoredFence`; a start or restart while a majority of a wiki's graph nodes is `down`). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** [README — Running `venus-graph serve`](./README.md#running-venus-graph-serve): "The others take a writer lease or `monitor` over within one lease (10 s) after a process stops" and "stands by for … any writer lease that expires". Code: `serve` and `main` in [project.rs](../../../../crates/venus-graph/src/project.rs) / [main.rs](../../../../crates/venus-graph/src/main.rs); `Writer::write` bails "writer stopped" forever once `stopped` is set; `Monitor::run` is the only role that retries its lease.
+**Where:** [README — Running `venus-graph serve`](./README.md#running-venus-graph-serve): "The others take a writer lease or `monitor` over within one lease (10 s) after a process stops" and "stands by for … any writer lease that expires". [scale.md — writer takeover](../scale.md#writer-takeover) step 2 ("fewer than that reachable: that set's writes wait"), [scale.md — failure detection](../scale.md#failure-detection) (Red: "writes wait, reads continue from any in-sync copy"). Code: `serve` in [project.rs](../../../../crates/venus-graph/src/project.rs) and `main` in [main.rs](../../../../crates/venus-graph/src/main.rs); `Writer::write` (bails "writer stopped" forever once `stopped` is set); `Monitor::run` (the only role that retries its lease); `Writer::fence_read_set`, `Writer::load_set` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `Layout::open` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
 
-**Affects.** Write availability per wiki after failover; `graph_jobs` consumption; reads and monitoring for every workspace during start-up.
+**Affects.** Write availability per wiki after failover; `graph_jobs` consumption; reads and monitoring for every workspace during start-up and during a graph quorum outage.
 
 **Flow.**
 
 1. Process B starts while A holds `writer:{ws}`: `open_writer_with` returns `None`; `main` skips that slot every second. A dies. Nobody ever claims: `graph_jobs` rows accumulate until an operator restarts a process.
-2. Variant: A is fenced. Its `Layout` stays alive with `stopped = true`; every job fails "writer stopped" and is released; nothing re-opens it (its background tasks keep running, see [M11](#m11-copy-state-writes-are-not-lease-guarded-and-a-fenced-layout-keeps-writing)).
-3. Start-up: `serve` opens layouts sequentially and starts the router and monitor only afterwards; `fence_read_set` loops without a deadline until `copies − ack + 1` copies answer. One workspace whose graph set has only a reachable minority (the step-13 "Quorum wait" case at start) blocks `Layout::open` forever, so this process routes no reads for any workspace and never takes `monitor`.
+2. Variant: A is fenced. Its `Layout` stays alive with `stopped = true`; every job fails "writer stopped" and is released; nothing re-opens it (its background tasks keep running, [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease)).
+3. Start-up order: `serve` loops over `workspaces`, calling `open_writer_with` → `Layout::open` → `Cluster::claim` → `Writer::load_set` → `Writer::fence_read_set` for each workspace one after another, **before** calling `Monitor::start` or `Router::start`.
+4. Two of three graph nodes are `down` and the third is up with an `in_sync` copy. `fence_read_set` loops without a deadline until `copies − ack + 1` copies answer: it only breaks early when `!any_answer`, and the surviving node *is* answering, so the claim never returns. One workspace whose graph set has only a reachable minority (the step-13 "Quorum wait" case at start) blocks `Layout::open` forever.
+5. `serve` hangs inside the first affected workspace's `Layout::open`: `Router::start` never runs, so **no reads** (neither graph reads from the surviving copy nor search reads) are served by this process; `Monitor::start` never runs, so if this process was the monitor candidate, node states stop updating cluster-wide; subsequent workspaces in `VENUS_GRAPH_WORKSPACES` never claim their leases, even on healthy graph nodes; and the process never takes `monitor`.
 
-**Fix.**
+```mermaid
+sequenceDiagram
+    participant S as venus-graph serve
+    participant L as Layout::open (ws 1)
+    participant G0 as :28730 (up)
+    participant G4 as :28734 (down)
+    participant G5 as :28735 (down)
+    S->>L: open_writer_with(ws 1)
+    loop every 20 ms forever
+        L->>G4: read_one → Gone
+        L->>G5: read_one → Gone
+        Note over L: confirmed = {G0} (1 < 2), any_answer = true
+    end
+    Note over S: Never reaches ws 2, Monitor::start, or Router::start
+```
 
-1. In `main`, for each `None` or stopped slot, drop the layout and re-run `open_writer_with` on a backoff of at least `renew`, one attempt per workspace at a time; expose `Layout::is_stopped`.
-2. `serve`: start `Monitor` and `Router` first, then open workspaces concurrently; a workspace without a quorum waits in the background with its lease renewed, exactly as its writes wait.
-3. **Test:** live: `serve(a)` then `serve(b)` for one workspace; drop A and expire the lease; assert within 15 s that `repl_lease.holder` is B and `project` on B's layout commits. Second test: with only one graph copy reachable, `serve` returns and `search` answers within one lease while the open is still waiting.
+**Fix.** Follows [D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true) and [D11](#d11-where-does-the-graph-quorum-wait-happen-on-restart), both taken.
 
-**Trade-offs.** One claim statement per workspace per backoff while the lease is held elsewhere, the same cost the monitor already pays.
+1. In `main`, for each `None` or stopped slot, drop the layout and re-run `open_writer_with` on a backoff of at least `renew`, one attempt per workspace at a time; expose `Layout::is_stopped` ([D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true)).
+2. `serve`: start `Monitor` and `Router` first, then open workspaces concurrently, so one blocked wiki cannot starve others; a workspace without a quorum waits in the background with its lease renewed, exactly as its writes wait ([D11](#d11-where-does-the-graph-quorum-wait-happen-on-restart)).
+3. In `Writer::load_set` / `fence_read_set`, when `ack > 1` and a majority does not answer within `config.down`, allow the claim to finish with the set marked `quorum_pending` (no head chosen yet; writes gate on completing the majority read and fence before issuing an lsn) rather than blocking `Layout::open` forever. The `graph_copies.rs` `quorum_wait` test then asserts that the first *write* waits while reads succeed, instead of asserting that `open_writer_with` hangs.
+4. **Test:** live: `serve(a)` then `serve(b)` for one workspace; drop A and expire the lease; assert within 15 s that `repl_lease.holder` is B and `project` on B's layout commits. Second: with only one graph copy reachable, `serve` returns and `search` answers within one lease while the open is still waiting.
 
-**Source:** [scale-audit-v2](./scale-audit-v2.md) H2.
+**Trade-offs.** One claim statement per workspace per backoff while the lease is held elsewhere, the same cost the monitor already pays. Starting the monitor and router first has zero downside; gating writes instead of `Layout::open` also lets shards, probes, and placement run for that wiki while the graph quorum is out. If only the start-up order is changed, that wiki's shard probes, queue pump, and placement stay dormant until 2 graph nodes answer.
+
+**Decisions:** [D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true) (what `Layout` and `serve` do once `writer.is_stopped()` is true) taken, [D11](#d11-where-does-the-graph-quorum-wait-happen-on-restart) taken (where the quorum wait lives).
+
+**Merges:** scale-audit-v2 H2; graph-copies-review H2.
 
 ---
 
 ## H10. One gated socket per node serialises every wiki's writes and reads
 
-**Severity:** High. **Role:** Performance. **When:** Live (the serialisation, the throughput bound, and cross-wiki interference from the first day; the timeout consequences need a busy or paused node — E12). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Performance. **When:** Live (the serialisation, the throughput bound, and cross-wiki interference from the first day; the timeout consequences need a busy or paused node — E12). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — protocol](../scale.md#protocol) ("One connection per node per process, requests multiplexed"), [scale.md — roles](../scale.md#roles) ("Write throughput grows with wikis"), [scale.md — failure detection](../scale.md#failure-detection) (timeouts everywhere else). Code: `Conn { gate: Mutex<()> }` and every query function in [link.rs](../../../../crates/surrealastic/src/link.rs) (`apply`, `ensure`, `run_body`, `log_fences`, `query_json`, `query_json_last`, `exec`, `raw`), `Cluster::conn` in [cluster.rs](../../../../crates/surrealastic/src/cluster.rs), `Router::spawn_query`, `read_set`, `stop_read`, `drop_node` in [router.rs](../../../../crates/surrealastic/src/router.rs), `read_commits`, `ItemPages::next`, `build_copy` in [layout.rs](../../../../crates/surrealastic/src/layout.rs), `LaneCopy::send`, `rederive_head`, `common_against` in [writer.rs](../../../../crates/surrealastic/src/writer.rs). The count-bounded batch is [H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection) and the dial timeout and single-flight are [L8](#l8-dials-have-no-timeout-single-flight-or-negative-cache-a-black-holed-node-costs-8-s-per-queued-entry-and-a-paused-copy-hangs-the-job-runner); this issue is the socket itself.
 
@@ -690,7 +1083,7 @@ flowchart LR
 
 ## H11. Retention scans and trims under a 400 ms cap inline on the write path, so a trim of more than a few thousand rows never lands
 
-**Severity:** High. **Role:** Cross-role. **When:** Live once a trim range covers more than a few thousand `_repl_log` rows (the first retention run after a restart, which deletes everything every copy has applied; the first run after a copy catches up from an outage; or a set past ~5 000 entries between runs). Latent for the age cut and the row verify on a long log. **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Cross-role. **When:** Live once a trim range covers more than a few thousand `_repl_log` rows (the first retention run after a restart, which deletes everything every copy has applied; the first run after a copy catches up from an outage; or a set past ~5 000 entries between runs). Latent for the age cut and the row verify on a long log. **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — the log](../scale.md#the-log) ("`WHERE lsn > $x` on a field scans the table … Both are refused"), [scale.md — log retention](../scale.md#log-retention), [Retention](./recover.md#9-retention). Code: `Mover::retain` (`DELETE _repl_log:..=` and `DELETE _layout_commit:..=`), `aged_through`, `Mover::note_written`, `Mover::finish`, `Mover::verify_rows` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `Cluster::maint_raw` / `maint_json` (every statement under `timeout(PROBE_DIAL /* 400 ms */)`) in [cluster.rs](../../../../crates/surrealastic/src/cluster.rs); `layout::ensure_one` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Writer::load_set` (`trimmed: 0` on every claim).
 
@@ -718,35 +1111,37 @@ flowchart LR
 
 ---
 
-## H12. Whole-log reads on the claim and rebuild paths
+## H12. Whole-log reads on the claim and rebuild paths: `report_lost`, `log_fences(1..=tip)`, and `divergence_point`
 
-**Severity:** High. **Role:** Cross-role. **When:** Latent (a graph log past roughly 64 MiB, or past ~10⁵ entries for the timeout path; the graph log is never trimmed in `serve` before step 14). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Cross-role. **Kind:** Scale. **When:** Live on any graph with a non-trivial history (graph logs are untrimmed before step 14); Latent for the cap and timeout consequences (a graph log past roughly 64 MiB, or past ~10⁵ entries for the 8 s timeout). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** [Divergence](../scale.md#divergence) and [Detect](./divergence.md#2-detect) ("rows retention already deleted do not matter", found "walking down from that tip"). Code: `report_lost` (`SELECT * FROM _repl_log;`), `Writer::fences_through` (`log_fences(…, 1, tip)`) with callers `tail_of`, `prefix_of`, `common_against` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `link::log_fences` in [link.rs](../../../../crates/surrealastic/src/link.rs).
+**Where:** [scale.md — the log](../scale.md#the-log) ("range of ids is a key-range read in `lsn` order"), [scale.md — snapshot](../scale.md#snapshot) step 2, [scale.md — divergence](../scale.md#divergence) and [Detect](./divergence.md#2-detect) ("rows retention already deleted do not matter", found "walking down from that tip"), [scale.md — writer takeover](../scale.md#writer-takeover) step 4. Code: `report_lost` (`SELECT * FROM _repl_log;`), `Writer::fences_through` (`log_fences(…, 1, tip)`) with callers `tail_of`, `prefix_of`, `common_against`, `Mover::divergence_point`, `LaneCopy::snapshot` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `link::log_fences`, `link::dial` in [link.rs](../../../../crates/surrealastic/src/link.rs).
 
 **Affects.** Every claim of a non-shard set (`Layout::open`, every takeover), every divergent commit-set rebuild, `lost` and `GraphOwner::requeue`.
 
 **Flow.**
 
-1. A graph copy is `failed` as divergent; `rebuild` → `LaneCopy::snapshot` → `report_lost` reads the copy's entire log, bodies included, into memory, then keeps only `entry.tag` for `lsn > common`.
-2. Past the SDK's 64 MiB message cap the read resets the connection (then [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes) names it a refusal); below it the reply is rendered, cloned and parsed (4–5× the log in memory). The snapshot fails before the export; the copy stays `failed`; a write short of `ack` waits in `settle_short` forever; `lost` is never called.
-3. At a claim, `elect_reference` → `tail_of` reads both copies' logs from lsn 1 (six whole-log reads for three copies) while `common_point` needs only `lag + 1` rows; when the read fails, `Tail::Unreadable` is treated as `Tail::Agree`, so a longer divergent tip passes as "only behind" until its next write answers `divergent`.
+1. A graph copy diverges at lsn `N` with `common = N − 1`. `LaneCopy::snapshot` acquires the copy's build lock (`copy_build`) and a node build slot (`build_slot`), exports the reference, and calls `report_lost`, which executes `SELECT * FROM _repl_log;`: every row and every `body` from lsn 1 through `N`, loaded into SurrealDB's response and deserialized in `entries_from_log`, only to keep `entry.lsn > common` and discard every field except `tag`.
+2. Past the SDK's 64 MiB inbound message cap the read resets the connection (then [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes) names it a refusal); below the cap, once the log exceeds what SurrealDB can serialize and send inside the 8 s `query_timeout`, `report_lost` errors. Either way the snapshot aborts, drops the export dump, releases the build slot, and leaves the copy `failed`, and every retry hits the same limit: a divergent copy of a large graph can never be rebuilt, a write short of `ack` waits in `settle_short` forever, and its lost jobs are never reported.
+3. At a claim, `elect_reference` calls `tail_of` for `(candidate, other)` against each other copy in `read` (up to 2 pairs = 4 calls to `fences_through`); each runs `SELECT id, fence FROM _repl_log:1..={tip};` in a single unbounded query — six whole-log reads for three copies — while `common_point` needs only `lag + 1` rows and almost always returns after checking 1. With 500 000 untrimmed entries each call transfers hundreds of thousands of rows over WebSocket and builds a full `BTreeMap<i64, i64>`.
+4. When the read fails, `tail_of` returns `Tail::Unreadable`, and `elect_reference` treats `Tail::Unreadable` identically to `Tail::Agree`: a longer divergent tip passes as "only behind" until its next write answers `divergent`.
+5. `divergence_point` issues 2 queries **per lsn** in a loop up to 10 000 iterations: 20 000 round trips in the worst case.
 
 **Fix.**
 
-1. `report_lost`: `SELECT tag FROM _repl_log:{common + 1}..=` in `REPL_CATCHUP_BATCH` pages; fail the snapshot if a page cannot be read.
-2. `tail_of` / `prefix_of` / `common_against`: page downward from the tip (`_repl_log:{tip − 500}..={tip}`) and stop at the first shared fence; treat only a confirmed read as `Agree`.
+1. `report_lost`: `SELECT id, tag FROM _repl_log:{common + 1}..=` in `REPL_CATCHUP_BATCH` pages, parsed as `(lsn, tag)` directly without deserializing `body` through `entries_from_log`; fail the snapshot if a page cannot be read (what `lost` then receives is [M22](#m22-lost-cannot-re-run-the-lost-docs-in-production); D16 taken). Bounded O(tail) I/O instead of O(history).
+2. `tail_of` / `prefix_of` / `common_against` / `divergence_point`: check the single tip row `_repl_log:{tip}` on both copies first (under the guard's `prev_fence` chain, matching `(tip, fence)` guarantees matching prefixes below `tip`); only on a mismatch page downward from the tip (`_repl_log:{tip − 500}..={tip}`) and stop at the first shared fence. Treat only a confirmed read as `Agree`.
 3. **Test:** live on `graph`: 2 000 entries of 10 KB on a scratch commit set, one entry on B only under the old fence, take over on A with the snapshot held at `Export`; assert `lost` is called once with exactly that tag and the rebuild finishes under 2 s. Second: 20 000 small entries, B misses the last; time `cluster.claim` under 300 ms.
 
-**Trade-offs.** More round trips when two logs share nothing (rare); bounded by `REPL_LOG_RETAIN`.
+**Trade-offs.** More round trips when two logs share nothing (rare); bounded by `REPL_LOG_RETAIN`. Two 1-row reads on the fast path instead of two whole-table range reads; bounded memory and latency on large histories, and the silent `Unreadable → Agree` failure mode is removed.
 
-**Source:** [scale-audit-v2](./scale-audit-v2.md) H4.
+**Merges:** scale-audit-v2 H4; graph-copies-review H1 and M1.
 
 ---
 
 ## H13. Catch-up reads a whole batch of bodies by count through the live socket, and a slice over 64 MiB resets the connection
 
-**Severity:** High. **Role:** Security. **Kind:** Performance / OOM. **When:** Live (the gate hold and the memory copies on any catch-up); Latent (a slice over 64 MiB: 500 entries averaging more than ~128 KiB, or any large backlog of big docs). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Security. **Kind:** Performance / OOM. **When:** Live (the gate hold and the memory copies on any catch-up); Latent (a slice over 64 MiB: 500 entries averaging more than ~128 KiB, or any large backlog of big docs). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — catch-up](../scale.md#catch-up) ("at most `REPL_CATCHUP_BATCH` (500) entries per range read"), [scale.md — protocol](../scale.md#protocol) ("one connection per node per process, requests multiplexed"). Code: `LaneCopy::catch_up` (`SELECT * FROM _repl_log:{from}..={end}` with `end = from + 500`), `report_lost`, `log_fences`, `read_commits`, and `entries_from_log` in [writer.rs](../../../../crates/surrealastic/src/writer.rs) and [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Conn`, `query_json`, and `dial` (`SdConfig::new()` with the SDK's default `max_message_size` of 64 MiB) in [link.rs](../../../../crates/surrealastic/src/link.rs).
 
@@ -759,7 +1154,7 @@ flowchart LR
 3. Each retry also drops the source node's shared socket, failing live sends to every copy on that node.
 4. Below the cap the batch is still materialised several times before the first entry is sent: the SDK `Value`, a clone of it for `from_value`, the `serde_json::Value`, the `rows.clone()` in `entries_from_log`, the parsed `Body` per entry, and the `logged()` JSON bound again on each send ([L12](#l12-query_json-makes-three-copies-of-every-result-set-items-are-cloned-about-eight-times-before-the-first-send)).
 5. Meanwhile `Conn.gate` (one mutex per node) is held for the whole read: live entries to every other set on that node wait behind it, time out after 8 s, and their copies go `lagging`, which starts more catch-ups ([H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads)).
-6. `report_lost` (whole log with bodies) and `log_fences(1..=tip)` (whole log) sit on the same gate; both are [H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths).
+6. `report_lost` (whole log with bodies) and `log_fences(1..=tip)` (whole log) sit on the same gate; both are [H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point).
 
 **Fix.**
 
@@ -777,7 +1172,7 @@ flowchart LR
 
 ## H14. The graph set stores every item body four times per commit, and neither `_repl_log` nor `_layout_commit` is ever trimmed
 
-**Severity:** High. **Role:** Architect. **Kind:** Scale. **When:** Live (every commit); Latent (weeks of `serve` on a 1 GB node cap). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Architect. **Kind:** Scale. **When:** Live (every commit); Latent (weeks of `serve` on a 1 GB node cap). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — item table](../scale.md#item-table), [scale.md — log retention](../scale.md#log-retention) ("`_layout_commit` is the shards' queue, so it has its own floor … bounded by the same limits"; "A graph commit set is not trimmed before step 14"), [Retention](./recover.md#9-retention) (`serve` "does not trim graph commit sets"). Code: `push_item`, `push_manifest`, `Layout::write` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Mover::retain` (`if set.commit && set.row.pool == "graph" && !trim_graph { return Ok(()) }` runs before the `commit_through` computation) and `Mover::alert_log_size` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
 
@@ -802,17 +1197,17 @@ flowchart LR
     Q -.->|D9: floor = lowest shard cursor, limits| D[(DELETE range)]
 ```
 
-**Fix.**
+**Fix.** Fix 2 follows [D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14), taken; fix 3 is D7, open.
 
 1. Measure bytes, not entries: `REPL_LOG_ALERT_BYTES` on the writer, checked from `_repl_log` row sizes at retention time (one aggregate on the maintenance connection), and count `_layout_commit` in the alert; alert on bytes or entries, whichever comes first.
-2. Split `retain`'s early return: run the `commit_through` / `layout_commit_through` computation and the `DELETE _layout_commit:..=` for graph sets, keep `_repl_log` whole until step 14 ([D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14)). Safe because a shard behind the oldest `_layout_commit` is refilled from `_layout_item` by design, and a point-in-time restore replays `_repl_log`, not the queue.
+2. Split `retain`'s early return: run the `commit_through` / `layout_commit_through` computation and the `DELETE _layout_commit:..=` for graph sets, keep `_repl_log` whole until step 14 ([D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14) taken). Safe because a shard behind the oldest `_layout_commit` is refilled from `_layout_item` by design, and a point-in-time restore replays `_repl_log`, not the queue.
 3. Until step 14, write `_layout_commit` items without the `body` and let a refill or a replay take the body of each key from the `_repl_log` row of that commit (one read per commit, paged). If that is too slow, keep the body in `_layout_commit` and drop the `_layout_item` upsert's copy from the log by making `_layout_item` a projection of `_layout_commit` ([D7](#d7-store-each-item-body-once-on-the-commit-set)).
 4. Raise the graph node's share of the budget in the plan's capacity notes: the graph node holds graph rows plus four times the search projection's history, on the same 1 GB memory cap and 64 MB block cache as a search node.
 5. **Test:** live with `trim_graph = false`: 20 commits on a scratch commit set, `layout.retain()`, `_layout_commit:1..=19` gone on every graph copy and `_repl_log` untouched.
 
 **Trade-offs.** Fix 3 trades a read per commit on refill for 25 % less disk and log. Ranged deletes cost more round trips on a large backlog. None for the alert.
 
-**Decisions:** [D7](#d7-store-each-item-body-once-on-the-commit-set) (store each item body once on the commit set), [D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14) (trim the commit queue on graph sets before step 14).
+**Decisions:** [D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14) taken; [D7](#d7-store-each-item-body-once-on-the-commit-set) open (deferred to step 14, since D9 bounds the queue).
 
 **Merges:** scale-audit H4 (with its decision D1); scale-audit-v2 M1.
 
@@ -820,7 +1215,7 @@ flowchart LR
 
 ## H15. Commit chunking is quadratic in items and statements: past 256 items about 16 ms per item
 
-**Severity:** High. **Role:** Performance. **When:** Live (seconds of CPU on a job of a few hundred real documents); Latent for the cliff (any job over `REPL_ENTRY_DOCS` 256 items or over 4 MiB — every real bulk job once the extraction board lands; the 300-doc fixture is the largest tested). **Status:** Open. [Back to summary](#issues)
+**Severity:** High. **Role:** Performance. **When:** Live (seconds of CPU on a job of a few hundred real documents); Latent for the cliff (any job over `REPL_ENTRY_DOCS` 256 items or over 4 MiB — every real bulk job once the extraction board lands; the 300-doc fixture is the largest tested). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — write path](../scale.md#write-path) ("A shard that has items gets one entry per pack, at most `REPL_ENTRY_DOCS` … or `REPL_ENTRY_BYTES`"). Code: `commit_chunks`, `chunk_fits`, `finish_chunk`, `push_manifest`, `push_item` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Body::split_bytes`, `extract_statement`, `contains_param`, `byte_len` in [body.rs](../../../../crates/surrealastic/src/body.rs).
 
@@ -846,9 +1241,150 @@ flowchart LR
 
 ---
 
+## H16. `NOTIFY repl_map` storms Postgres: every position write and 0-row update notifies, `place_all` runs per notice and stalls on serial drops
+
+**Severity:** High. **Role:** Performance. **Kind:** Load. **When:** Live (any busy writer with the default `REPL_SWEEP_MS`; amplified with multiple workspaces and shards; the stall needs a removed node that is paused or unreachable). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [scale.md — write path](../scale.md#write-path) ("Postgres is written only when a copy changes state"). Code: `Writer::sweep_positions_except` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `store::set_copy_state`, `set_copy_position`, `add_joining_copy`, `remove_copy_row` and the statement-level triggers in [store.rs](../../../../crates/surrealastic/src/store.rs); `run_map_watch` in [cluster.rs](../../../../crates/surrealastic/src/cluster.rs); `spawn_reload`, `refresh`, `load_map` in [router.rs](../../../../crates/surrealastic/src/router.rs); `apply_nodes`, `place_all`, `place_set`, `watch_nodes` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `homes` / `ranking` in [place.rs](../../../../crates/surrealastic/src/place.rs).
+
+**Affects.** Postgres, every process's router, and every layout in the process, on a busy cluster; placement latency when a node fails.
+
+**Flow.**
+
+1. The `repl_map` triggers on `repl_node`, `repl_set`, `repl_copy`, and `layout_db` are `AFTER … FOR EACH STATEMENT` with no row filter, so a statement that changes no rows notifies too: `set_copy_state` filters `state <> $3` and still notifies when the state is unchanged. Every `REPL_SWEEP_MS` the position sweep stores each moved copy's position with `set_copy_position`, and each of those writes notifies, although `applied_lsn` is a cache.
+2. `run_map_watch` wakes on every notice (even a copy-state change on an unrelated wiki), runs `load_node_ages`, and broadcasts a new `NodeSnap` to every `Layout` in the process. The router runs `load_map`: three queries over the whole `repl_set`, `repl_copy`, and `layout_db`, then rebuilds the map.
+3. `watch_nodes` calls `apply_nodes`, which calls `self.place_kick.notify_one()` unconditionally, even when zero `repl_node` rows changed state. `apply_nodes` also kicks placement on every node snapshot: every second while any node is down.
+4. For every set of every workspace, `place_all` runs `place_set` serially: 3 Postgres queries per set (`load_set`, `pool_nodes`, `load_copies`) — `3 × sets × workspaces` queries on every single notice. A 64-shard layout at a few writes per second moves about 130 copies per sweep: 130 notices per 30 s per layout, each costing a full serial pass, for a map that did not change in any way these readers use.
+5. Feedback amplification: any `add_joining_copy` or `remove_copy_row` inside `place_set` triggers another `NOTIFY repl_map`, causing another full sweep across all layouts.
+6. When a copy is removed, `place_set` awaits `remove_database` and `built_databases` inline (`cluster.conn` has an 8 s query timeout and no short `PROBE_DIAL` bound). If the removed node is paused or unreachable (for example `remove_node` on a dead host whose TCP packets drop), `place_all` stalls for 16+ seconds per removed copy before processing the next set or reacting to another node failure.
+7. Inside `place_set`, `place::homes(set_id, copies, &members)` calls `ranking(set_id, &members)` (hashing every member with xxh3, allocating, and sorting), and then every `replaced(home)` calls `place::ranking` again inside the loop: the entire member list is re-hashed and re-sorted once per replaced home, on this post-notice loop.
+8. The notices share the default `PgPool` (sqlx default 10 connections) with `renew_lease`; a burst can hold every connection, and a renew that waits past the 10 s lease stops the writer.
+
+`Notify` merges kicks, so passes do not queue up without limit; each burst still costs one full serial pass over every set of every layout.
+
+**Fix.**
+
+1. Make the `repl_*` triggers row-level with `WHEN (OLD.state IS DISTINCT FROM NEW.state OR OLD.database IS DISTINCT FROM NEW.database OR OLD.reason IS DISTINCT FROM NEW.reason)` (analogous conditions on the other tables), so position writes and 0-row updates never notify.
+2. In `apply_nodes`, only kick `place` when a node's state or membership actually changed, or when `repl_set` / `repl_copy` changed for this layout's sets (pass the `NOTIFY` table payload, or compare `NodeSnap` rows before kicking).
+3. In `place_all`, load `pool_nodes` once per pool instead of once per set; cache the last `(set.copies, set.ack, pool_nodes digest)` and skip `place_set` when nothing changed and no copy is `joining` or unwanted. Compute `ranking` once per set in `place_set` and derive `homes` and the replacements from the same ranked slice.
+4. Debounce in `run_map_watch` (drain for 200 ms, read once); let `refresh` skip when the snapshot fingerprint (`store::copy_fingerprint`) is unchanged.
+5. Spawn best-effort `remove_database` / `built_databases` cleanup in a bounded background task (with a short dial timeout like `PROBE_DIAL`, under the copy build lock, [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease)) so a dead or paused node never stalls placement for other sets.
+6. Size the pool (`PgPoolOptions`: `acquire_timeout` under a third of the lease, enough connections for a reload burst) or give leases their own small pool. Batch the sweep's writes into one `UPDATE … FROM unnest(...)` per set.
+7. **Test:** monitor harness with `sweep = 1 s`: write 20 entries, sleep 3 s, assert `cluster.node_loads()` stays under 10 (today it grows by at least the moved copies per sweep). Live: with one removed node paused, a `place_all` pass over several sets finishes within a probe interval and the later sets are still processed.
+
+**Trade-offs.** Row-level triggers fire per changed row (state changes are rare); the debounce adds up to 200 ms to map propagation, inside the 30 s tolerance. Background cleanup means a removed node's database may take a moment longer to disappear on disk; tests that inspect databases immediately after removal already poll via `wait_for`, or only check `repl_copy`.
+
+**Merges:** scale-audit-skilled M6; scale-audit-v2 L7 (the trigger and placement bullets); third-node-issues H1 and L5.
+
+---
+
+## H17. Draining below `copies` zones silently shrinks redundancy
+
+**Severity:** High. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [plan.md step 12](./plan.md#12-step-third-node) ("Do not: Remove a copy before its successor is `in_sync`"), [scale.md — replacement and join](../scale.md#replacement-and-join). Code: `Layout::place_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs) and `homes` / `ranking` in [place.rs](../../../../crates/surrealastic/src/place.rs).
+
+**Flow.**
+
+1. Suppose a 3-node search cluster (`copies = 2`) has two nodes drained at once, or a 3-node graph cluster (`copies = 3`, `ack = 2`) has one node drained with no 4th graph node present.
+2. `homes(set_id, set.copies, &members)` excludes `draining` and `removed` nodes. With only `k < set.copies` eligible zones left, `homes` returns only `k` nodes (e.g., 1 search node, or 2 graph nodes).
+3. `wanted` has length `k < set.copies`. `place_set` checks:
+   `let ready = wanted.iter().filter(|node| !replaced(node)).all(|node| copies.iter().any(|c| &c.node_id == node && c.state == "in_sync"));`
+4. Because the remaining `k` nodes already hold `in_sync` copies, `ready` evaluates to `true` even though no successor was created for the draining copy.
+5. `place_set` deletes the draining copy row and drops its database. The set now has fewer than `copies` copies permanently (health stays yellow, or on a 2-of-3 graph set draining two nodes drops it to 1 copy and stops all graph writes).
+
+**Fix.** Follows [D12](#d12-should-draining-remove-a-copy-when-no-spare-zone-exists-to-preserve-setcopies), taken.
+
+1. Before removing an unwanted copy of a `draining` node (or any unwanted copy that is still `in_sync`), require that `wanted` contains at least `set.copies` non-replaced `in_sync` copies (i.e. a real successor exists and is `in_sync`), not merely that all elements of a shrunk `wanted` list are `in_sync`.
+2. Log a clear warning when a `draining` node cannot shed a set because too few zones remain to preserve `set.copies`; an operator who intentionally wants to force the node out anyway uses `remove_node`.
+
+**Decision:** [D12](#d12-should-draining-remove-a-copy-when-no-spare-zone-exists-to-preserve-setcopies) taken.
+
+**Trade-offs.** See [D12](#d12-should-draining-remove-a-copy-when-no-spare-zone-exists-to-preserve-setcopies). A drain with no spare zone stalls cleanly (preserving redundancy and alerting the operator) instead of silently deleting the copy.
+
+**Source:** [third-node-issues](./third-node-issues.md) H2.
+
+---
+
+## H18. New and replacement copies join by full log replay instead of snapshot, and `ack` rises before they finish
+
+**Severity:** High. **Role:** Architect. **Kind:** Scale. **When:** Live (any set whose log has not been trimmed past lsn 1: every join and delayed replacement on an active wiki, all graph sets before step 14, search sets with `REPL_LOG_RETAIN = 1M`; a live 1-to-3 graph scale-up). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [plan.md step 12](./plan.md#12-step-third-node) ("a `joining` copy is filled by snapshot from an in-sync copy plus catch-up"), [plan.md step 13](./plan.md#13-step-graph-copies) ("The new copies join by snapshot from :28730 plus catch-up"), [scale.md — replacement and join](../scale.md#replacement-and-join), [README — running `venus-graph serve`](./README.md#running-venus-graph-serve) ("Raising it later is in place: the new copies join by snapshot"). Code: `Layout::place_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `LaneCopy::catch_up`, `Writer::refresh_policy`, `Writer::load_set` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `set_graph_copies` in [allocation.rs](../../../../crates/venus-graph/src/allocation.rs).
+
+**Affects.** Join and replacement time on active wikis; every graph write during a 1-to-3 scale-up.
+
+**Flow.**
+
+1. A wiki has run on 1 graph copy (`:28730`) with 100 000 commits (graph logs are not trimmed: `trim_graph = false`; search sets retain up to `REPL_LOG_RETAIN`, 1 000 000 entries / 24 h). A third search node joins, a replacement is placed after `REPL_REALLOCATE_DELAY_MS`, or an operator raises `GRAPH_COPIES=3` (`set_graph_copies`), which immediately updates `repl_set` to `copies = 3, ack = 2`.
+2. `place_set` inserts a `joining` row and calls `writer.start_catch_up(set_id, node)` with `rebuild: false`. On a scale-up it first calls `writer.refresh_policy(&set)`, raising the writer's live `ack` from 1 to 2 while only 1 copy is `in_sync`.
+3. `LaneCopy::catch_up` reads `applied = 0` on the new copy, runs `ensure` + schema, and reads `_repl_log:1..=500` on the source copy. A snapshot is triggered only when that range read returns empty (lsn 1 already trimmed), so unless the source has trimmed lsn 1 it never snapshots: it replays up to 1 000 000 historical transactions one by one over WebSocket, rebuilding superseded versions of every doc repeatedly, instead of one `/export` + `/import` of the current state.
+4. With `ack = 2` and one `in_sync` copy (plus 2 `catching` copies whose lanes are busy behind the replay), the next live write commits on node 0, enters `settle_short`, occupies its lsn, and blocks **all writes** to the wiki until at least one copy finishes replaying all 100 000 entries. If the writer restarts mid-join, `load_set` enters the fill loop and replays the joining copies sequentially inside the claim while `at_head < ack`.
+5. Separately, for delayed replacement: `replaced(home)` checks `node.state == "down" && node.age >= delay`, where `state_at` is when the monitor moved the node from `suspect` to `down` (`REPL_DOWN_MS` after the last good probe). The actual grace window before replacement starts is `REPL_DOWN_MS + REPL_REALLOCATE_DELAY_MS` (70 s at defaults, not 60 s), and a long pause past that window still triggers full replacements across every shard on the node, which are thrown away as soon as the node resumes.
+
+**Fix.** Follows [D14](#d14-when-does-ack-move-from-1-to-2-as-copies-join), taken, and [D13](#d13-how-should-a-joining-copy-at-applied_lsn--0-be-filled), open (scale.md says both things about when an empty copy snapshots; taking D13 amends two lines).
+
+1. In `LaneCopy::catch_up`, when `applied == 0` and `to > REPL_CATCHUP_BATCH` (or always for `joining` when `to > 0`), jump straight to `self.snapshot(...)` from an in-sync copy and replay only `L0 + 1..=to`. One change closes the step 12 and step 13 cases ([D13](#d13-how-should-a-joining-copy-at-applied_lsn--0-be-filled)); it respects `REPL_MAX_BUILDS_PER_NODE`.
+2. Do not raise `ack` to 2 until at least 2 copies are `in_sync`: raise `copies` first, then promote `ack` atomically once `place_set` observes `in_sync` copies `>= target ack` ([D14](#d14-when-does-ack-move-from-1-to-2-as-copies-join)).
+3. Document in [scale.md — replacement and join](../scale.md#replacement-and-join) that `REPL_REALLOCATE_DELAY_MS` runs after the node enters `down` (total time from the last good probe is `REPL_DOWN_MS + REPL_REALLOCATE_DELAY_MS`).
+4. Update [plan.md step 13](./plan.md#13-step-graph-copies) and the README if small sets still replay below the threshold.
+5. **Test:** live: a scratch set with more than `REPL_CATCHUP_BATCH` entries, then a `joining` copy: assert one export/import (`cluster.exports()` is 1) and a catch-up that starts at `L0 + 1`, finishing in a fraction of the replay time. Scale-up: `set_graph_copies(ws, 3)` on a writing wiki; assert writes never wait and `repl_set.ack` becomes 2 only when two copies are `in_sync`.
+
+**Trade-offs.** Exporting + importing a snapshot takes a build slot (`REPL_MAX_BUILDS_PER_NODE`) and briefly doubles disk on the target node, which is already budgeted by the design. Replaying below a small threshold avoids HTTP export overhead for tiny or fresh wikis. During the join window durability remains 1-of-1 (same as before the scale-up started); the moment a second copy reaches `in_sync`, `ack = 2` engages without operator intervention.
+
+**Decisions:** [D14](#d14-when-does-ack-move-from-1-to-2-as-copies-join) taken; [D13](#d13-how-should-a-joining-copy-at-applied_lsn--0-be-filled) open.
+
+**Merges:** third-node-issues H4; graph-copies-review H4.
+
+---
+
+## H19. A `divergent` reply before ack rebuilds inline on the write path
+
+**Severity:** High. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [scale.md — write path](../scale.md#write-path) ("the ack waits for the `ack`-th fastest copy, not the slowest"). Code: `Writer::write`, `Mover::settle_short`, and `Mover::note_out` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
+
+**Flow.**
+
+1. Three graph copies (`ack` 2): nodes 0 and 4 are healthy and at the head; node 5 holds a divergent tip from an earlier takeover.
+2. `Writer::write` sends entry `n` to all three copies and polls `replies` in a loop.
+3. Node 5 replies `divergent` first (fast — a guard `THROW` does no data write or fsync, while nodes 0 and 4 are committing).
+4. The `Reply::Out` arm calls `self.mover.note_out(set_id, &node, entry.lsn).await` **inline inside the reply loop**.
+5. `note_out` runs `common_against`, marks node 5 `failed`, and awaits `self.rebuild(set_id, node).await` — a full HTTP `/export`, `/import`, database switch, and catch-up tail.
+6. The replies from nodes 0 and 4 sit unpolled in `replies` for the entire duration of the snapshot (seconds to minutes on a real graph). The write stalls even though `ack` (2 of 3) was already satisfied milliseconds after send.
+7. The same inline `self.note_out(...).await` sits in `Mover::settle_short`.
+
+```mermaid
+sequenceDiagram
+    participant W as Writer::write
+    participant G0 as :28730 (commits in 5 ms)
+    participant G4 as :28734 (commits in 5 ms)
+    participant G5 as :28735 (divergent)
+    W->>G0: entry n
+    W->>G4: entry n
+    W->>G5: entry n
+    G5-->>W: divergent (1 ms)
+    Note over W: calls note_out → rebuild().await inline!
+    G0-->>W: ok (5 ms, queued unpolled)
+    G4-->>W: ok (5 ms, queued unpolled)
+    W->>G5: export + import + switch (minutes)
+    Note over W: finally polls G0, G4 and returns Ok(n)
+```
+
+**Fix.**
+
+1. In `Mover::note_out`, mark the copy `failed` (with `common` for non-shards) and dispatch the rebuild/refill via `spawn_repair(self.clone(), set_id.to_string(), node.to_string(), kind)` instead of awaiting it inline.
+2. Compute `common_against` inside the spawned repair task (before `rebuild`), so even the log reads for `common` do not sit on the write's critical path.
+
+**Trade-offs.** None on correctness: the copy is already marked `failed` before `note_out` returns, so no subsequent write targets it and readers stop using it after `NOTIFY repl_map`. The write returns as soon as the 2 healthy copies commit.
+
+**Source:** [graph-copies-review](./graph-copies-review.md) H3.
+
+---
+
 ## M1. Degenerate map rows: `ack = 0` acks a write with nothing committed, `shard_count = 0` panics
 
-**Severity:** Medium. **Role:** Security. **When:** Latent (operator SQL, a restored backup, `upsert_set` misuse, or the public `Cluster::upsert_set` / `upsert_layout`; Venus's own writers always write `ack ≥ 1`). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Security. **When:** Latent (operator SQL, a restored backup, `upsert_set` misuse, or the public `Cluster::upsert_set` / `upsert_layout`; Venus's own writers always write `ack ≥ 1`). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — Postgres tables](../scale.md#postgres-tables) (`copies`, `ack`, `shard_count` have no stated bounds). Code: the DDL in [store.rs](../../../../crates/surrealastic/src/store.rs) (no `CHECK` constraints), `Writer::write` (`committed.len() >= ack as usize` with `ack = set.row.ack`), `Writer::refresh_policy` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `store::load_set`, `upsert_set`, `upsert_layout` in [store.rs](../../../../crates/surrealastic/src/store.rs); `read_set_need`, `shard_for` (`key.rem_euclid(shard_count as i64)`), `Layout::open`, `Layout::read`, `fan_out`, `place_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
 
@@ -858,7 +1394,7 @@ flowchart LR
 
 1. `load_set` reads `ack: i32` with no range check and the DDL has no `CHECK` on `ack`, `copies`, or `shard_count`.
 2. `ack = 0`: `committed.len() >= 0` after the first reply of any kind → `write` returns `Ok(1)` with no copy committed, `_repl:state` at 0, no log row, and the only copy `refused` (E8a); the job is marked done; the next write gaps on every copy. With `ack < 0` the cast wraps to a huge `usize` and every write waits forever (every lsn stays `occupied`).
-3. `ack > copies`: the claim waits for a quorum that cannot answer ([H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor)).
+3. `ack > copies`: the claim waits for a quorum that cannot answer ([H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)).
 4. `shard_count = 0` or `shard_count_next = Some(0)`: `shard_for` panics "remainder with a divisor of zero" (E8b) in `fan_out` after the commit landed, in every `Layout::open`, and in every keyed router read, where the `JoinSet` swallows the panic as an empty result.
 5. `copies = 0`: `place_set` removes every copy but the last and drops their databases.
 
@@ -876,7 +1412,7 @@ flowchart LR
 
 ## M2. Operator strings reach SurrealQL as identifiers and HTTP as headers, and `LIKE` patterns as wildcards
 
-**Severity:** Medium. **Kind:** Security / hardening. **When:** Latent (operator-controlled input — a mistake rather than an attack; a `⟩` or CR/LF in a map name). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Security / hardening. **When:** Latent (operator-controlled input — a mistake rather than an attack; a `⟩` or CR/LF in a map name). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — Postgres tables](../scale.md#postgres-tables) (`namespace`, `database`, `node_id` text). Code: `guard::quote_ident` in [guard.rs](../../../../crates/surrealastic/src/guard.rs); `link::ensure` / `raw` / `query_json` / `script` in [link.rs](../../../../crates/surrealastic/src/link.rs); `http::Request::new` in [http.rs](../../../../crates/surrealastic/src/http.rs) (`surreal-ns: {namespace}\r\nsurreal-db: {database}` with the root Basic auth); `shard_database`, `ensure_wiki`, `wiki_layout` in [allocation.rs](../../../../crates/venus-graph/src/allocation.rs); `store::add_node`, `store::join_node` in [store.rs](../../../../crates/surrealastic/src/store.rs); `writer::built_database` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
 
@@ -885,7 +1421,7 @@ flowchart LR
 1. A workspace id from `VENUS_GRAPH_WORKSPACES` becomes the commit-set database name and, with `_{epoch}_{shard}`, every shard database name. A node id from `add_node` becomes part of every rebuilt database name (`{set}__{node}__f{fence}`).
 2. `quote_ident` wraps a name that is not a bare identifier in `⟨…⟩`. That quoting has no escape for `⟩`, and the scripts are multi-statement, so a namespace of `search⟩; USE DB x; REMOVE TABLE victim; USE NS ⟨search` runs the `REMOVE TABLE` on the node and returns normally (E15); a workspace id of `a⟩; REMOVE DATABASE ⟨b` yields `DEFINE DATABASE ⟨a⟩; REMOVE DATABASE ⟨b_1_0⟩` on every node. The same applies to a node id inside `REMOVE DATABASE IF EXISTS ⟨…⟩` when a rebuild cleans old names.
 3. `Request::new` puts `namespace` and `database` into headers unescaped: a name with CR/LF injects a header, or a body, into the export/import request. The same request carries the root Basic credentials, and a `SURREAL_USER` with a CR or LF injects a header line.
-4. `wiki_layout` and `copy_pairs` count and list sets with `set_id LIKE '{db_id}%'`. `_` is a `LIKE` wildcard, and workspace ids contain `-` while tests contain `_`; a wiki's count can include another wiki's sets ([L4](#l4-the-dev-shape-is-seeded-into-every-deployment)).
+4. `wiki_layout` and `copy_pairs` count and list sets with `set_id LIKE '{db_id}%'`. `_` is a `LIKE` wildcard, and workspace ids contain `-` while tests contain `_`; a wiki's count can include another wiki's sets ([L4](#l4-the-dev-shape-is-seeded-into-every-deployment-and-graph_copies-is-unvalidated)).
 5. None of these inputs is validated at `serve`, `ensure_wiki`, `add_node`, or `join_node`.
 
 **Fix.**
@@ -903,7 +1439,7 @@ flowchart LR
 
 ## M3. The body rule is a denylist of four patterns
 
-**Severity:** Medium. **Kind:** Security / hardening. **When:** Latent (no caller reaches the gaps today; every accepted statement is replayed onto every copy forever). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Security / hardening. **When:** Latent (no caller reaches the gaps today; every accepted statement is replayed onto every copy forever). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — guarded write](../scale.md#guarded-write) (the body rule; the invariant "same result when applied twice"). Code: `accept_sql`, `Body::statement`, `Body::define`, `create_without_id` in [body.rs](../../../../crates/surrealastic/src/body.rs).
 
@@ -929,7 +1465,7 @@ flowchart LR
 
 ## M4. `rids` are deleted with no table allowlist
 
-**Severity:** Medium. **Kind:** Security / poisoning. **When:** Live (needs a wrong `rids` from the owner or a manual edit of the commit set). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Security / poisoning. **When:** Live (needs a wrong `rids` from the owner or a manual edit of the commit set). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — the layout](../scale.md#the-layout) (`rids`: "the record ids or id ranges the body writes on a shard. They remove an item from a shard without a field scan"). Code: `shard_body`, `push_item` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `item_from` and `ItemPages::next`, which read `rids` back.
 
@@ -952,7 +1488,7 @@ flowchart LR
 
 ## M5. Guard replies are recognised by substring in arbitrary server text
 
-**Severity:** Medium. **Kind:** Robustness. **When:** Live, rare (needs a server error whose text contains a guard word: an owner `THROW` or `ASSERT` message, or an engine message that echoes a value or record id — E3). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Robustness. **When:** Live, rare (needs a server error whose text contains a guard word: an owner `THROW` or `ASSERT` message, or an engine message that echoes a value or record id — E3). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — guarded write](../scale.md#guarded-write) (replies `ok`, `already`, `fenced`, `gap at N`, `divergent`). Code: `guard::classify` in [guard.rs](../../../../crates/surrealastic/src/guard.rs), applied to every statement error in `link::parse_reply` / `link::apply` in [link.rs](../../../../crates/surrealastic/src/link.rs); `Writer::write` (`Reply::Fenced` → `stopped`) in [writer.rs](../../../../crates/surrealastic/src/writer.rs). The engine-error side of text classification is [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes).
 
@@ -962,7 +1498,7 @@ flowchart LR
 
 1. The guard throws plain words: `THROW "fenced"`, `"divergent"`, `"gap at N"`. `classify` looks for those words anywhere in the error text of any statement of the script.
 2. SurrealDB's type errors echo the value: a Venus body fails a field type check on a value that contains the word `fenced` (a document whose `level` field received the text `divergent` is the same case); `classify` reads it as the guard's reply (E3a: `ApplyReply { status: Fenced }`).
-3. `Writer::write` sets `stopped`; the entry rolls back at the tip with `Err("fenced")`; every later write on every set fails "writer stopped" (E3b, E3c); the renew loop exits within 3 s and the lease lapses — and the process never re-opens its layouts ([H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor)). For `divergent`: `Reply::Out`, `note_out`, the copy `failed`, a snapshot from the reference, which refuses the same body and is rebuilt in turn; the job is re-run each second ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever)).
+3. `Writer::write` sets `stopped`; the entry rolls back at the tip with `Err("fenced")`; every later write on every set fails "writer stopped" (E3b, E3c); the renew loop exits within 3 s and the lease lapses — and the process never re-opens its layouts ([H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)). For `divergent`: `Reply::Out`, `note_out`, the copy `failed`, a snapshot from the reference, which refuses the same body and is rebuilt in turn; the job is re-run each second ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever)).
 4. The body-result variant of this concern was **disproved**: with the guard script's shape SurrealDB returns only `NONE` and the transaction's `RETURN` objects, so a stored `status: ok` never reaches `parse_reply` (E2).
 
 **Fix.**
@@ -979,16 +1515,18 @@ flowchart LR
 
 ## M6. Bad inputs panic instead of failing the job, and a repeating job error is retried every second forever
 
-**Severity:** Medium. **Kind:** Robustness. **When:** Live (the endless retry); Latent for the panic (the fixture block ids are `h1` and `h2`; the extractor comes with the next board: a `HeadingBlock.block_id` with `-`, `.`, or a space; duplicate block ids). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Robustness. **When:** Live (the endless retry); Latent for the panic (the fixture block ids are `h1` and `h2`; the extractor comes with the next board: a `HeadingBlock.block_id` with `-`, `.`, or a space; duplicate block ids). **Status:** 🟢 Done (2026-12-08, commit `d47b1e74` on `sg-search-cluster`). [Back to summary](#issues)
 
-**Where:** [plan.md step 6](./plan.md#6-step-project) ("A failure that would repeat (`key collision`, an invalid doc id) marks the row `failed`"; "Graph not acked"). Code: `record_id`, `ident`, `Body::upsert`, `Body::delete_range` in [body.rs](../../../../crates/surrealastic/src/body.rs); `quoted_bare`, `heading_id`, `mention_id`, `plain_id`, `heading_blocks` in [project.rs](../../../../crates/venus-graph/src/project.rs); `claim_job`, `release_pending`, `repeats`, `run_job` in [jobs.rs](../../../../crates/venus-graph/src/jobs.rs); the loop in [main.rs](../../../../crates/venus-graph/src/main.rs).
+**Where:** [pla
+
+**Actual (2026-12-08, commit `d47b1e74`).** `body.rs`: checked builders `Body::try_upsert`/`try_delete`/`try_delete_range`/`try_insert_relation` return `record id …` / `table name …` errors; `Body::is_id_part` is the one alphabet decision (`[A-Za-z0-9_-]`), accepted by the record-id parser inside array keys; `record_id`/`ident` error instead of asserting (the infallible builders remain as wrappers for the callers that pass a constant id, about 35 sites in files this fix did not touch). `project.rs`: `heading_blocks` validates each block id like `doc_id` and reports a repeat as an error; `project` uses the checked builders; the `contains` edge is keyed `contains:[docId, blockId]`; `serve` runs `ensure_graph_jobs` once; `quoted_bare`'s assert is gone. `jobs.rs`: `MAX_ATTEMPTS = 10` — the tenth failure on an error `repeats` does not know marks the row `failed` with `last_error`; `repeats` also knows `block id` and `record id`; `claim_job` no longer runs DDL. Tests added: `crates/venus-graph/tests/project.rs` `bad_input_dash_block_id_is_accepted`, `bad_input_duplicate_block_ids_fail_the_job`, `bad_input_block_id_outside_the_alphabet_fails_the_job`; `crates/venus-graph/tests/enqueue.rs` `attempt_cap` (`fault`). Before the change: both bad ids panicked at `project.rs:490` (`record id part h-2`, `h.2`) leaving the row `pending` with `owner` set; the duplicate-id row was `("pending", None, 1, Some("heading block id h2 repeats"))`; the cap row was still `pending` after ten failures. One reading of the Fix recorded: its step 5 says the `h-2` document ends `failed`, but its step 2 makes `-` a valid block-id character, so that test asserts the job commits (heading and `contains` edge on the graph, heading on a shard copy); the `failed`-row assertions use duplicate ids and ids outside the alphabet. Commit `d47b1e74` (the merge of `a9bb2bbd`, rebased over M11's `claim_job`; the two units' tests share `tests/enqueue.rs`). After the merge: venus-graph lib 4, surrealastic lib 65 + `layout` 23 + `pure` 6 passed; the whole `enqueue` suite 6 passed (M11's and M6's tests together) and the three `project` tests passed on the base (`.review-work/scale-audit/07-fixes/logs/M6-merge-1.log`, `M6-merge-2.log`). No stalls.n.md step 6](./plan.md#6-step-project) ("A failure that would repeat (`key collision`, an invalid doc id) marks the row `failed`"; "Graph not acked"). Code: `record_id`, `ident`, `Body::upsert`, `Body::delete_range` in [body.rs](../../../../crates/surrealastic/src/body.rs); `quoted_bare`, `heading_id`, `mention_id`, `plain_id`, `heading_blocks` in [project.rs](../../../../crates/venus-graph/src/project.rs); `claim_job`, `release_pending`, `repeats`, `run_job` in [jobs.rs](../../../../crates/venus-graph/src/jobs.rs); the loop in [main.rs](../../../../crates/venus-graph/src/main.rs).
 
 **Affects.** Every workspace served by the process (the panic); the wiki's `graph_jobs` row and its later work (the retry).
 
 **Flow.**
 
 1. `Body::upsert(id)` calls `record_id`, which is an `assert!(is_record_id(id))`. `Body::delete_range` asserts on the table name. `quoted_bare` asserts that a record-id part is non-empty letters, digits, or `_` (an `assert!`, while `doc_id` gets the graceful "doc id must be" error).
-2. The next board's extractor derives heading block ids from headings. A slug with a `-` (`# Getting-started` → `getting-started`) is the common case, and it is not accepted: a block id `h-2` panics at `quoted_bare` after the claim, and the row is left `pending` with `owner` set ([M12](#m12-a-graph_jobs-row-is-stranded-when-its-claimant-dies)). `project` runs inside the `serve` loop (`run_job`); the `assert!` panics that task; `main` has no catch, so the process exits (E13). Every workspace served by that process loses its writer and its monitor until a supervisor restarts it, and the same document panics it again.
+2. The next board's extractor derives heading block ids from headings. A slug with a `-` (`# Getting-started` → `getting-started`) is the common case, and it is not accepted: a block id `h-2` panics at `quoted_bare` after the claim, and the row is left `pending` with `owner` set ([M11](#m11-a-graph_jobs-row-is-stranded-when-its-claimant-dies)). `project` runs inside the `serve` loop (`run_job`); the `assert!` panics that task; `main` has no catch, so the process exits (E13). Every workspace served by that process loses its writer and its monitor until a supervisor restarts it, and the same document panics it again.
 3. A job that fails on every attempt for a reason `repeats` does not know (it knows two messages): a body the schema refuses, a send that times out ([H2](#h2-one-oversized-document-wedges-a-wikis-writes)), a copy that keeps answering `gap`, or duplicate block ids — `Err("heading block id h2 repeats")` re-queues every time: three `run_job` calls, `attempts` 1, 2, 3, the row still `pending` (E13). `release_pending` sets the row back to `pending` with `attempts + 1`; nothing reads `attempts`.
 4. `serve` claims the row again one second later. Each attempt re-sends the whole job to every copy; in `serve` that is one Postgres write and a full `project` build per second forever.
 5. `graph_jobs` has one row per workspace, and a pending row coalesces the next flush into it, so the wiki's later work waits behind the failing job for as long as it fails.
@@ -1010,7 +1548,7 @@ flowchart LR
 
 ## M7. A shard entry every copy refuses blocks that shard's queue forever
 
-**Severity:** Medium. **Role:** Architect. **When:** Latent (a shard body the search schema rejects on every copy: a field type or `ASSERT` added by `define_on`, or a rid `type::record` cannot parse). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **When:** Latent (a shard body the search schema rejects on every copy: a field type or `ASSERT` added by `define_on`, or a rid `type::record` cannot parse). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — refused body](../scale.md#refused-body) ("Every copy refusing the same body is not a refusal. The body is bad: the caller receives the error"). Code: `apply_group`, `apply_in_order`, `drain_queue` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); the pump task in `Layout::open`; `Writer::write`'s `every_copy_rejected` branch.
 
@@ -1021,7 +1559,7 @@ flowchart LR
 3. After 24 h `_layout_commit` passes the age limit and the shard is refilled from `_layout_item`; the refill writes the same item body through `run_body`, fails the same way, and never completes.
 4. The design's rule cannot hold for shards (the caller hears only commit-set failures), and no state marks the shard or the item.
 
-**Fix.**
+**Fix.** Follows [D6](#d6-when-a-shard-body-is-refused-by-every-copy), taken.
 
 1. In `apply_group`, classify an all-copies body rejection: park the commit in a per-shard dead-letter list, mark the set yellow with the reason in `repl_copy.reason`, and keep applying later commits. Back the pump off when it repeats.
 2. The refill skips a parked item and records it.
@@ -1029,39 +1567,44 @@ flowchart LR
 
 **Trade-offs.** See [D6](#d6-when-a-shard-body-is-refused-by-every-copy).
 
-**Decision:** [D6](#d6-when-a-shard-body-is-refused-by-every-copy).
+**Decision:** [D6](#d6-when-a-shard-body-is-refused-by-every-copy) taken.
 
 **Source:** [scale-audit-skilled](./scale-audit-skilled.md) M3.
 
 ---
 
-## M8. Repairs have no retry, and `refused_again` is never repaired or replaced
+## M8. Repairs have no retry, `refused_again` is never repaired or replaced, and a rebuild stopped by `node is down` strands the copy `failed`
 
-**Severity:** Medium. **Role:** Architect. **When:** Live for the first part (any transient failure during a repair); Latent for the dead state (a second refusal of the same entry after a rebuild). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **Kind:** Dead state. **When:** Live for the first part (any transient failure during a repair); Live for the `node is down` case (the open follow-up recorded in [plan.md step 13](./plan.md#13-step-graph-copies): a node paused long enough to be marked `down`, then unpaused); Latent for the dead state (a second refusal of the same entry after a rebuild). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** [scale.md — refused body](../scale.md#refused-body) step 4 ("The writer stops sending to it, and the monitor and placement handle it as a lost copy"). Code: `Mover::on_body_error`, `note_out`, `repair`, `finish`, `spawn_repair`, `queue_repairs`, `Mover::start`, `fill_in_background` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `probe_set`, `place_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs). The first half extends [graph-copies M4](./graph-copies-review.md#m4-a-rebuild-stopped-by-node-is-down-strands-the-copy-failed); the `refused_again` dead state is new.
+**Where:** [scale.md — refused body](../scale.md#refused-body) step 4 ("The writer stops sending to it, and the monitor and placement handle it as a lost copy"), [scale.md — snapshot](../scale.md#snapshot) steps 5–6. Code: `Mover::on_body_error`, `note_out`, `repair`, `finish`, `spawn_repair`, `queue_repairs`, `Mover::start`, `fill_in_background`, `Mover::rebuild`, `LaneCopy::catch_up`, `LaneCopy::snapshot` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `probe_set`, `place_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
 
 **Flow.**
 
-1. Copy Y refuses a body twice → `refused` → `repair` → `rebuild`; the snapshot export or `commit_source` fails because the reference misses the 400 ms `PROBE_DIAL`; the error is printed and Y stays `refused`. `probe_set`, `start`, and `fill_in_background` skip it until a process restart.
-2. For `refused_again`: the claim's repair list matches only `failed{divergent}`, `failed{version}`, and `refused`; `place_set` sees an existing copy row on the wanted node and adds nothing. The copy is dead forever, although the design says placement handles it as lost (the monitor never writes copy state; placement never replaces a row that exists).
+1. **No retry.** Copy Y refuses a body twice → `refused` → `repair` → `rebuild`; the snapshot export or `commit_source` fails because the reference misses the 400 ms `PROBE_DIAL`, or the node is briefly unreachable; the error is printed and Y stays `refused`. `probe_set`, `start`, and `fill_in_background` skip it until a process restart.
+2. **`node is down` after the switch.** Node 5 is paused long enough for the monitor to mark it `down`, then unpaused. Before the monitor's next probe writes `up`, a write or catch-up finds node 5 divergent, marks it `failed` (`reason = 'divergent'`), and spawns `Mover::rebuild`. `LaneCopy::catch_up` (with `rebuild: true`) runs `snapshot`, which does not check `job.down`: the export, import, and `switch_copy_database` succeed, so node 5 serves the rebuilt database at `L0`. The tail loop (`while applied < to`) then hits `node_is_down(&job.down, …)` and bails "node 5 is down".
+   - Tail needed (`applied < to`): `finish` clears `catching` and, because the state is still `"failed"`, leaves node 5 `failed` in memory and Postgres. `probe_set` skips `failed` copies, so nothing retries until a writer restart or takeover.
+   - No tail needed (`applied >= to`): `finish` sees `down == true`, sets `copy.state = "lagging"` in memory only, sets `revive = false`, and skips `store::set_copy_state`. Memory says `lagging` (so `probe_set` eventually catches it up and writes `in_sync` — why the test passed 3 of 3 times), while Postgres keeps `failed` until then.
+   - Failed before the switch: if `snapshot` itself fails (node 5 briefly unreachable), `finish` also leaves the copy `failed` with nothing in the same writer to retry it.
+3. **`refused_again`.** The claim's repair list matches only `failed{divergent}`, `failed{version}`, and `refused`; `place_set` sees an existing copy row on the wanted node and adds nothing. The copy is dead forever, although the design says placement handles it as lost (the monitor never writes copy state; placement never replaces a row that exists).
 
 **Fix.**
 
-1. Give repairs the backoff loop catch-up has (`fill_in_background`-style) while the writer holds the lease.
-2. In `place_set`, treat a `failed{refused_again}` copy as absent after `REPL_REALLOCATE_DELAY_MS`: place a `joining` copy on the next ranked node, or rebuild in place.
-3. Add `refused_again` to the claim's repair list once the copy's version matches an in-sync copy again.
-4. **Test:** `RejectEntry` → `failed{refused_again}`; clear the fault; run probe and placement for `2 × REPL_REALLOCATE_DELAY_MS`; assert the copy leaves `failed`. `hold_state` on the reference during a repair, release it; assert the repair is retried.
+1. Give repairs the backoff loop catch-up has (`fill_in_background`-style) while the writer holds the lease; stop on `writer.stopped()` or once the copy leaves `failed`.
+2. Inside `LaneCopy::snapshot`, right after `switch_copy_database` succeeds (or in `Mover::rebuild` when a switch occurred), transition the copy from `failed` to `lagging` in memory and Postgres: the divergent database is gone, the copy is now merely behind and belongs to the probe's normal catch-up loop. In `finish`, when `down == true` moves a copy from `failed` or `joining` to `lagging`, write `lagging` to Postgres so the two agree.
+3. Let `probe_set` re-trigger `rebuild` / `refill_shard` for `failed` copies whose reason is `divergent` when not in backoff.
+4. In `place_set`, treat a `failed{refused_again}` copy as absent after `REPL_REALLOCATE_DELAY_MS`: place a `joining` copy on the next ranked node, or rebuild in place. Add `refused_again` to the claim's repair list once the copy's version matches an in-sync copy again.
+5. **Test:** `RejectEntry` → `failed{refused_again}`; clear the fault; run probe and placement for `2 × REPL_REALLOCATE_DELAY_MS`; assert the copy leaves `failed`. `hold_state` on the reference during a repair, release it; assert the repair is retried. Pause B past `REPL_DOWN_MS`, mark it divergent, unpause before the monitor writes `up`; assert B ends `in_sync` in Postgres and memory without a restart.
 
-**Trade-offs.** Retrying a `refused_again` copy costs repeated rebuilds on a node that may be broken; the delay bounds that to one attempt per interval.
+**Trade-offs.** Retrying a `refused_again` copy costs repeated rebuilds on a node that may be broken; the delay bounds that to one attempt per interval. Retrying a pre-switch failed rebuild with backoff removes the last case where a transient transport hiccup during repair strands a copy until takeover.
 
-**Source:** [scale-audit-skilled](./scale-audit-skilled.md) M4.
+**Merges:** scale-audit-skilled M4; graph-copies-review M4.
 
 ---
 
 ## M9. A catch-up refusal never enters the refused repair ladder
 
-**Severity:** Medium. **Role:** Architect. **When:** Latent (a copy that missed the live write and deterministically rejects the replayed entry: schema drift while down, an engine difference mid rolling upgrade). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **When:** Latent (a copy that missed the live write and deterministically rejects the replayed entry: schema drift while down, an engine difference mid rolling upgrade). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [Refused body](../scale.md#refused-body): "A copy is `refused` when its transaction failed on a body that another copy committed from the same `prev`" — a replayed entry is such a body. Code: `LaneCopy::catch_up` (`job.rejected += 1; bail!("catch-up refused at lsn …")`) and `Mover::finish` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
 
@@ -1083,7 +1626,7 @@ flowchart LR
 
 ## M10. `rebuild_queue` errors fail `Layout::open`, so a slow search copy takes the graph's writer down
 
-**Severity:** Medium. **Role:** Architect. **When:** Latent (a commit copy that misses the 400 ms maintenance bound at open, a `wait_through` 10 s miss, or any `refill_one` error during open). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **When:** Latent (a commit copy that misses the 400 ms maintenance bound at open, a `wait_through` 10 s miss, or any `refill_one` error during open). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — failure detection](../scale.md#failure-detection) (Red search: "the graph still answers links and `norm`"). Code: `Layout::open` → `rebuild_queue` (`?` on `commit_source`, `wait_through`, `read_commits`, `refill_trimmed`), `commit_source`, `refill_trimmed` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `serve` in [project.rs](../../../../crates/venus-graph/src/project.rs).
 
@@ -1105,33 +1648,13 @@ flowchart LR
 
 ---
 
-## M11. Copy-state writes are not lease-guarded and a fenced layout keeps writing
+## M11. A `graph_jobs` row is stranded when its claimant dies
 
-**Severity:** Medium. **Role:** Cross-role. **When:** Live in the window between a lease moving and the old writer's next renew tick (a GC pause, a partition to Postgres but not to SurrealDB). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **When:** Live (`serve` or a job runner killed or panicked between `claim_job` and `record_sha` / `release_pending` / `mark_failed`). **Status:** 🟢 Done (2026-12-08, commit `2936bf06` on `sg-search-cluster`). [Back to summary](#issues)
 
-**Where:** [Failure detection](../scale.md#failure-detection): "Copy state is written by that wiki's writer"; Roles: a writer never writes without the lease. Code: `store::set_copy_state`, `store::fail_copy` (plain `UPDATE`s) in [store.rs](../../../../crates/surrealastic/src/store.rs), unlike `set_copy_position`, `set_node_state` and `switch_copy_databases`; writers `mark_lagging`, `promote_at_head`, `finish`, `fail_at` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); the layout's probe and placement tasks in [layout.rs](../../../../crates/surrealastic/src/layout.rs) never consult `Writer::is_stopped`.
+**Where:** [step
 
-**Affects.** `repl_copy.state` as the router reads it; placement rows.
-
-**Flow.**
-
-1. The new writer claims and promotes copies to `in_sync` in Postgres.
-2. The old writer's outstanding entry answers `fenced` (`stopped = true`) while another late reply is a `gap` → `mark_lagging` writes `lagging`; its probe keeps calling `force_lagging` on copies it still believes lag (E14: after the lease moved, the old writer's `force_lagging` set the row to `lagging`).
-3. The new writer's memory says `in_sync`, so it never rewrites the row; the router excludes the copy until a writer restart.
-
-**Fix.** Add the `repl_lease` predicate (`holder`, `fence`, `lease_until > now()`) to `set_copy_state`, `fail_copy` and `set_copy_position`, threading `(lease, holder, fence)` from the writer; make the layout's pump, probe, sweep, placement and watch tasks exit when `writer.is_stopped()` (and [H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor) drops the layout). **Test:** E14 as a regression: after the lease moves, `force_lagging` from the old writer leaves `repl_copy.state` at `in_sync`.
-
-**Trade-offs.** One join per state change; a stale writer's in-memory state no longer reaches Postgres, which is the intent.
-
-**Source:** [scale-audit-v2](./scale-audit-v2.md) M3.
-
----
-
-## M12. A `graph_jobs` row is stranded when its claimant dies
-
-**Severity:** Medium. **Role:** Architect. **When:** Live (`serve` or a job runner killed or panicked between `claim_job` and `record_sha` / `release_pending` / `mark_failed`). **Status:** Open. [Back to summary](#issues)
-
-**Where:** [step 7](./plan.md#7-step-enqueue) ("One writer claims the row") and [step 6, Graph not acked](./plan.md#6-step-project) (only a clean failure releases the claim). Code: `claim_job` (`state = 'pending' AND (g.owner IS NULL OR g.owner = $2)`) in [jobs.rs](../../../../crates/venus-graph/src/jobs.rs); the sidecar's `enqueue_graph_job` keeps `owner` for a pending row in [queue.rs](../../../../crates/venus-sidecar/src/queue.rs); `holder_name` gives every process start a new name.
+**Actual (2026-12-08, commit `2936bf06`).** `jobs.rs` `claim_job`: the `picked` CTE also takes a pending row whose `owner` holds no valid lease under `writer:{ws}` (`NOT EXISTS (SELECT 1 FROM repl_lease l WHERE l.name = $1 AND l.holder = g.owner AND l.lease_until > now())`); the claim still requires this holder's valid lease and writes this holder's name and the lease's fence; no knob, no migration, the sidecar untouched. One tightening over the review's snippet: the predicate names `writer:{ws}` (`l.name = $1`), because a `serve` process holds one writer lease per workspace plus `monitor` under one name and the any-lease form kept the row stranded while its holder had lost `writer:{ws}` (a probe run with the literal form fails the new test at that step, `.review-work/scale-audit/07-fixes/logs/M11-e2e-3.log`). Test added: `crates/venus-graph/tests/enqueue.rs` `dead_claimant_row_is_reclaimed` — before the change: `panicked at crates/venus-graph/tests/enqueue.rs:249: E7: the new holder reclaims the row of a dead claimant` (`claim_job(…, "holder-b")` was `None` after the lease moved and a flush coalesced into the row; the row `pending`, `owner = holder-a`); after: ok. Commit `2936bf06` (the merge of `9f5158e8`). After the merge: venus-graph lib 2 passed; the `enqueue` suite 5 passed on the base (`.review-work/scale-audit/07-fixes/logs/M11-merge-1.log`, `M11-merge-2.log`). No stalls. 7](./plan.md#7-step-enqueue) ("One writer claims the row") and [step 6, Graph not acked](./plan.md#6-step-project) (only a clean failure releases the claim). Code: `claim_job` (`state = 'pending' AND (g.owner IS NULL OR g.owner = $2)`) in [jobs.rs](../../../../crates/venus-graph/src/jobs.rs); the sidecar's `enqueue_graph_job` keeps `owner` for a pending row in [queue.rs](../../../../crates/venus-sidecar/src/queue.rs); `holder_name` gives every process start a new name.
 
 **Affects.** The wiki's `graph_jobs` row: projection stops updating for that wiki.
 
@@ -1149,9 +1672,9 @@ flowchart LR
 
 ---
 
-## M13. The shard backlog is unbounded in memory, loaded whole at takeover, and drained inline on the write path
+## M12. The shard backlog is unbounded in memory, loaded whole at takeover, and drained inline on the write path
 
-**Severity:** Medium. **Kind:** Performance / Memory. **When:** Live (the in-memory queue during a search outage; the drain after any shard outage; `trimmed_behind` on every drain once the commit set was ever trimmed); Latent (a shard far behind: a long outage, an epoch flip, or a trimmed commit set; a backlog of 10 000 queued commits). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Performance / Memory. **When:** Live (the in-memory queue during a search outage; the drain after any shard outage; `trimmed_behind` on every drain once the commit set was ever trimmed); Latent (a shard far behind: a long outage, an epoch flip, or a trimmed commit set; a backlog of 10 000 queued commits). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — shard cursor](../scale.md#shard-cursor) (takeover: "reads each shard's cursor and applies `_layout_commit` from the next lsn through the commit head"), [scale.md — write path](../scale.md#write-path) step 4 ("The queue is the writer's memory"; "the write path reads only memory: no dial, no reconnect, no Postgres read"; "the write drains that shard's queue first"). Code: `Inner::apply_in_order` → `drain_queue` → `trimmed_behind` → `refill_trimmed`, `Pending { items }`, `Inner::queue`, `rebuild_queue`, `read_fill`, `read_commits`, `replay_tail` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
 
@@ -1179,9 +1702,9 @@ flowchart LR
 
 ---
 
-## M14. The guarded-write reply echoes every row, and every entry is validated, serialised, and echoed several times per send
+## M13. The guarded-write reply echoes every row, and every entry is validated, serialised, and echoed several times per send
 
-**Severity:** Medium. **Role:** Performance. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Performance. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** Code: `link::apply`, `parse_reply`, `reply_from_text`, `status_word`, `query_json` in [link.rs](../../../../crates/surrealastic/src/link.rs); `Body::upsert`, `insert_relation`, `statement`, `logged` in [body.rs](../../../../crates/surrealastic/src/body.rs); `Writer::write` (`accept_sql(body.sql())`), `LaneCopy::send`, `Mover::settle_short` in [writer.rs](../../../../crates/surrealastic/src/writer.rs). The result-set side is [L12](#l12-query_json-makes-three-copies-of-every-result-set-items-are-cloned-about-eight-times-before-the-first-send).
 
@@ -1210,38 +1733,9 @@ flowchart LR
 
 ---
 
-## M15. The position sweep fires `NOTIFY repl_map` for every moved copy; every process reloads the whole map
+## M14. Reads after a database switch fail as statement errors instead of failing over
 
-**Severity:** Medium. **Role:** Performance. **When:** Live (any busy writer with the default `REPL_SWEEP_MS`; this is the steady-state trigger behind [third-node H1](./third-node-issues.md#h1-place_all-storms-postgres-on-every-notify-repl_map-and-stalls-on-serial-drops), which needs a failure). **Status:** Open. [Back to summary](#issues)
-
-**Where:** [scale.md — write path](../scale.md#write-path) ("Postgres is written only when a copy changes state"). Code: `Writer::sweep_positions_except` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `store::set_copy_state`, `store::set_copy_position`, and the statement-level triggers in [store.rs](../../../../crates/surrealastic/src/store.rs); `run_map_watch` in [cluster.rs](../../../../crates/surrealastic/src/cluster.rs); `spawn_reload`, `refresh`, `load_map` in [router.rs](../../../../crates/surrealastic/src/router.rs); `apply_nodes`, `place_all` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
-
-**Affects.** Postgres, every process's router, and every layout in the process, on a busy cluster.
-
-**Flow.**
-
-1. Every `REPL_SWEEP_MS` the sweep stores each moved copy's position with `set_copy_position`; `repl_copy_notify` is `AFTER UPDATE … FOR EACH STATEMENT` with no row filter, so each position write — and a 0-row `set_copy_state` — sends `NOTIFY repl_map`, although `applied_lsn` is a cache.
-2. The process's listener re-reads `repl_node`; the router runs `load_map`: three queries over the whole `repl_set`, `repl_copy`, and `layout_db`, then rebuilds the map; every layout runs `place_all` (third-node H1), three Postgres reads per set. `apply_nodes` also kicks placement on every node snapshot: every second while any node is down.
-3. A 64-shard layout at a few writes per second moves about 130 copies per sweep: 130 notices per 30 s per layout, each costing several queries somewhere in the process, for a map that did not change in any way these readers use.
-4. The notices share the default `PgPool` (sqlx default 10 connections) with `renew_lease`; a burst can hold every connection, and a renew that waits past the 10 s lease stops the writer.
-
-**Fix.**
-
-1. Make the `repl_*` triggers row-level with `WHEN (OLD.state IS DISTINCT FROM NEW.state OR OLD.database IS DISTINCT FROM NEW.database OR OLD.reason IS DISTINCT FROM NEW.reason)` (analogous conditions on the other tables), so position writes and 0-row updates never notify.
-2. Debounce in `run_map_watch` (drain for 200 ms, read once); let `refresh` skip when the snapshot fingerprint (`store::copy_fingerprint`) is unchanged; kick placement on a node *change*, not on every snapshot.
-3. Size the pool (`PgPoolOptions`: `acquire_timeout` under a third of the lease, enough connections for a reload burst) or give leases their own small pool.
-4. Batch the sweep's writes into one `UPDATE … FROM unnest(...)` per set.
-5. **Test:** monitor harness with `sweep = 1 s`: write 20 entries, sleep 3 s, assert `cluster.node_loads()` stays under 10 (today it grows by at least the moved copies per sweep).
-
-**Trade-offs.** Row-level triggers fire per changed row (state changes are rare); the debounce adds up to 200 ms to map propagation, inside the 30 s tolerance.
-
-**Merges:** scale-audit-skilled M6; scale-audit-v2 L7 (the trigger and placement bullets).
-
----
-
-## M16. Reads after a database switch fail as statement errors instead of failing over
-
-**Severity:** Medium. **Role:** Architect. **When:** Latent (a read that picks the switched copy during the map-reload window: tens of ms normally, up to `REPL_MAP_RELOAD_MS` while the listener reconnects). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **When:** Latent (a read that picks the switched copy during the map-reload window: tens of ms normally, up to `REPL_MAP_RELOAD_MS` while the listener reconnects). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** Code: `LaneCopy::snapshot` and `switch_built` (the previous database is dropped right after the switch) in [writer.rs](../../../../crates/surrealastic/src/writer.rs) and [layout.rs](../../../../crates/surrealastic/src/layout.rs); `fail_kind`, `read_set`, `spawn_reload` in [router.rs](../../../../crates/surrealastic/src/router.rs).
 
@@ -1263,9 +1757,9 @@ flowchart LR
 
 ---
 
-## M17. Every write costs every shard a transaction, cursor-only for shards without items
+## M15. Every write costs every shard a transaction, cursor-only for shards without items
 
-**Severity:** Medium. **Role:** Performance. **When:** Latent (`shard_count ≥ 8`; 64 shards means 128 transactions and 128 log rows per write, twice during a split). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Performance. **When:** Latent (`shard_count ≥ 8`; 64 shards means 128 transactions and 128 log rows per write, twice during a split). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — write path](../scale.md#write-path) step 3 ("Every shard gets an entry for that commit, including a shard with no items"). Code: `Inner::fan_out`, `apply_in_order`, `apply_group`, `shard_body` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
 
@@ -1287,9 +1781,9 @@ flowchart LR
 
 ---
 
-## M18. The snapshot transport trusts its temp file, a truncated transfer, and an unbounded peer
+## M16. The snapshot transport trusts its temp file, a truncated transfer, and an unbounded peer
 
-**Severity:** Medium. **Kind:** Scale / Security. **When:** Live (the temp file); Latent for the rest (a shared host for the temp file; the source node or a proxy closing the TCP connection mid-export; a truncated transfer under TLS; a black-holed or trickling source). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Scale / Security. **When:** Live (the temp file); Latent for the rest (a shared host for the temp file; the source node or a proxy closing the TCP connection mid-export; a truncated transfer under TLS; a black-holed or trickling source). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — snapshot](../scale.md#snapshot) steps 2–5. Code: `Request::exchange`, `Request::recv_dump`, `Request::send`, `read_head`, `http::export`, `http::import`, `import_failed`, `http::dump_path`, `IO_TIMEOUT` in [http.rs](../../../../crates/surrealastic/src/http.rs).
 
@@ -1317,9 +1811,9 @@ flowchart LR
 
 ---
 
-## M19. Reader inputs have no size limits
+## M17. Reader inputs have no size limits
 
-**Severity:** Medium. **Kind:** Security / DoS. **When:** Latent (needs a caller that forwards user text; the API is library-only today). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Security / DoS. **When:** Latent (needs a caller that forwards user text; the API is library-only today). **Status:** 🔴 Open. attempt 1 was lost to a gateway rate limit (429) at its first regression test; it resumes when a worker frees (width 2) [Back to summary](#issues)
 
 **Where:** [scale.md — read path](../scale.md#read-path). Code: `search`, `search_sql`, `exact`, `hydrate`, and `literal` in [query.rs](../../../../crates/venus-graph/src/query.rs); `guarded` in [router.rs](../../../../crates/surrealastic/src/router.rs).
 
@@ -1341,9 +1835,9 @@ flowchart LR
 
 ---
 
-## M20. Every connection signs in as SurrealDB root, and reads are not proved read-only
+## M18. Every connection signs in as SurrealDB root, and reads are not proved read-only
 
-**Severity:** Medium. **Kind:** Security. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Security. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — protocol](../scale.md#protocol), [scale.md — roles](../scale.md#roles). Code: `link::dial` in [link.rs](../../../../crates/surrealastic/src/link.rs); `Router::read_set`, `read_layout`, `spawn_query` in [router.rs](../../../../crates/surrealastic/src/router.rs); `accept_read` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
 
@@ -1366,16 +1860,16 @@ flowchart LR
 
 ---
 
-## M21. The HTTP client reads responses whole and has no response size cap
+## M19. The HTTP client reads responses whole and has no response size cap
 
-**Severity:** Medium. **Kind:** Security / OOM. **When:** Latent (a misbehaving or compromised node). **Status:** Open. [Back to summary](#issues)
+**Severity:** Medium. **Kind:** Security / OOM. **When:** Latent (a misbehaving or compromised node). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** Code: `Request::send`, `Request::exchange`, `read_head`, `Request::new`, `import` in [http.rs](../../../../crates/surrealastic/src/http.rs).
 
 **Flow.**
 
 1. `send` copies the whole response body into a `Vec<u8>` with no cap: the `/import` response (one status line per statement of the dump, so millions for a large database) and `/version`. `import` then buffers it three times (`Vec<u8>`, `String`, `Value`).
-2. `recv_dump` streams to disk with no cap ([M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)).
+2. `recv_dump` streams to disk with no cap ([M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)).
 3. `Request::new` splits the authority on the last `:`. An IPv6 literal (`[::1]:8000`) keeps its brackets, which `TcpStream::connect((&str, port))` does not resolve, and `ServerName::try_from` rejects; TLS and HTTP paths fail on such a URL while the WebSocket path may not.
 4. The Basic credentials go into the header unescaped; a `SURREAL_USER` with a CR or LF injects a header line ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)).
 
@@ -1391,9 +1885,171 @@ flowchart LR
 
 ---
 
+## M20. Unwanted `joining` rows are never garbage-collected
+
+**Severity:** Medium (lowered from High on revalidation). **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Revalidation note.** In the common case the stray row is temporary. When the old home comes back `lagging`, it reaches `in_sync`, `ready` turns true, and the removal loop deletes the unwanted `joining` copy. The row stays only while a wanted, non-replaced copy is stuck `failed` or `refused`. Until then the cost is wasted catch-up work, with no lost redundancy.
+
+**Where:** `Layout::place_set` and `Layout::probe_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
+
+**Flow.**
+
+1. Node 1 goes `down` past `reallocate_delay`. `place_set` inserts a `joining` copy on replacement node 3.
+2. Before node 3 finishes catching up and becoming `in_sync`:
+   - Either node 3 is marked `draining` / `removed`, or node 1 comes back `up` (still `lagging`), or a fourth node joins and takes node 3's spot in `wanted`.
+3. Node 3 is no longer in `wanted`, and its row is still `state = 'joining'`.
+4. `place_set` checks `ready` (every wanted non-replaced node must be `in_sync`). While node 1 is still catching up (or the new replacement is `joining`), `ready` is `false`, so `place_set` returns early without touching node 3's stray `joining` row.
+5. Even worse, if `wanted` has a node that is `failed` or cannot reach `in_sync`, `ready` stays `false` indefinitely. Meanwhile `probe_set` sees node 3's copy with `state == "joining"` (neither `"in_sync"` nor `"refused" | "failed"`) and repeatedly schedules catch-up jobs for a copy placement no longer wants (and if node 3 is `removed`, `probe_set` keeps probing/retrying it with backoff).
+
+**Fix.**
+
+1. In `place_set`, unconditionally remove any `copy` whose `state == "joining"` and `!wanted.contains(&copy.node_id)` **before** the `if !ready { return Ok(()); }` gate: a `joining` copy has never been part of an ack quorum and holds no data another copy depends on.
+2. Also remove any copy on a `removed` node that is `joining`, `lagging`, or `failed` without waiting for `ready` (keeping only `in_sync` copies gated on `ready`, though a `removed` node is gone anyway).
+
+**Trade-offs.** None. Dropping an unwanted `joining` copy immediately saves build slots, network bandwidth, and disk on the node that no longer needs it.
+
+**Source:** [third-node-issues](./third-node-issues.md) H3.
+
+---
+
+## M21. `remove_copy_row`'s "never the last copy" subquery races under `READ COMMITTED`
+
+**Severity:** Medium. **When:** Latent (requires two concurrent `remove_copy_row` calls on the two copies of one set, e.g. from a stale writer + new writer or operator tooling). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** `store::remove_copy_row` in [store.rs](../../../../crates/surrealastic/src/store.rs).
+
+**Flow.**
+
+1. `remove_copy_row` runs:
+   `DELETE FROM repl_copy WHERE set_id = $1 AND node_id = $2 AND (SELECT count(*) FROM repl_copy WHERE set_id = $1) > 1`.
+2. Suppose a set has 2 rows: `(set, node1)` and `(set, node2)`. Two concurrent transactions run `remove_copy_row(set, node1)` and `remove_copy_row(set, node2)` under Postgres's default `READ COMMITTED` isolation.
+3. Both evaluate the subquery against snapshots that see `count(*) = 2 > 1`. Each locks and deletes a *different* row, so neither blocks the other.
+4. Both commit, leaving the set with **0** `repl_copy` rows, violating the "never remove a set's last copy" invariant.
+
+**Fix.**
+
+1. Wrap `remove_copy_row` in a transaction that first locks the set's `repl_set` row `FOR UPDATE` (or locks all `repl_copy` rows for `set_id` `FOR UPDATE` ordered by `node_id`), checks the lease fence (C3) and `count(*) > 1`, and then deletes the target row.
+
+**Trade-offs.** Serializes concurrent copy removals on the same `set_id`, which is already what should happen.
+
+**Source:** [third-node-issues](./third-node-issues.md) M3.
+
+---
+
+## M22. `lost` cannot re-run the lost docs in production
+
+**Severity:** Medium. **When:** Live under `venus-graph serve`. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [plan.md step 13](./plan.md#13-step-graph-copies) ("Graph `lost(set, tags)` hook: re-run the jobs named in the tags (fixture jobs here; `graph_jobs` rows once step 7 is done)"). Code: `GraphOwner::lost` and `requeue` in [project.rs](../../../../crates/venus-graph/src/project.rs), `run_job` in [jobs.rs](../../../../crates/venus-graph/src/jobs.rs), and the claim loop in [main.rs](../../../../crates/venus-graph/src/main.rs).
+
+**Flow.**
+
+1. Under `serve` / `run_job`, every `project` call passes `job.workspace_id` as `job_id` (`jobs.rs`), so every commit in `_repl_log` carries the workspace UUID as its `tag`, not a doc list or flush SHA.
+2. When a divergent graph copy is rebuilt, `report_lost` passes `[workspace_id]` to `GraphOwner::lost`.
+3. `requeue` runs:
+   `INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state) VALUES ($1::uuid, '', '{}', 'pending') ON CONFLICT (workspace_id) DO UPDATE SET state = 'pending', owner = NULL, claimed_at = NULL, fence = NULL`.
+4. Two failure modes:
+   - If the original `graph_jobs` row was already deleted (or another job committed since), `requeue` inserts `wiki_sha = ''`, `dirty_doc_ids = '{}'`.
+   - If a newer row exists, its `dirty_doc_ids` only contains the *newer* flush's docs, not the lost job's docs.
+5. `main.rs`'s claim loop picks up the row and calls `record_sha` (which deletes the row without writing anything). Even once extraction (next board) reads `dirty_doc_ids`, an empty array or a newer flush's array does not name the lost docs.
+
+**Fix.** Follows [D16](#d16-how-does-lost-tell-serve-which-docs-to-re-project), taken.
+
+1. Have `surrealastic` (or a layout-level commit-set callback) collect the affected `item` ids from `_layout_commit:{common+1}..` on the divergent copy before it is dropped, alongside the log tags (see D16).
+2. In `requeue`, merge those doc ids into `graph_jobs.dirty_doc_ids` (deduplicated) and preserve any existing non-empty `wiki_sha` (or resolve from `last_flushed`).
+3. Ensure `serve` never deletes a re-queued row with non-empty `dirty_doc_ids` without projecting them (or marks a full-reconcile flag when `wiki_sha` is empty).
+
+**Trade-offs.** Reading `_layout_commit:{common+1}..` stays small (bounded by the divergent tail) and keeps `surrealastic` free of Venus types (`item` is already an opaque string in `_layout_commit`).
+
+**Decision:** [D16. How `lost` names the docs to re-run](#d16-how-does-lost-tell-serve-which-docs-to-re-project), taken.
+
+**Source:** [graph-copies-review](./graph-copies-review.md) M2.
+
+---
+
+## M23. Late `divergent` on a graph set is dropped by `settle_late`
+
+**Severity:** Medium. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [scale.md — divergence](../scale.md#divergence) and [scale.md — read path](../scale.md#read-path). Code: `Writer::settle_late` in [writer.rs](../../../../crates/surrealastic/src/writer.rs) and `guarded` in [router.rs](../../../../crates/surrealastic/src/router.rs).
+
+**Flow.**
+
+1. Three graph copies (`ack` 2): nodes 0 and 4 are at lsn 10 (fence 3); node 5 missed the takeover and holds an unacked entry at lsn 10 (fence 2) while Postgres still lists node 5 `in_sync`.
+2. `Writer::write` sends lsn 11 to all three copies. Nodes 0 and 4 commit first → `ack` 2 is met, `write` returns `Ok(11)` and hands node 5's pending reply to `settle_late`.
+3. Node 5 replies `ApplyStatus::Divergent`.
+4. `settle_late` checks `if shard { mover.note_out(...).await; continue; }` and for non-shards falls through with `failed_transport = false`.
+5. `settle_late` checks `copy.applied < lsn && !copy.catching`.
+   - If `copy.applied < 11`, it only marks node 5 `lagging` (not `failed`), delaying detection until the probe runs a catch-up.
+   - If `copy.applied >= 11` (for instance, node 5 had 2 unacked entries, 10 and 11, under fence 2), `missing` is `false` and `settle_late` **does nothing at all**: node 5 stays `in_sync` in memory and Postgres.
+6. Readers keep routing to node 5. Even a fresh read with `min_lsn = 11` passes (`router.rs` checks `applied_lsn < 11`, not `applied_fence`), serving the discarded fence-2 body at lsn 11 until a later write happens to hit lsn 12 and land before ack.
+
+**Fix.**
+
+1. In `settle_late`, handle `ApplyStatus::Divergent` for **every** set (both shards and commit sets) by calling `mover.note_out(&set_id, &node, lsn).await` (which, with H19 fixed, marks the copy `failed` immediately and spawns the rebuild/refill).
+2. Guard against duplicate concurrent rebuilds on the same copy (`note_out` checks `copy.state == "failed" || copy.catching` before spawning).
+
+**Trade-offs.** None. A late `divergent` reply is proof of divergence; ignoring it only leaves stale or conflicting rows readable.
+
+**Source:** [graph-copies-review](./graph-copies-review.md) M3.
+
+---
+
+## M24. `common_against` picks the first `in_sync` copy in map order and can skip `lost`
+
+**Severity:** Medium. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [scale.md — divergence](../scale.md#divergence) ("before that rebuild, the writer reads the copy's entries past the common point and passes their `tag`s to `lost`"). Code: `Mover::common_against` and `report_lost` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
+
+**Flow.**
+
+1. Three graph copies: node 0 is `in_sync` at lsn 50, node 4 is `in_sync` (still within `REPL_LAG_MAX`, or just marked `down` in `Mover.down`) at lsn 45, and node 5 replies `divergent` at lsn 51.
+2. `Mover::common_against` selects `reference` with `set.copies.iter().find(|(id, other)| id != node && other.state == "in_sync")` — arbitrary `HashMap` iteration order, ignoring `applied` and `self.down`, with a fallback to *any* other copy (even `failed` or `down`).
+3. Two failure modes:
+   - **Behind source (node 4 at 45):** `tip = min(51, 45) = 45`. `common_against` returns `Some(45)` instead of `50`. `report_lost` sends jobs 46..=51 to `lost`, causing 5 already-acked jobs to be re-run needlessly.
+   - **Unreachable source (node 4 down):** `self.cluster.conn` fails → `common_against` returns `None` → `copy.common` stays `None` → `report_lost` hits `let (Some(common), Some(owner)) = (job.common, ...)` and returns `Ok(())` **without calling `lost` at all**. The divergent copy is rebuilt and its unacked tail is silently discarded.
+
+**Fix.**
+
+1. Use the same source filter as `Mover::rebuild` and `Mover::repair`: exclude `node`, `catching`, `refused_or_failed`, `joining`, and `node_is_down(&self.down, id)`, and pick `max_by_key(|(_, c)| (c.state == "in_sync", c.applied))`.
+2. Compute `common` inside `LaneCopy::snapshot` against the **exact `source` copy** that the snapshot is exporting from (which is already connected and proven reachable at `L0`), rather than picking a potentially different copy earlier in `note_out`.
+3. If `common` still cannot be determined on a commit-set rebuild with an extra tail, fail the rebuild to retry rather than silently skipping `lost`.
+
+**Trade-offs.** Computing `common` against the snapshot's own `source` also eliminates one redundant choice and guarantees the common point and the exported history come from the same copy.
+
+**Source:** [graph-copies-review](./graph-copies-review.md) M5.
+
+---
+
+## M25. `rederive_head` bypasses quorum and extra-tail rules
+
+**Severity:** Medium. **When:** Live (rare: requires transport failure on every copy while a successor lsn is already issued). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [scale.md — writer takeover](../scale.md#writer-takeover) step 4 and [recover-spec-review M4](./recover-spec-review.md#m4-the-step-4-limit-text-is-stale-the-code-rederives-in-process). Code: `Mover::rederive_head` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
+
+**Flow.**
+
+1. On a 3-copy graph set (`ack` 2), an overlapping write fails on transport while a newer lsn is already issued, triggering `Mover::rederive_head`.
+2. `rederive_head` queries `_repl:state` on every copy without checking `majority`, without excluding `lagging` / `joining` / `failed` copies, and without comparing logs (`elect_reference`).
+3. It sets `set.head` and `set.head_fence` to the raw `.max()` across whichever copies answered.
+4. If nodes 0 and 4 (holding acked lsn 10) are momentarily unreachable and only node 5 (holding an unacked divergent lsn 11 under an older fence, or a `lagging` copy) answers, `rederive_head` promotes node 5 to `in_sync` at head 11 and starts catch-up for nodes 0 and 4 from node 5.
+5. When nodes 0 and 4 return, catch-up's `divergence_point` compares them against node 5 (the source), finds them "divergent" from node 5, and rebuilds them from node 5 — discarding acked history in favor of an unacked tail.
+
+**Fix.**
+
+1. For sets with `ack > 1`, require at least `read_set_need(set.ack, set.copies)` answering non-`joining`, non-`refused_or_failed` copies before changing `set.head`; if fewer answer, leave `set.rederive = true` and retry on the next call.
+2. Apply `reference_of` (respecting `lagging` exclusion when enough others answer) instead of raw `.max()`, and verify log agreement when tips differ in fence.
+
+**Trade-offs.** Minimal; reuses the helper functions already in `writer.rs`.
+
+**Source:** [graph-copies-review](./graph-copies-review.md) M6.
+
+---
+
 ## L1. Default root credentials and plaintext transport
 
-**Severity:** Low. **Kind:** Security. **When:** Latent (dev publishes on loopback only). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Security. **When:** Latent (dev publishes on loopback only). **Status:** 🔴 Open. [Back to summary](#issues)
 
 `Config::from_env` defaults `SURREAL_USER`/`SURREAL_PASS` to `venus`/`venus`, and Compose does the same (`${SURREAL_PASS:-venus}`). Every node is a full SurrealDB server with root access on that credential, and the WebSocket and HTTP paths are plaintext unless the URL says `wss`/`https`.
 
@@ -1405,7 +2061,7 @@ flowchart LR
 
 ## L2. Numeric environment values wrap silently, and configuration knobs accept zero
 
-**Severity:** Low. **Kind:** Robustness. **When:** Latent (misconfiguration). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Robustness. **When:** Latent (misconfiguration). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** [scale.md — defaults](../scale.md#defaults). Code: `env_u64` and the `as u32` casts in [config.rs](../../../../crates/surrealastic/src/config.rs); `Writer::write`'s lease check, which compares the local clock with Postgres `lease_until`.
 
@@ -1419,7 +2075,7 @@ flowchart LR
 
 ## L3. `serve` handles only Ctrl-C
 
-**Severity:** Low. **Kind:** Robustness. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Robustness. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
 
 `main` selects on `ctrl_c()`. A supervisor's SIGTERM ends the process without `Monitor::shutdown` (which releases the monitor lease at once) and without dropping the layouts; the stand-by process waits one lease (10 s) instead of taking over at once.
 
@@ -1429,23 +2085,28 @@ flowchart LR
 
 ---
 
-## L4. The dev shape is seeded into every deployment
+## L4. The dev shape is seeded into every deployment, and `GRAPH_COPIES` is unvalidated
 
-**Severity:** Low. **Role:** Architect. **When:** Latent (production node ids or hosts differ from `0,1,2,4,5` at loopback). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Role:** Architect. **Kind:** Deployment. **When:** Latent (production node ids or hosts differ from `0,1,2,4,5` at loopback; non-dev deployments, or a misconfigured `GRAPH_COPIES`). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** [Shape](./plan.md#shape) ("In dev, `node_id` is the port minus 28730"); [Replacement and join](../scale.md#replacement-and-join) (ids from `repl_node_seq`). Code: `migrate_allocation` → `seed_nodes` on every `serve`, `ensure_wiki_pool` → `members()` from the `NODES` constant rather than `repl_node`, the fixture wiki seeded whenever nothing was carried, `LIKE` with unescaped `%`/`_` in `wiki_layout`/`copy_pairs`, and a non-UUID workspace that makes `claim_job`'s `$3::uuid` error every second — all in [allocation.rs](../../../../crates/venus-graph/src/allocation.rs).
+**Where:** [plan.md — shape](./plan.md#shape) ("In dev, `node_id` is the port minus 28730"), [plan.md step 13](./plan.md#13-step-graph-copies) ("`GRAPH_COPIES` (1 by default, 3 on this profile), `ack` a majority"), [scale.md — replacement and join](../scale.md#replacement-and-join) (ids from `repl_node_seq`). Code: `migrate_allocation` → `seed_nodes`, `GRAPH_NODES`, `graph_copies_pool`, `graph_ack`, `set_graph_copies`, `ensure_wiki_pool` → `members()` from the `NODES` constant rather than `repl_node`, `wiki_layout` / `copy_pairs` with unescaped `%`/`_`, and a non-UUID workspace that makes `claim_job`'s `$3::uuid` error every second, all in [allocation.rs](../../../../crates/venus-graph/src/allocation.rs); [docker-compose.yml](../../../../docker-compose.yml).
 
-**Flow.** Every `serve` start inserts loopback nodes `0,1,2` (and `4,5` under `GRAPH_COPIES > 1`, colliding with real ids) as `up`; a new wiki's copies are homed on them until placement moves them; the monitor probes phantoms and marks them `down`; `pool_health` is red meanwhile.
+**Flow.**
 
-**Fix.** Seed only under an explicit dev flag or when `repl_node` is empty; read members from `repl_node`; seed the fixture wiki only in tests; `left(set_id, length($1)) = $1` for the prefix matches; validate workspace ids as UUIDs at start-up. **Test:** Postgres-only: `migrate_allocation` twice with a pre-existing `repl_node` set `{"3"}` inserts no `0` row.
+1. Every `serve` start inserts loopback nodes `0,1,2` as `up`, and under `GRAPH_COPIES > 1` `seed_nodes` and `graph_copies_pool` unconditionally insert `("4", "graph", "http://127.0.0.1:28734", "4")` and `("5", "graph", "http://127.0.0.1:28735", "5")` too, colliding with real ids. In any multi-host deployment where real graph nodes were joined via `Cluster::join_node`, migrating with `GRAPH_COPIES=3` injects two bogus localhost nodes into the `graph` pool that placement will try to assign copies to.
+2. A new wiki's copies are homed on the seeded nodes until placement moves them; the monitor probes phantoms and marks them `down`; `pool_health` is red meanwhile. The fixture wiki is seeded whenever nothing was carried.
+3. `set_graph_copies` does not validate `copies` against the number of distinct zones in pool `graph` (or warn on even counts like `copies = 2`, where `graph_ack(2) = 2` gives zero fault tolerance). Setting `GRAPH_COPIES=4` on 3 nodes sets `copies = 4, ack = 3`: the set can never be green and loses writes on any single node failure.
+4. plan.md states "`GRAPH_COPIES` (1 by default, 3 on this profile)", but `docker-compose.yml` only mentions `GRAPH_COPIES=3` in a comment; there is no `venus-graph` service or env setting wired to the `graph` profile.
 
-**Source:** [scale-audit-v2](./scale-audit-v2.md) L2.
+**Fix.** Seed only under an explicit dev flag, when `repl_node` is empty, or when the `graph` pool has no non-dev nodes; read members from `repl_node`; seed the fixture wiki only in tests; validate `copies >= 1` and `copies <= distinct zones in pool graph` in `set_graph_copies` (reject `ack > available zones`); `left(set_id, length($1)) = $1` for the prefix matches ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)); validate workspace ids as UUIDs at start-up; align plan.md's wording with compose (or add `GRAPH_COPIES` to the env documentation). **Test:** Postgres-only: `migrate_allocation` twice with a pre-existing `repl_node` set `{"3"}` inserts no `0` row; `set_graph_copies(ws, 4)` on three graph zones is refused.
+
+**Merges:** scale-audit-v2 L2; graph-copies-review L1.
 
 ---
 
 ## L5. Node ids sort as text
 
-**Severity:** Low. **Kind:** Robustness. **When:** Latent (ten or more nodes). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Robustness. **When:** Latent (ten or more nodes). **Status:** 🔴 Open. [Back to summary](#issues)
 
 `repl_node.node_id` is text and `load_copies`, `pool_nodes`, and `Writer::copies_at_head` order by it, so `10` sorts before `2`. "The first copy in node order" (`verify_rows` picks its reference that way) and every `ORDER BY node_id` are then not in numeric order. Deterministic, so not a correctness bug; an `ORDER BY node_id::bigint` (ids are digits) makes the order the one people read.
 
@@ -1455,7 +2116,7 @@ flowchart LR
 
 ## L6. An epoch flip opens `in_sync` copies on empty databases
 
-**Severity:** Low. **Kind:** Robustness. **When:** Latent (every graph copy wiped and rebuilt). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Robustness. **When:** Latent (every graph copy wiped and rebuilt). **Status:** 🔴 Open. [Back to summary](#issues)
 
 `flip_epoch` inserts the new epoch's copies as `in_sync` before their databases exist. `ensure_schema` creates the databases, then `rebuild_queue` replays the history into them; until the replay ends, the copies are `in_sync` and empty, so a word search on the new epoch returns no rows from those shards with no `partial`. **Fix.** Insert the new epoch's copies as `joining` and let `rebuild_queue` (or `align_copy`) move them to `in_sync` once the replay reaches the head.
 
@@ -1465,9 +2126,9 @@ flowchart LR
 
 ## L7. SQL text and node responses reach the log
 
-**Severity:** Low. **Kind:** Security / info. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Security / info. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
 
-`query_json`, `exec`, and `raw` add the whole statement to the error context (`query {sql}`); `http::import` logs up to 400 characters of the node's response; `GraphOwner::lost` prints the tags. Read statements carry no data today, but a read built from a caller's text (M19) would, and an import response can echo rows. Keep the statement's first keyword and its length in the context, not its text; log tag counts, not tags.
+`query_json`, `exec`, and `raw` add the whole statement to the error context (`query {sql}`); `http::import` logs up to 400 characters of the node's response; `GraphOwner::lost` prints the tags. Read statements carry no data today, but a read built from a caller's text (M17) would, and an import response can echo rows. Keep the statement's first keyword and its length in the context, not its text; log tag counts, not tags.
 
 **Source:** [scale-audit-pass1](./scale-audit-pass1.md) L10.
 
@@ -1475,7 +2136,7 @@ flowchart LR
 
 ## L8. Dials have no timeout, single-flight, or negative cache; a black-holed node costs 8 s per queued entry and a paused copy hangs the job runner
 
-**Severity:** Low. **Role:** Performance. **When:** Latent (a node that drops packets without a reset: crash, pause, partition). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Role:** Performance. **When:** Latent (a node that drops packets without a reset: crash, pause, partition). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** Code: `link::cached`, `link::dial`, `Cluster::conn` in [link.rs](../../../../crates/surrealastic/src/link.rs) / [cluster.rs](../../../../crates/surrealastic/src/cluster.rs); the unbounded callers `LaneCopy::catch_up`, `fences_through`, `answers`, `rederive_head`, `common_against` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `build_copy` → `run_body`, `remove_database`, `apply_nodes` in [layout.rs](../../../../crates/surrealastic/src/layout.rs). The gate itself is [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads).
 
@@ -1496,9 +2157,9 @@ flowchart LR
 
 ## L9. Small hardening gaps
 
-**Severity:** Low. **Role:** Security / Robustness. **When:** Latent. **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Role:** Security / Robustness. **When:** Latent. **Status:** 🔴 Open. [Back to summary](#issues)
 
-- **A shared `VENUS_GRAPH_HOLDER`.** `holder_name` returns the configured name verbatim and `claim_lease` treats the same holder as a renewal; two processes with one configured name both hold one fence and are both "the writer" (monitor review H2 fixed the pid case; the configured case is unenforced). With it, a panicking job leaves the row `pending` with that fixed owner on every restart ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever), [M12](#m12-a-graph_jobs-row-is-stranded-when-its-claimant-dies)). Fix: append a per-process nonce even when configured.
+- **A shared `VENUS_GRAPH_HOLDER`.** `holder_name` returns the configured name verbatim and `claim_lease` treats the same holder as a renewal; two processes with one configured name both hold one fence and are both "the writer" (monitor review H2 fixed the pid case; the configured case is unenforced). With it, a panicking job leaves the row `pending` with that fixed owner on every restart ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever), [M11](#m11-a-graph_jobs-row-is-stranded-when-its-claimant-dies)). Fix: append a per-process nonce even when configured.
 - **Public testing surface in release builds.** `testing_copy_urls`, `testing_node_url`, `freeze_map`, `raw`, and `apply` are public in release builds: a caller can redirect reads and the root signin to any URL. Fix: gate them under `fault`.
 - **A `Notified` pinned without `enable()`.** `LaneCopy::catch_up` pins a `Notified` before the source read but never calls `enable()`, so a `notify_waiters()` before the first poll is lost and the wait can run to `SOURCE_WAIT` (8 s). The write gate has the same shape without a yield, so it is safe in practice. Fix: `wait.as_mut().enable()`.
 - **A Postgres error after the entry is issued.** `Writer::write`'s `lags` loop propagates a failed `set_copy_state` for a lagging copy with `?`, so the caller gets `Err` (and `unsettle` drops) while copies may still commit; `occupied` is never set, the copy is not settled, and the job is re-run at a new lsn — an input to [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there). Fix: log and continue, as the `mark_lagging` branch (the resend branch) in the same function does.
@@ -1510,7 +2171,7 @@ flowchart LR
 
 ## L10. `Cluster::ensure` recreates the old database name after every switch
 
-**Severity:** Low. **Role:** Architect. **When:** Latent (any copy rebuilt into a `__f{fence}` database). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Role:** Architect. **When:** Latent (any copy rebuilt into a `__f{fence}` database). **Status:** 🔴 Open. [Back to summary](#issues)
 
 `Cluster::ensure` runs `link::ensure` on `repl_set.database`, not the database a copy serves; `ensure_one` calls it at every `Layout::open`. After a copy switched to `ws_1_0__1__f7` and the old `ws_1_0` was dropped, the next open re-creates `ws_1_0` as an empty shell with a state row at 0. `built_databases` never lists the set's own name, so nothing removes it. **Fix:** pass each copy's `copy.database` to `Cluster::ensure`. **Test:** rebuild a copy, drop its old database, reopen; `INFO FOR NS` must not list the old name.
 
@@ -1520,7 +2181,7 @@ flowchart LR
 
 ## L11. The row verify pulls 50 full rows per table per copy on the probe task, serially over all sets
 
-**Severity:** Low. **Role:** Performance. **When:** Live (default `REPL_VERIFY_MS`; cost grows with tables, row size, and shard count). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Role:** Performance. **When:** Live (default `REPL_VERIFY_MS`; cost grows with tables, row size, and shard count). **Status:** 🔴 Open. [Back to summary](#issues)
 
 `Inner::verify_all` runs inline on the probe task after `probe_all`, so no probe tick happens while it runs; per set it reads `INFO FOR DB`, then per copy two `_repl:state` reads, then per table two `maint_raw` calls whose 50 rows (with heading bodies) are formatted to `String` and compared, under the 400 ms bound. A busy set moves between the before and after reads and the check is dropped. **Fix:** move `verify_all` to its own task; compare a server-side digest (`id`, `indexed_sha`, `string::len(body)`, `body_hash`, folded into one hash per table) and read full rows only after a mismatch; skip a set whose position moved since the last tick before any table read. **Test:** monitor harness with `verify = 1 s` and 50 headings × 10 KB bodies; count bytes read before and after.
 
@@ -1530,9 +2191,9 @@ flowchart LR
 
 ## L12. `query_json` makes three copies of every result set; items are cloned about eight times before the first send
 
-**Severity:** Low. **Role:** Performance. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Role:** Performance. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
 
-`link::query_json` formats each result with `value.to_string()` to compare with `"NONE"`, then clones the `Value` for `from_value`; `entries_from_log` clones the row array again; the router converts the `Value` back to a `String` and venus-graph parses it again. On the layout side `commit_chunks`, `push_item`, `push_manifest`, `group_items`, `apply_in_order`, `drain_queue`, `pack_items`, and `Body::append` each clone item bodies, and `item_bytes` measures an item by serialising it to JSON. **Fix:** test `matches!(value, Value::None)` before formatting and convert by value; iterate `&rows`; return `serde_json::Value` from `Router::read_set`; pass items by value (`Vec<Item>` through `commit_chunks`, `group_items`, `pack_items`, `shard_body`) and cache the byte length in `Body` with a no-alloc estimator. Extends [scale-audit H5](./scale-audit-pass1.md#h5-commit-chunking-is-quadratic-in-items-and-statements).
+`link::query_json` formats each result with `value.to_string()` to compare with `"NONE"`, then clones the `Value` for `from_value`; `entries_from_log` clones the row array again; the router converts the `Value` back to a `String` and venus-graph parses it again. On the layout side `commit_chunks`, `push_item`, `push_manifest`, `group_items`, `apply_in_order`, `drain_queue`, `pack_items`, and `Body::append` each clone item bodies, and `item_bytes` measures an item by serialising it to JSON. **Fix:** test `matches!(value, Value::None)` before formatting and convert by value; iterate `&rows`; return `serde_json::Value` from `Router::read_set`; pass items by value (`Vec<Item>` through `commit_chunks`, `group_items`, `pack_items`, `shard_body`) and cache the byte length in `Body` with a no-alloc estimator. Extends [H15](#h15-commit-chunking-is-quadratic-in-items-and-statements-past-256-items-about-16-ms-per-item).
 
 **Source:** [scale-audit-skilled](./scale-audit-skilled.md) L4.
 
@@ -1540,25 +2201,26 @@ flowchart LR
 
 ## L13. Small Postgres, SQL, and polling costs
 
-**Severity:** Low. **Kind:** Performance. **When:** Live. **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Performance. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
 
 - Every function in [allocation.rs](../../../../crates/venus-graph/src/allocation.rs) opens its own `PgPool::connect` and never closes it; `serve` also opens one per call to `wiki_layout`.
-- `store::layout_sets` filters with `left(set_id, length($1)) = $1`, which is not index-friendly; a `set_id >= $1 AND set_id < $1 || '{'` range (or a `db_id` column) uses the primary key. (`wiki_layout` / `copy_pairs` in Venus use `LIKE` with unescaped `%`/`_`: [M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards), [L4](#l4-the-dev-shape-is-seeded-into-every-deployment).)
+- `store::layout_sets` filters with `left(set_id, length($1)) = $1`, which is not index-friendly; a `set_id >= $1 AND set_id < $1 || '{'` range (or a `db_id` column) uses the primary key. (`wiki_layout` / `copy_pairs` in Venus use `LIKE` with unescaped `%`/`_`: [M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards), [L4](#l4-the-dev-shape-is-seeded-into-every-deployment-and-graph_copies-is-unvalidated).)
 - No index on `repl_copy(node_id)`: the monitor's per-tick `node_database` and `drained_nodes` scan the table, and `live_database` in every snapshot does too. `monitor::tick` runs `drained_nodes`, `load_nodes` and `node_database` per node every second (eight queries per second with six nodes). Fix: `CREATE INDEX IF NOT EXISTS repl_copy_node ON repl_copy (node_id)`, one query per tick for all nodes, and cache `node_database` per snapshot.
 - `store::migrate` re-runs `DROP CONSTRAINT … ADD CONSTRAINT` at every `Cluster::connect` under an `ACCESS EXCLUSIVE` lock. Fix: add a constraint only when missing.
 - `Writer::catch_up_copy` polls `is_catching` every 20 ms for the length of a catch-up; the pump wakes every 200 ms to inspect an empty queue; `wait_through` sleeps 50 ms; `probe`/`sweep`/`place` are fixed-cadence sleeps. Fix: store the running job's `done_rx` in `CopyRt`; a `Notify` for the pump.
 - `link::tls_config` reads and parses the CA file and builds a `ClientConfig` on every dial, with blocking `std::fs` on the runtime. Fix: build it once per `Cluster`.
 - `Layout::read` walks shards serially with the full timeout each (the router's `read_layout` is parallel; not used by `serve`); `Layout::open` attaches and ensures every shard set serially; `probe_set` with `commit_trimmed > 0` re-reads set and copies from Postgres and TCP-probes each copy for every shard on every tick. Fix: `JoinSet` for `read_shard`; `buffer_unordered(8)` for attach; consult the remembered cursors before the live read.
-- `search_sql` projects two `type::thing(...)` lookups per matched row before `LIMIT`, and `hydrate` overwrites both fields anyway; a hydrate that answers `behind` is treated as "no graph copy answered" and the hits are marked `unverified`. Fix: drop the two projections and batch-read `page` rows only in the `unverified` path; propagate `behind` as an error ([M16](#m16-reads-after-a-database-switch-fail-as-statement-errors-instead-of-failing-over)).
+- `search_sql` projects two `type::thing(...)` lookups per matched row before `LIMIT`, and `hydrate` overwrites both fields anyway; a hydrate that answers `behind` is treated as "no graph copy answered" and the hits are marked `unverified`. Fix: drop the two projections and batch-read `page` rows only in the `unverified` path; propagate `behind` as an error ([M14](#m14-reads-after-a-database-switch-fail-as-statement-errors-instead-of-failing-over)).
 - `store::pool_health` groups over every set of a pool on every call; it is called per health check, not per read, so this is minor.
+- The quorum wait polls every 20 ms: `Writer::fence_read_set` sleeps 20 ms on every pass, so while graph nodes are down (TCP `ECONNREFUSED` returns in under 1 ms) each waiting workspace claim attempts about 50 WebSocket dials per second per down node for the entire outage, churning sockets, logs, and CPU ([H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)). Fix: exponential backoff in `fence_read_set` when `!moved` (20 ms doubling up to `probe`, 1 s), reset whenever a copy moves or confirms; the worst-case recovery latency after a second node returns rises from 20 ms to at most 1 s while dial traffic drops 50×.
 
-**Merges:** scale-audit L5; scale-audit-skilled L7; scale-audit-v2 L7 (the monitor-tick and cadence bullets) and L8 (the `Layout::read` bullet).
+**Merges:** scale-audit L5; scale-audit-skilled L7; scale-audit-v2 L7 (the monitor-tick and cadence bullets) and L8 (the `Layout::read` bullet); graph-copies-review L2.
 
 ---
 
 ## L14. A refill reads every `_layout_item` row with its body
 
-**Severity:** Low. **Role:** Performance. **When:** Latent (a large wiki: any shard refill, or a split that fills c new sets). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Role:** Performance. **When:** Latent (a large wiki: any shard refill, or a split that fills c new sets). **Status:** 🔴 Open. [Back to summary](#issues)
 
 `ItemPages::next` pages `SELECT item, tag, rids, body, commit … FROM _layout_item:{key}.. LIMIT 500` and `build_copy` keeps `fill.holds(key)`. For a 32 → 64 split each of the 32 new sets pulls the full item table, bodies included, to keep one sixty-fourth. **Fix:** a two-phase read: page `SELECT VALUE id FROM _layout_item` only, pick this shard's keys, then fetch bodies for those keys in batches; read through the maintenance socket. **Test:** seed 20k `_layout_item` rows with 2 KB bodies, refill shard 1; under `fault` no statement may return a `body` for an even key.
 
@@ -1568,9 +2230,9 @@ flowchart LR
 
 ## L15. Design rules with no code, and `journal.rs` with no design
 
-**Severity:** Low. **Kind:** Design. **When:** Live (planned steps); Latent (journal adoption). **Status:** Open. [Back to summary](#issues)
+**Severity:** Low. **Kind:** Design. **When:** Live (planned steps); Latent (journal adoption). **Status:** 🔴 Open. [Back to summary](#issues)
 
-The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, nightly backups, the log archive, and the trim of graph logs are plan steps 14–15 and absent; `Config` carries `p95_target`, `backup_at`, and `archive_url` unused, and nothing writes `shard_count_next`. The unbounded graph log is what makes the whole-log reads ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths)) scale with history. [recover.md step 6](./recover.md#6-journal-storage) measured the segment journal; today only `journal_bench` uses it. `journal.rs` (a writer-local segment log) contradicts "the writer process holds no data" and should be removed or feature-gated until that step decides. If it is adopted: a record carries a magic word and lengths but no checksum, so a bit flip inside a body is replayed as a valid entry; `append` fsyncs per record (correct, and the reason to measure); `decode` bounds every length against the buffer (rechecked: no over-read).
+The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, nightly backups, the log archive, and the trim of graph logs are plan steps 14–15 and absent; `Config` carries `p95_target`, `backup_at`, and `archive_url` unused, and nothing writes `shard_count_next`. The unbounded graph log is what makes the whole-log reads ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point)) scale with history. [recover.md step 6](./recover.md#6-journal-storage) measured the segment journal; today only `journal_bench` uses it. `journal.rs` (a writer-local segment log) contradicts "the writer process holds no data" and should be removed or feature-gated until that step decides. If it is adopted: a record carries a magic word and lengths but no checksum, so a bit flip inside a body is replayed as a valid entry; `append` fsyncs per record (correct, and the reason to measure); `decode` bounds every length against the buffer (rechecked: no over-read).
 
 **Fix.** Mark the rules as planned steps in scale.md; gate `journal.rs`; add a CRC32C over the record before adoption; decide in recover.md step 6 whether the module is kept.
 
@@ -1578,14 +2240,167 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 
 ---
 
+## L16. `remove_copy` drops the lane while catch-up is in flight
+
+**Severity:** Low. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** `Writer::remove_copy` and `Mover::finish` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); `Layout::place_set` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
+
+**Flow.**
+
+1. `place_set` removes the `repl_copy` row first, then calls `writer.remove_copy(set_id, node)`, which removes `CopyRt` from `set.copies` and drops its channel sender `tx`.
+2. If a catch-up job was already running on that lane, it finishes its current batch (the lane task owns `rx`, not `tx`) and runs `Mover::finish`.
+3. `finish` finds no `CopyRt` in `set.copies` (so `revive = false`, harmless), calls `clear_backoff`, and if `reached >= to` calls `retain_scheduled` (harmless, since the removed copy is already gone from `set.copies`).
+4. Between `remove_copy_row` and `writer.remove_copy`, a concurrent `retain` still sees the removed copy's `applied` in `set.copies`, which can only hold the trim floor conservatively lower (safe).
+
+**Fix.**
+
+1. Optionally cancel the in-flight catch-up job when `remove_copy` is called (via a per-copy `AtomicBool` cancel flag checked alongside `job.stopped` and `job.down`), so a removed copy stops transferring batches immediately instead of wasting bandwidth until the job ends.
+
+**Trade-offs.** Small; saves wasted work when a copy is removed mid-catch-up.
+
+**Source:** [third-node-issues](./third-node-issues.md) L1.
+
+---
+
+## L17. `drained_nodes` marks an empty `draining` node `removed` on the first tick
+
+**Severity:** Low. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** `monitor::tick` in [monitor.rs](../../../../crates/surrealastic/src/monitor.rs); `store::drained_nodes` in [store.rs](../../../../crates/surrealastic/src/store.rs).
+
+**Flow.**
+
+1. At the top of every monitor tick, `drained_nodes` finds every `repl_node` with `state = 'draining'` and `NOT EXISTS (SELECT 1 FROM repl_copy WHERE node_id = n.node_id)` and immediately flips it to `removed`.
+2. If an operator calls `drain_node` on a freshly joined node before any writer's placement has assigned copies to it (or on a node whose pool currently has no sets), it flips straight to `removed` within one probe tick (1 s).
+3. This matches the plan ("When the node holds nothing, its state becomes `removed`"), and `removed` is final — worth noting so operators do not use `drain_node` expecting a pause state on an empty node.
+
+**Fix.**
+
+1. None required in code unless a grace period is desired; document in [README.md](./README.md#running-venus-graph-serve) that `drain_node` on an empty node transitions immediately to `removed` on the next monitor tick.
+
+**Trade-offs.** None.
+
+**Source:** [third-node-issues](./third-node-issues.md) L2.
+
+---
+
+## L18. `NodeState::parse` silently maps unknown text to `Down`
+
+**Severity:** Low. **When:** Latent (schema drift or manual DB edit). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** `NodeState::parse` in [place.rs](../../../../crates/surrealastic/src/place.rs).
+
+**Flow.**
+
+1. `NodeState::parse` maps `"up"`, `"suspect"`, `"draining"`, `"removed"`, and `_ => NodeState::Down`.
+2. An unexpected state value (e.g., from a future migration run against an older binary) is silently treated as `Down`: kept in rendezvous membership, never placed on for replacements, and never logged.
+
+**Fix.**
+
+1. Match `"down"` explicitly and log a warning (`eprintln!`) on any unrecognized state string before falling back to `NodeState::Down`.
+
+**Trade-offs.** None.
+
+**Source:** [third-node-issues](./third-node-issues.md) L3.
+
+---
+
+## L19. `probe_node` reads one arbitrary database and treats "does not exist" as healthy
+
+**Severity:** Low. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** `monitor::probe_node` in [monitor.rs](../../../../crates/surrealastic/src/monitor.rs); `store::node_database` in [store.rs](../../../../crates/surrealastic/src/store.rs).
+
+**Flow.**
+
+1. `store::node_database` picks `ORDER BY c.set_id LIMIT 1` — whichever copy sorts alphabetically first on that node.
+2. In `probe_node`, if querying `_repl:state` on that database returns an error containing `"does not exist"`, `probe_node` treats the probe as **good** (intended for brand-new copies whose database has not been created yet).
+3. If the alphabetically first copy on a node is mid-removal, freshly joined without its database, or lost its database on disk while `/health` still returns 200, the monitor only ever checks that one missing database and counts it healthy instead of probing an `in_sync` copy on that node.
+
+**Fix.**
+
+1. Prefer an `in_sync` copy in `store::node_database` (`ORDER BY (c.state <> 'in_sync'), c.set_id LIMIT 1`) so the monitor probes a live database whenever one exists on the node.
+
+**Trade-offs.** One extra sort key on a tiny per-node set of rows; better probe signal during joins and removals.
+
+**Source:** [third-node-issues](./third-node-issues.md) L4.
+
+---
+
+## L20. Test coverage gaps in `compose`, `third_node`, and `graph_copies`
+
+**Severity:** Low. **Kind:** Test coverage. **When:** Live. **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** [plan.md step 12](./plan.md#12-step-third-node) and [step 13](./plan.md#13-step-graph-copies) (Exit 1). Code: [compose.rs](../../../../crates/venus-graph/tests/compose.rs), [third_node.rs](../../../../crates/venus-graph/tests/third_node.rs), [graph_copies.rs](../../../../crates/venus-graph/tests/graph_copies.rs).
+
+**Flow.**
+
+1. `compose.rs` checks only three SurrealDB services (`surreal-graph`, `surreal-search-0`, `surreal-search-1`). `surreal-search-2` (`:28733`), `surreal-graph-1` (`:28734`), `surreal-graph-2` (`:28735`), and their `-init` services are not asserted for loopback-only publish, own and distinct volumes, the 1 GB cap, the `64MB` cache, user 65532, or profile isolation.
+2. `third_node.rs` does not test: a stopped writer's placement not adding or removing copies after lease loss ([C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease)); a `joining` copy on a node that drops out of `wanted` before reaching `in_sync` being garbage-collected ([M20](#m20-unwanted-joining-rows-are-never-garbage-collected)); draining when fewer than `copies` zones remain ([H17](#h17-draining-below-copies-zones-silently-shrinks-redundancy)). `no_id_reuse` calls `wipe_search` by hand before `join_node` to simulate a new disk; it does not prove what happens if an operator re-joins a machine without wiping stale databases first (or that stale databases from the old `node_id` do not interfere).
+3. `graph_copies.rs` `no_lost_ack` verifies only `_repl_log` tags (`tag_at`), not that actual graph data (`page`, `heading`, `mention`, and `TYPE RELATION` edges `contains`/`mentions`, whose import errors `http.rs` now ignores) survived the snapshot import on `:28734`. No scenario tests a takeover propagating an unacked entry that **is** the tip of the majority reference before issuing a new lsn, a takeover while `GRAPH_COPIES=3` joining copies are still empty (would have caught [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)), or `fresh_read` against a divergent copy or from all 3 copies when all are up.
+4. `graph_copies.rs` casts `&Layout` to `&'static Layout` via `unsafe` after dropping a `tokio::sync::MutexGuard` in `majority_ack` and `divergent`. It is sound today only because nothing mutates `env.layout` until the spawned task finishes or is aborted; a panic before `abort()` would be UB.
+
+**Fix.** Extend `compose.rs` to assert all six SurrealDB services under profile `graph`; add focused tests for C3 (stopped writer placement is a no-op), M22 (aborted `joining` copy is removed), H17 (drain below `copies` zones), C2 (takeover while nodes 4 and 5 are empty/`joining` and node 0 is slow/`down`), and unacked reference-tip propagation on a 3-copy graph set; in `no_lost_ack`, query `page`, `heading`, and `->contains->heading` on all three graph copies after rebuild; store `Option<Arc<Layout>>` in `Env.layout` and remove the `unsafe` casts.
+
+**Trade-offs.** Adds a few seconds to the live suite; pins the high-severity fixes and catches real regressions in snapshot import and takeover.
+
+**Merges:** third-node-issues L6; graph-copies-review L3.
+
+---
+
+## L21. `reallocate_delay` can start late when `LISTEN repl_map` is blocked
+
+**Severity:** Low. **When:** Latent (requires Postgres `LISTEN` connection down or blocked while `REPL_MAP_RELOAD_MS` is at its 30 s default). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** `Layout::open` (`place` task) and `Inner::apply_nodes` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `run_map_watch` in [cluster.rs](../../../../crates/surrealastic/src/cluster.rs).
+
+**Flow.**
+
+1. The `place` task only runs on the probe timer when `down_since` is non-empty (`if timed && !anyone_down { continue; }`).
+2. `down_since` is populated only by `apply_nodes` when `run_map_watch` publishes a `NodeSnap` (on `NOTIFY repl_map` or every `REPL_MAP_RELOAD_MS`, 30 s).
+3. If the `LISTEN` connection drops right before a node goes `down`, `down_since` stays empty until the listener reconnects or the 30 s reload fires. Once it does, `age` is read from Postgres's `state_at` (so the delay itself is not restarted), meaning the worst-case delay in noticing `down` is bounded by `min(reconnect_backoff, REPL_MAP_RELOAD_MS)`.
+
+**Fix.**
+
+1. None strictly needed — `state_at` ensures the timer does not reset, and reconnect backoff starts at 250 ms. Documenting that `REPL_MAP_RELOAD_MS` bounds fallback detection when `LISTEN` is unavailable is enough.
+
+**Trade-offs.** Polling `repl_node` every probe tick when no node is down would waste Postgres queries to save a rare reconnect race.
+
+**Source:** [third-node-issues](./third-node-issues.md) L7.
+
+---
+
+## L22. `implied_element_field` tolerates `in` and `out` for every table
+
+**Severity:** Low. **When:** Latent (if any non-relation table defines a field named `in` or `out`). **Status:** 🔴 Open. [Back to summary](#issues)
+
+**Where:** `implied_element_field` and `import_failed` in [http.rs](../../../../crates/surrealastic/src/http.rs).
+
+**Flow.**
+
+1. SurrealDB v2.7's `/export` emits `DEFINE FIELD in` and `DEFINE FIELD out` on `TYPE RELATION` tables even though `DEFINE TABLE ... TYPE RELATION` already creates them, causing `/import` to return `"The field 'in' already exists"` / `"The field 'out' already exists"`.
+2. `implied_element_field` ignores `"The field 'in' already exists"` and `"The field 'out' already exists"` unconditionally, regardless of which statement failed.
+3. If an import ever runs into a non-empty database or a schema conflict on a regular table field named `in` or `out`, that error is silently ignored.
+
+**Fix.**
+
+1. Keep the tolerance, and tighten it only if needed by inspecting the export statements (or stripping duplicate implied `DEFINE FIELD in/out ON <relation_table>` lines during export/import, or matching SurrealDB's behavior per version in a test). Also ensure the import target is always a freshly created empty database (already true in `LaneCopy::snapshot`).
+
+**Trade-offs.** On a freshly created empty database, the practical risk is low; documenting the assumption and testing relation-table row survival (L20) is sufficient unless non-relation tables add `in`/`out` fields.
+
+**Source:** [graph-copies-review](./graph-copies-review.md) L4.
+
+---
+
 ## Cross-role failure chains
 
 Each chain was verified in source; the linked issues carry the fix.
 
-1. **Text classification → self-fencing → no recovery.** An engine error echoing the word `fenced` ([M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text)) stops the writer for every set; the renew loop exits and the lease lapses within 10 s; the process never re-opens its layouts ([H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor)), so a single-process deployment loses writes until a restart while looking healthy.
-2. **Unbounded log → whole-log read → cap → misclassified error.** The graph log is untrimmed by design; `report_lost` and `fences_through` read it whole ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths)); past 64 MiB the SDK resets the socket and reports `Db(Io(…))`, which [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes) turns into a refusal — so a divergent copy on a long-lived wiki is "refused" by its own rebuild and a behind copy is caught up without a divergence check.
+1. **Text classification → self-fencing → no recovery.** An engine error echoing the word `fenced` ([M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text)) stops the writer for every set; the renew loop exits and the lease lapses within 10 s; the process never re-opens its layouts ([H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)), so a single-process deployment loses writes until a restart while looking healthy.
+2. **Unbounded log → whole-log read → cap → misclassified error.** The graph log is untrimmed by design; `report_lost` and `fences_through` read it whole ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point)); past 64 MiB the SDK resets the socket and reports `Db(Io(…))`, which [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes) turns into a refusal — so a divergent copy on a long-lived wiki is "refused" by its own rebuild and a behind copy is caught up without a divergence check.
 3. **Shared gate → head-of-line blocking → wrong verdicts.** One mutex per node ([H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads)) puts every request behind slice reads, refills and big entries; the 400 ms claim read then counts a busy copy as `Miss`, the 2 s router read ejects a healthy node, and the 400 ms maintenance bound ([H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands)) cancels the very delete that would shrink the log.
-4. **Crash mid-claim → stranded queue.** A panic in `project` ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever)) or a kill between `claim_job` and its release leaves `owner` set; neither the next holder nor the sidecar's flush can reclaim it ([M12](#m12-a-graph_jobs-row-is-stranded-when-its-claimant-dies)).
+4. **Crash mid-claim → stranded queue.** A panic in `project` ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever)) or a kill between `claim_job` and its release leaves `owner` set; neither the next holder nor the sidecar's flush can reclaim it ([M11](#m11-a-graph_jobs-row-is-stranded-when-its-claimant-dies)).
 5. **Deployment delta → total outage.** A hostname or `wss://` URL makes `node_ready` false for every node; the monitor and the layout agree that everything is `down` and writes and reads stop ([H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal)).
 6. **Chunk cliff → stalled writer → renewal noise.** Past 256 items the commit costs ~16 ms per item of CPU before the first entry is sent ([H15](#h15-commit-chunking-is-quadratic-in-items-and-statements-past-256-items-about-16-ms-per-item)); during that time the job holds the claim, `graph_jobs` is re-queued on any interruption, and the `_layout_commit` rows of a partially committed job strand on a later-chunk failure ([H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard)).
 
@@ -1601,18 +2416,18 @@ Edge-case tests derived from the Domain Context Profile and executed during the 
 | E4 | H13 | 20 entries of 3.9 MiB, B lagging, `catch_up` (17 entries as the control) | Confirmed | `catch_up()` → `Err(catch-up source read …)`; B stayed `lagging` at `_repl:state (0,0,1)` for 25 s, `catch_up_reads = [(1, 20)]`; the 17-entry control caught up in 21 s |
 | E5 | H15 | `commit_chunks` on 250, 500, 1 000, 2 000 Venus-shaped items | Confirmed | 0.04 s; 7.86 s; 16.20 s; 31.83 s — a cliff past 256, then ~16 ms per item |
 | E6 | H11 | 12 000 entries on two copies, `retain` twice | Confirmed | `Ok(())` in 1.0 s each, `trims +0`, all 11 998 rows still present |
-| E7 | M12 | `claim_job` as A, move the lease to B, claim as B, repeat after a coalescing upsert | Confirmed | `Some`, then `None`, then `None`; row `pending`, owner `holder-a` |
+| E7 | M11 | `claim_job` as A, move the lease to B, claim as B, repeat after a coalescing upsert | Confirmed | `Some`, then `None`, then `None`; row `pending`, owner `holder-a` |
 | E8 | M1 | `ack = 0` set with `RejectBodyAlways`; `shard_for(1, 0)` | Confirmed | `write` → `Ok(1)`, `_repl:state (0,0,1)`, no log row, copy `refused`; `shard_for` panics |
 | E9 | H1 | `Router::read_set` with `THROW "connection closed"`, then a plain read | Confirmed | `Err("timeout")`, then `Err("behind")` — the node was ejected |
-| E10 | M18 | `import_failed` on two truncated JSON bodies | Confirmed | `false` (accepted) for both; a real `ERR` → `true` |
+| E10 | M16 | `import_failed` on two truncated JSON bodies | Confirmed | `false` (accepted) for both; a real `ERR` → `true` |
 | E11 | L8 | `Cluster::conn` to a black-holed address under a 3 s timeout | Confirmed | Did not return within 3 s |
 | E12 | H10 | Eight concurrent `SLEEP 500ms` on one node through `raw` | Confirmed | 4.04 s (serialised; ~0.5 s if multiplexed) |
 | E13 | M6 | `run_job` with duplicate block ids ×3; a block id `h-2` in a spawned task | Confirmed | `Err("heading block id h2 repeats")`, `attempts` 1→3, row `pending`; `h-2` panicked at `project.rs` `quoted_bare`, row left `pending` with `owner` set |
-| E14 | M11 | Old writer `force_lagging` after the lease moved to a new holder | Confirmed | `repl_copy.state` became `lagging` |
+| E14 | C3 | Old writer `force_lagging` after the lease moved to a new holder | Confirmed | `repl_copy.state` became `lagging` |
 | E15 | M2 | `raw` with a namespace containing `⟩; USE DB …; REMOVE TABLE victim; USE NS ⟨` | Confirmed | Returned `1`; `victim` table removed on the node |
 | E16 | H7 | `node_ready` on six URL forms of the live node | Confirmed | `true` for `IP:port` and `http://IP:port`; `false` in microseconds for `ws://`, `wss://`, `localhost`, `http://localhost` |
 | E17 | C2 | Three graph copies, two wiped, the third paused at the claim | Blocked | Needs the `GRAPH_COPIES=3` harness; sketch kept under C2 |
-| E18 | M18 | Truncated import under a real TLS listener | Blocked | Needs TLS infra; the classifier is covered by E10 |
+| E18 | M16 | Truncated import under a real TLS listener | Blocked | Needs TLS infra; the classifier is covered by E10 |
 
 ## Coverage map
 
@@ -1623,21 +2438,22 @@ From the third pass's scenario-to-test mapping ("name" means the test was locate
 | Step 4 placement, weight, zones, draining, body rule | `pure.rs`: `placement`, `weight`, `zones`, `draining`, `body_rule` | homes, zone rule, the five refusals | `SET n = n + 1` not refused ([M3](#m3-the-body-rule-is-a-denylist-of-four-patterns)) |
 | Step 4 lease, fenced, gap, already, divergent, atomic, range read, ack policy, one in flight, lag, TLS | `live.rs`: `lease`, `fenced`, `gap_already_divergent_atomic`, `range_read`, `ack_policy`, `one_copy_down`, `one_in_flight`, `lag_max`, `tls` (names) | step 4 scenarios | TLS covers `dial_wss` only; `node_ready` with `wss://` or a hostname untested ([H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal)) |
 | Step 5 modulo, dual, entry limit, paged reads, commit returns, queue order, key collision, cursor, fresh read, refill | `layout.rs`: `modulo`, `dual_grouping`, `entry_limit`; `layout_live.rs`: `commit_returns_and_queued_apply`, `queue_order_under_revive`, `item_table_collision_and_delete`, `cursor_and_fresh_read`, `empty_shard_refills_from_the_commit_set`, `refill_applies_commits_after_l0` (names) | queue semantics, refill, cursor | multi-chunk commit failure untested ([H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard)); jobs past 300 small docs untested ([H15](#h15-commit-chunking-is-quadratic-in-items-and-statements-past-256-items-about-16-ms-per-item)) |
-| Step 6–7 project, job release, serve | `project.rs`: `project_live` (body), `graph_not_acked_job` (body), `serve_holds` (name); `enqueue.rs`: `row_after_flush`, `cluster_down`, `one_claim` (bodies) | outcomes on real copies; release on a clean failure | crash between claim and release untested ([M12](#m12-a-graph_jobs-row-is-stranded-when-its-claimant-dies)); standby takeover never asserted ([H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor)) |
+| Step 6–7 project, job release, serve | `project.rs`: `project_live` (body), `graph_not_acked_job` (body), `serve_holds` (name); `enqueue.rs`: `row_after_flush`, `cluster_down`, `one_claim` (bodies) | outcomes on real copies; release on a clean failure | crash between claim and release untested ([M11](#m11-a-graph_jobs-row-is-stranded-when-its-claimant-dies)); standby takeover never asserted ([H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)) |
 | Step 8–9 router | `query.rs`: `merged_words`, `one_doc`, `exact_lookup`, `spread`, `failover`, `hedge`, `fresh_read`, `partial`, `pack_lag`, `graph_down`, `dropped_hit`, `postgres_down`, `map_reload` (names) | router outcomes incl. Postgres down | `one_doc` asserts elapsed < 3.5 s |
-| recover 1–5 catch-up, snapshot stages, occupied lsn, hole, takeover | `recover.rs`: `catch_up`, `batch`, `wiped_trimmed`, `l0_before_export`, `source_too_low`, `occupied_lsn_holds_the_set`, `refused_copy`, `hole`, `fence_first`, `takeover`, `a_divergent_tip_is_quarantined` (names) | stage machine, fence-first, ack gate | whole-log reads only on tiny logs ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths)); slices over 64 MiB untested ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)) |
-| recover 7–8 divergence, shard repair | `recover.rs`: `behind_is_catch_up`, `common_point`, `extra_row_gone`, `lost_before_remove`, `hole_skipped`, `version_mismatch`, `schema_drift`, `rejected_after_rebuild`, `shard_divergent`, `queued_takeover`, `acked_copy_gone` (names) | detect, rebuild, ladder, refill not sibling | a refusal on replay untested ([M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder)); wiped majority with a silent survivor untested ([C2](#c2-a-silent-survivor-of-a-wiped-graph-majority-is-rebuilt-from-an-empty-reference-and-destroyed)) |
+| recover 1–5 catch-up, snapshot stages, occupied lsn, hole, takeover | `recover.rs`: `catch_up`, `batch`, `wiped_trimmed`, `l0_before_export`, `source_too_low`, `occupied_lsn_holds_the_set`, `refused_copy`, `hole`, `fence_first`, `takeover`, `a_divergent_tip_is_quarantined` (names) | stage machine, fence-first, ack gate | whole-log reads only on tiny logs ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point)); slices over 64 MiB untested ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)) |
+| recover 7–8 divergence, shard repair | `recover.rs`: `behind_is_catch_up`, `common_point`, `extra_row_gone`, `lost_before_remove`, `hole_skipped`, `version_mismatch`, `schema_drift`, `rejected_after_rebuild`, `shard_divergent`, `queued_takeover`, `acked_copy_gone` (names) | detect, rebuild, ladder, refill not sibling | a refusal on replay untested ([M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder)); wiped majority with a silent survivor untested ([C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)) |
 | recover 9 retention | `recover.rs`: `retention`, `retention_cap`, `refill_after_trim`, `the_log_size_alert`, `rows_that_differ_are_found_and_rebuilt` (names) | trim rules on ≤ 100 entries | ranges past a few thousand entries untested ([H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands)); `_layout_commit` on graph sets untested ([H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)) |
-| Step 11 monitor, step 12 third node, step 13 graph copies | `monitor.rs`: `monitor_states`, `sweep`, `one_monitor`, `down_skips`, `red` (bodies); `third_node.rs`: all nine scenarios (bodies); `graph_copies.rs`: `majority_ack`, `no_lost_ack`, `divergent`, `short_of_ack`, `quorum_wait`, `fresh_read` (bodies) | states, health, rendezvous, replacement, ack 2 of 3, `lost` re-run | a stale writer writing copy state untested ([M11](#m11-copy-state-writes-are-not-lease-guarded-and-a-fenced-layout-keeps-writing)) |
+| Step 11 monitor, step 12 third node, step 13 graph copies | `monitor.rs`: `monitor_states`, `sweep`, `one_monitor`, `down_skips`, `red` (bodies); `third_node.rs`: all nine scenarios (bodies); `graph_copies.rs`: `majority_ack`, `no_lost_ack`, `divergent`, `short_of_ack`, `quorum_wait`, `fresh_read` (bodies) | states, health, rendezvous, replacement, ack 2 of 3, `lost` re-run | a stale writer writing copy state untested ([C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease)) |
 
 | Step 6 `Entry limit` (300 small docs → 2 entries) | Chunking by item count | A later chunk's failure is not exercised ([H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard)); the cut at statement boundaries inside one document is not asserted; nothing past 300 small docs is timed ([H15](#h15-commit-chunking-is-quadratic-in-items-and-statements-past-256-items-about-16-ms-per-item)) |
 | Step 10 `Atomic`, `Already`, `Fenced` | The guard's replies on a direct send | No test sends a *different* body at an lsn a copy already holds ([C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there)) |
 | Step 10 catch-up tests | Replay from a source copy's log | No test plants a corrupt or reserved-table body in the source log ([H5](#h5-a-body-read-from-a-peer-is-replayed-under-the-writers-fence-with-only-the-denylist), [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table)) |
 | Step 10 `rows_that_differ_are_found_and_rebuilt` | `verify_rows` finds an edited row | No test gives the reference a hostile table list ([H4](#h4-verify_rows-splices-table-names-a-peer-returns-into-sql-sent-to-other-copies)); no test on a large set under the 400 ms bound ([H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands), [L11](#l11-the-row-verify-pulls-50-full-rows-per-table-per-copy-on-the-probe-task-serially-over-all-sets)) |
-| Step 11 `Sweep` | A moved position is stored | Not that position writes stay off the notify path ([M15](#m15-the-position-sweep-fires-notify-repl_map-for-every-moved-copy-every-process-reloads-the-whole-map)) |
-| Step 12 `Restart in delay`, `Draining` | Copies move after the delay | No test for a copy that reports a huge fence ([H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever)), `ack = 0` ([M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics)), or a shard entry every copy refuses ([M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever)) |
+| Step 11 `Sweep` | A moved position is stored | Not that position writes stay off the notify path ([H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops)) |
+| Step 12 `Restart in delay`, `Draining` | Copies move after the delay | No test for a copy that reports a huge fence ([H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever)), `ack = 0` ([M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics)), a drain below `copies` zones ([H17](#h17-draining-below-copies-zones-silently-shrinks-redundancy)), or a shard entry every copy refuses ([M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever)) |
+| Step 12 all nine scenarios; step 13 six scenarios | Third node, replacement, draining, removal; `ack` 2 of 3, `lost` re-run, fresh read | A stopped writer's placement untested ([C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease)); a takeover while joining copies are empty untested ([C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)); a joining copy snapshotting above the threshold untested ([H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish)); see [L20](#l20-test-coverage-gaps-in-compose-third_node-and-graph_copies) |
 
-**Rules with no test located:** reply and error classification by text ([M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text), [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes)); degenerate `ack` / `shard_count` rows ([M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics)); the HTTP import classifier ([M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)); `quote_ident` with `⟩` ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)); a `joining` copy never a source; catch-up refusal on replay ([M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder)).
+**Rules with no test located:** reply and error classification by text ([M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text), [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes)); degenerate `ack` / `shard_count` rows ([M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics)); the HTTP import classifier ([M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)); `quote_ident` with `⟩` ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)); a `joining` copy never a source; catch-up refusal on replay ([M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder)).
 
 ## Timing dependent tests
 
@@ -1658,36 +2474,55 @@ From the senior pass; the most fragile first.
 
 Taken decisions and proposed fixes, to land in the design when they are written:
 
-- [scale.md — defaults](../scale.md#defaults): `REPL_CATCHUP_BYTES` ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)); `REPL_LOG_ALERT_BYTES` ([H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)); a per-item size cap under `REPL_ENTRY_BYTES` ([H2](#h2-one-oversized-document-wedges-a-wikis-writes)); `REPL_SPOOL_DIR` if a spool stays ([M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)); the reader credential pair ([M20](#m20-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only)); the SDK's 64 MiB `max_message_size`, named once it is set explicitly ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)); per-knob minimums ([L2](#l2-numeric-environment-values-wrap-silently-and-configuration-knobs-accept-zero)).
-- [scale.md — protocol](../scale.md#protocol): the probe resolves host names and speaks TLS ([H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal)); guard replies carry a marker ([M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text)); "requests multiplexed" is not what `Conn::gate` does, and with D4 taken becomes "live entries alone on the gated socket; maintenance traffic on a per-node pool; a per-node throughput bound" ([H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads), D4 taken).
-- [scale.md — guarded write](../scale.md#guarded-write): the `already` branch compares a body digest; `_repl_log` gains that field ([C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there), D2 taken); errors are classified by variant, not by text ([H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes)).
-- [scale.md — when a write does not reach ack](../scale.md#when-a-write-does-not-reach-ack): a transport miss on a sent lane is an unknown outcome. The lsn stays occupied and the same body is resent until ack. The head is not rolled back (D1 taken, [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there)).
-- [scale.md — write path](../scale.md#write-path): each commit chunk fans out when it commits, and chunks split at document boundaries (D3 taken, [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard)); step 1 "nothing is sent to a shard" holds for one-chunk jobs only until [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard) lands, and `Layout::write`'s own "a larger job is several entries … the shards apply once" is not in the design; a shard entry every copy refuses is parked and reported only once D6 is taken ([M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever)); step 4 "the write path reads only memory … drains that shard's queue first" is not what `trimmed_behind` does ([M13](#m13-the-shard-backlog-is-unbounded-in-memory-loaded-whole-at-takeover-and-drained-inline-on-the-write-path)).
+The doc lines of the taken decisions landed in [scale.md](../scale.md), [recover.md](./recover.md), [divergence.md](./divergence.md), and the READMEs on 2026-12-06, each marked "audit Dn" where it sits in the design; the code changes they describe are still open in the issues above.
+
+**Landed (2026-12-06):**
+
+- [scale.md — when a write does not reach ack](../scale.md#when-a-write-does-not-reach-ack): a transport miss on a sent lane is an unknown outcome; the lsn stays occupied and the same body is resent until ack; the head moves back only on a body rejection from every copy (D1, [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there)).
+- [scale.md — the log and guarded write](../scale.md#guarded-write): `_repl_log` stores a body digest that `already` compares; a body read back from a peer is checked before replay (D2, [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there), [H5](#h5-a-body-read-from-a-peer-is-replayed-under-the-writers-fence-with-only-the-denylist), [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table)).
+- [scale.md — write path](../scale.md#write-path): each commit entry fans out as it acks, cut at item boundaries (D3, [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard)); a shard entry every copy refuses is parked, the set is yellow (D6, [M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever)).
+- [scale.md — protocol](../scale.md#protocol): live entries alone on the gated connection, maintenance reads on a per-node pool, timeouts from the send (D4, [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads), [H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)).
+- [scale.md — Postgres tables](../scale.md#postgres-tables): the fence raise is bounded (D5, [H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever)).
+- [scale.md — writer takeover](../scale.md#writer-takeover) and [restore table](../scale.md#restore-case-by-case): the read set counts non-`joining` copies that hold a state row (D15); a set short of its majority gates its writes while router, monitor, and other workspaces run (D11); a survivor is `failed`, never rebuilt (D8); a fenced layout stops and `serve` re-claims (D10). [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference), [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease), [H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything).
+- [scale.md — log retention](../scale.md#log-retention) and [recover.md step 9](./recover.md#9-retention): `_layout_commit` on a graph commit set is trimmed by its own floor; `_repl_log` waits for step 14 (D9, [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)).
+- [scale.md — replacement and join](../scale.md#replacement-and-join) and the [README](./README.md#running-venus-graph-serve): a drain keeps `copies` `in_sync` copies or refuses (D12, [H17](#h17-draining-below-copies-zones-silently-shrinks-redundancy)); `ack` follows the copies (D14, [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish)); a stopped layout writes nothing (D10, [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease)).
+- [scale.md — divergence](../scale.md#divergence) and [divergence.md step 4](./divergence.md#4-commit-lost): `lost` receives the item ids of the discarded tail (D16, [M22](#m22-lost-cannot-re-run-the-lost-docs-in-production)).
+- Restatements amended by the spec-sync run of 2026-12-06 (`.review-work/scale-audit/06-spec-sync.md`): [recover.md step 3](./recover.md#3-occupied-lsn) (D1) and [step 5](./recover.md#5-takeover) (D5, D15, D11, D8); divergence.md's steps table and [step 7](./divergence.md#2-detect) (D16, D8); plan.md [step 4](./plan.md#4-step-repl-core) (D2, D4), [step 5](./plan.md#5-step-layout) (D3, D6), and the [step 10](./plan.md#10-step-recover) Do-not (D9); scale.md's `draining` and `GRAPH_COPIES` rows (D12, D14); the README's rebuild table (D1, D6, D8).
+
+**Still to land (fixes without a decision, and the open D7 and D13):**
+
+- [scale.md — defaults](../scale.md#defaults): `REPL_CATCHUP_BYTES` ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)); `REPL_LOG_ALERT_BYTES` ([H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)); a per-item size cap under `REPL_ENTRY_BYTES` ([H2](#h2-one-oversized-document-wedges-a-wikis-writes)); `REPL_SPOOL_DIR` if a spool stays ([M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)); the reader credential pair ([M18](#m18-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only)); the SDK's 64 MiB `max_message_size`, named once set explicitly ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)); per-knob minimums ([L2](#l2-numeric-environment-values-wrap-silently-and-configuration-knobs-accept-zero)).
+- [scale.md — protocol](../scale.md#protocol): the probe resolves host names and speaks TLS ([H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal)); guard replies carry a marker ([M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text)).
+- [scale.md — guarded write](../scale.md#guarded-write): errors are classified by variant, not by text ([H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes)).
+- [scale.md — write path](../scale.md#write-path): "nothing is sent to a shard" holds per entry, and `Layout::write`'s "the shards apply once" is not in the design ([H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard)); the write path drains a bounded backlog ([M12](#m12-the-shard-backlog-is-unbounded-in-memory-loaded-whole-at-takeover-and-drained-inline-on-the-write-path)).
 - [scale.md — catch-up](../scale.md#catch-up): slices are bounded by bytes as well as count ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)).
-- [scale.md — Postgres tables](../scale.md#postgres-tables): `ack BETWEEN 1 AND copies`, `shard_count > 0` constraints ([M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics)); the fence raise is bounded ([H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever)); `namespace`, `database`, and `node_id` are validated ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)).
-- [scale.md — refused body](../scale.md#refused-body): repairs retry with backoff; `refused_again` copies are replaced after the delay ([M8](#m8-repairs-have-no-retry-and-refused_again-is-never-repaired-or-replaced)); a refusal on replay enters the ladder ([M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder)); the snapshot is checked for truncation before the switch ([M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)).
-- [scale.md — guarded write, body rule](../scale.md#guarded-write): the allowlist and the refused session variables ([M3](#m3-the-body-rule-is-a-denylist-of-four-patterns)); `rids` are record ids of non-`_` tables ([M4](#m4-rids-are-deleted-with-no-table-allowlist)); the invariant "same result when applied twice" is enforced only for the five listed forms ([M3](#m3-the-body-rule-is-a-denylist-of-four-patterns)).
-- [scale.md — log retention](../scale.md#log-retention): say whether `_layout_commit` on a graph set is trimmed before step 14 (D9, [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)); the age cut is a field scan until it is rewritten, and the trim runs under a budget that lets it land ([H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands)); the commit-set body layout follows D7 ([H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)).
-- [scale.md — divergence](../scale.md#divergence) and [divergence.md step 2](./divergence.md#2-detect): "walking down from `tip`" — the code reads the whole log first; when `report_lost` fails, `lost` is never called, which the doc does not contemplate ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths)).
-- [scale.md — Writer takeover](../scale.md#writer-takeover) and [Restore, case by case](../scale.md#restore-case-by-case): add "a majority wiped, the last copy silent" ([C2](#c2-a-silent-survivor-of-a-wiped-graph-majority-is-rebuilt-from-an-empty-reference-and-destroyed), D8); "Copy state is written by that wiki's writer" needs the lease predicate to be true ([M11](#m11-copy-state-writes-are-not-lease-guarded-and-a-fenced-layout-keeps-writing)); an epoch's copies start as `joining`, not `in_sync` ([L6](#l6-an-epoch-flip-opens-in_sync-copies-on-empty-databases)).
-- [recover.md step 3](./recover.md#3-occupied-lsn) and [step 4](./recover.md#4-hole): the resource-error list is a substring list that misses the engine's own texts ([H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes)); [step 5](./recover.md#5-takeover) Done: `unseen_since` is not reset as described ([L9](#l9-small-hardening-gaps)); [Retention](./recover.md#9-retention): the trim must land under its budget ([H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands)).
-- [README — Running `venus-graph serve`](./README.md#running-venus-graph-serve): workspace ids and node ids are validated ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)); the default credentials are refused off loopback ([L1](#l1-default-root-credentials-and-plaintext-transport)); "stands by for … any writer lease that expires" is not implemented ([H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor)); `REPL_TLS_CA` "empty uses the default web PKI roots" is false ([H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal)).
-- [plan.md step 6](./plan.md#6-step-project): add `block_id` validation and an attempt cap to the "failure that would repeat" rule ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever)); [step 7](./plan.md#7-step-enqueue): a crashed claimant's row is not reclaimable ([M12](#m12-a-graph_jobs-row-is-stranded-when-its-claimant-dies)); [step 13 Non-goals](./plan.md#non-goals): "the hook restores from backup, then re-runs fixture jobs" — `GraphOwner::rebuild` is a no-op until step 14 (only `lost` re-queues) ([C2](#c2-a-silent-survivor-of-a-wiped-graph-majority-is-rebuilt-from-an-empty-reference-and-destroyed)); steps 14–15 are where the missing rules of [L15](#l15-design-rules-with-no-code-and-journalrs-with-no-design) land.
-- [plan.md — shape](./plan.md#shape): the dev shape is seeded into every deployment until fixed ([L4](#l4-the-dev-shape-is-seeded-into-every-deployment)).
+- [scale.md — Postgres tables](../scale.md#postgres-tables): `ack BETWEEN 1 AND copies`, `shard_count > 0` constraints ([M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics)); `namespace`, `database`, and `node_id` are validated ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)).
+- [scale.md — refused body](../scale.md#refused-body): repairs retry with backoff; `refused_again` copies are replaced after the delay; a copy switched to its rebuilt database is `lagging`, never left `failed` ([M8](#m8-repairs-have-no-retry-refused_again-is-never-repaired-or-replaced-and-a-rebuild-stopped-by-node-is-down-strands-the-copy-failed)); a refusal on replay enters the ladder ([M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder)); the snapshot is checked for truncation before the switch ([M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)).
+- [scale.md — body rule](../scale.md#guarded-write) (the body rule paragraph): the allowlist and the refused session variables ([M3](#m3-the-body-rule-is-a-denylist-of-four-patterns)); `rids` are record ids of non-`_` tables ([M4](#m4-rids-are-deleted-with-no-table-allowlist)); the invariant "same result when applied twice" is enforced only for the five listed forms ([M3](#m3-the-body-rule-is-a-denylist-of-four-patterns)).
+- [scale.md — log retention](../scale.md#log-retention): the age cut is a field scan until rewritten, and the trim runs under a budget that lets it land ([H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands)); D7 stays open until step 14 ([H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)).
+- [scale.md — divergence](../scale.md#divergence) and [divergence.md step 2](./divergence.md#2-detect): the code reads the whole log first ([H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point)); a late `divergent` reply is handled on every set ([M23](#m23-late-divergent-on-a-graph-set-is-dropped-by-settle_late)); a `divergent` reply never rebuilds on the write path ([H19](#h19-a-divergent-reply-before-ack-rebuilds-inline-on-the-write-path)); `common` is computed against the snapshot's own source ([M24](#m24-common_against-picks-the-first-in_sync-copy-in-map-order-and-can-skip-lost)).
+- [scale.md — writer takeover](../scale.md#writer-takeover): `rederive_head` applies the same read-set and reference rules ([M25](#m25-rederive_head-bypasses-quorum-and-extra-tail-rules)); an epoch's copies start as `joining`, not `in_sync` ([L6](#l6-an-epoch-flip-opens-in_sync-copies-on-empty-databases)).
+- [scale.md — replacement and join](../scale.md#replacement-and-join), [plan.md step 12](./plan.md#12-step-third-node), [plan.md step 13](./plan.md#13-step-graph-copies): "filled by snapshot" versus "replay when lsn 1 is retained" until D13 is taken ([H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish), D13 open); unwanted `joining` rows are removed before the `ready` gate ([M20](#m20-unwanted-joining-rows-are-never-garbage-collected)); `remove_copy_row` locks the set ([M21](#m21-remove_copy_rows-never-the-last-copy-subquery-races-under-read-committed)).
+- [scale.md — failure detection](../scale.md#failure-detection): "Postgres is written only when a copy changes state" needs row-level triggers ([H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops)); a drain on an empty node goes straight to `removed` ([L17](#l17-drained_nodes-marks-an-empty-draining-node-removed-on-the-first-tick)); `probe_node` prefers an `in_sync` copy's database ([L19](#l19-probe_node-reads-one-arbitrary-database-and-treats-does-not-exist-as-healthy)).
+- [recover.md step 3](./recover.md#3-occupied-lsn) and [step 4](./recover.md#4-hole): the resource-error list is a substring list that misses the engine's own texts ([H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes)); [step 5](./recover.md#5-takeover) Done: `unseen_since` is not reset as described ([L9](#l9-small-hardening-gaps)); [retention](./recover.md#9-retention): the trim must land under its budget ([H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands)).
+- [README — Running `venus-graph serve`](./README.md#running-venus-graph-serve): workspace ids and node ids are validated ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards)); the default credentials are refused off loopback ([L1](#l1-default-root-credentials-and-plaintext-transport)); `REPL_TLS_CA` "empty uses the default web PKI roots" is false ([H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal)); note how `GRAPH_COPIES=3` is enabled, since compose does not run `venus-graph serve` ([L4](#l4-the-dev-shape-is-seeded-into-every-deployment-and-graph_copies-is-unvalidated)).
+- [plan.md step 6](./plan.md#6-step-project): `block_id` validation and an attempt cap in the "failure that would repeat" rule ([M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever)); [step 7](./plan.md#7-step-enqueue): a crashed claimant's row is not reclaimable ([M11](#m11-a-graph_jobs-row-is-stranded-when-its-claimant-dies)); [step 13 Non-goals](./plan.md#non-goals): `GraphOwner::rebuild` is a no-op until step 14 ([C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)); steps 14–15 are where the missing rules of [L15](#l15-design-rules-with-no-code-and-journalrs-with-no-design) land.
+- [plan.md — shape](./plan.md#shape): the dev shape is seeded into every deployment until fixed ([L4](#l4-the-dev-shape-is-seeded-into-every-deployment-and-graph_copies-is-unvalidated)).
 
 
 ## Escalation
 
-The security lens found more than a couple of real vulnerability classes rather than robustness gaps — reply and error classification by text at the SurrealDB boundary ([H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes), [M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text)), unguarded copy-state writes from a stale writer ([M11](#m11-copy-state-writes-are-not-lease-guarded-and-a-fenced-layout-keeps-writing)), and injection sinks at the map and API boundaries ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards), [M20](#m20-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only)). The trust boundary that changed most with steps 10–13 is the one between SurrealDB replies and the writer's state machine; this target should be escalated to `security-audit-review`, with taint tracking from `SendError` and `parse_reply` through `classify` to `repl_copy.state`, once H1 and M5 are fixed so the audit reviews the variant-based classifier rather than the substring one.
+The security lens found more than a couple of real vulnerability classes rather than robustness gaps — reply and error classification by text at the SurrealDB boundary ([H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes), [M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text)), unguarded copy-state writes from a stale writer ([C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease)), and injection sinks at the map and API boundaries ([M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards), [M18](#m18-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only)). The trust boundary that changed most with steps 10–13 is the one between SurrealDB replies and the writer's state machine; this target should be escalated to `security-audit-review`, with taint tracking from `SendError` and `parse_reply` through `classify` to `repl_copy.state`, once H1 and M5 are fixed so the audit reviews the variant-based classifier rather than the substring one.
 
 ## Merged issue index
 
-Where each item of this file comes from: [scale-audit-pass1](./scale-audit-pass1.md) ("pass 1", the first audit), [scale-audit-skilled](./scale-audit-skilled.md) ("skilled"), and [scale-audit-v2](./scale-audit-v2.md) ("v2"), by their old ids. An old id in those files maps to the item on its row here.
+Where each item of this file comes from, by the old ids of the five records: [scale-audit-pass1](./scale-audit-pass1.md) ("pass 1", the first audit), [scale-audit-skilled](./scale-audit-skilled.md) ("skilled"), [scale-audit-v2](./scale-audit-v2.md) ("v2"), [third-node-issues](./third-node-issues.md) ("third-node", the plan step 12 review), and [graph-copies-review](./graph-copies-review.md) ("graph-copies", the plan step 13 review). An old id in those files maps to the item on its row here. Items of the 2026-12-05 version of this file keep their ids, except that its M11 is now [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease), its M15 is now [H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops), and the Mediums after them moved down by one.
 
 | Item | Title | Merged from |
 | --- | --- | --- |
 | [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there) | A rolled-back lsn is reissued while a copy may hold the first body; the guard's `already` drops the second body there | skilled C1 |
-| [C2](#c2-a-silent-survivor-of-a-wiped-graph-majority-is-rebuilt-from-an-empty-reference-and-destroyed) | A silent survivor of a wiped graph majority is rebuilt from an empty reference and destroyed | v2 C1 |
+| [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference) | Empty or `joining` copies count as the takeover quorum, and a silent survivor of a wiped majority is rebuilt from an empty reference | v2 C1, graph-copies C1 |
+| [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease) | A fenced writer's layout keeps acting: placement and probe write copy state and membership, and drop databases, without the lease | v2 M3, third-node C1, third-node M1, third-node M2 |
 | [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes) | Engine, I/O, and statement errors are classified by substring: engine errors count as body rejections and link words eject nodes | pass 1 L3, v2 H3, v2 L1 |
 | [H2](#h2-one-oversized-document-wedges-a-wikis-writes) | One oversized document wedges a wiki's writes | pass 1 H2 |
 | [H3](#h3-a-malformed-stored-body-is-replayed-as-empty-skipped-or-fails-every-refill-depending-on-the-table) | A malformed stored body is replayed as empty, skipped, or fails every refill, depending on the table | skilled H6, v2 M7 |
@@ -1696,13 +2531,17 @@ Where each item of this file comes from: [scale-audit-pass1](./scale-audit-pass1
 | [H6](#h6-a-copy-can-push-the-lease-fence-to-i64max-and-a-copy-that-never-settles-holds-the-claim-forever) | A copy can push the lease fence to `i64::MAX`, and a copy that never settles holds the claim forever | skilled H5 |
 | [H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal) | The health probe rejects hostnames and TLS URLs and needs an IP literal | pass 1 H1, v2 H1 |
 | [H8](#h8-a-job-larger-than-one-entry-strands-its-committed-chunks-off-every-shard) | A job larger than one entry strands its committed chunks off every shard | skilled H3, v2 M2 |
-| [H9](#h9-serve-never-reclaims-a-writer-lease-and-opens-layouts-before-the-router-and-monitor) | `serve` never reclaims a writer lease and opens layouts before the router and monitor | v2 H2 |
+| [H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything) | `serve` never reclaims a writer lease, opens layouts before the router and monitor, and one wiki's quorum wait blocks everything | v2 H2, graph-copies H2 |
 | [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads) | One gated socket per node serialises every wiki's writes and reads | skilled H4, v2 M9 |
 | [H11](#h11-retention-scans-and-trims-under-a-400-ms-cap-inline-on-the-write-path-so-a-trim-of-more-than-a-few-thousand-rows-never-lands) | Retention scans and trims under a 400 ms cap inline on the write path, so a trim of more than a few thousand rows never lands | skilled M2, v2 H7 |
-| [H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths) | Whole-log reads on the claim and rebuild paths | v2 H4 |
+| [H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point) | Whole-log reads on the claim and rebuild paths: `report_lost`, `log_fences(1..=tip)`, and `divergence_point` | v2 H4, graph-copies H1, graph-copies M1 |
 | [H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection) | Catch-up reads a whole batch of bodies by count through the live socket, and a slice over 64 MiB resets the connection | pass 1 H3, v2 H5 |
 | [H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed) | The graph set stores every item body four times per commit, and neither `_repl_log` nor `_layout_commit` is ever trimmed | pass 1 H4, v2 M1 |
 | [H15](#h15-commit-chunking-is-quadratic-in-items-and-statements-past-256-items-about-16-ms-per-item) | Commit chunking is quadratic in items and statements: past 256 items about 16 ms per item | pass 1 H5, v2 H6 |
+| [H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops) | `NOTIFY repl_map` storms Postgres: every position write and 0-row update notifies, `place_all` runs per notice and stalls on serial drops | skilled M6, v2 L7, third-node H1, third-node L5 |
+| [H17](#h17-draining-below-copies-zones-silently-shrinks-redundancy) | Draining below `copies` zones silently shrinks redundancy | third-node H2 |
+| [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish) | New and replacement copies join by full log replay instead of snapshot, and `ack` rises before they finish | third-node H4, graph-copies H4 |
+| [H19](#h19-a-divergent-reply-before-ack-rebuilds-inline-on-the-write-path) | A `divergent` reply before ack rebuilds inline on the write path | graph-copies H3 |
 | [M1](#m1-degenerate-map-rows-ack--0-acks-a-write-with-nothing-committed-shard_count--0-panics) | Degenerate map rows: `ack = 0` acks a write with nothing committed, `shard_count = 0` panics | skilled M1, v2 M8 |
 | [M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards) | Operator strings reach SurrealQL as identifiers and HTTP as headers, and `LIKE` patterns as wildcards | pass 1 M5, v2 L3 |
 | [M3](#m3-the-body-rule-is-a-denylist-of-four-patterns) | The body rule is a denylist of four patterns | pass 1 M6 |
@@ -1710,24 +2549,28 @@ Where each item of this file comes from: [scale-audit-pass1](./scale-audit-pass1
 | [M5](#m5-guard-replies-are-recognised-by-substring-in-arbitrary-server-text) | Guard replies are recognised by substring in arbitrary server text | pass 1 M11, v2 M5 |
 | [M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever) | Bad inputs panic instead of failing the job, and a repeating job error is retried every second forever | pass 1 M4, pass 1 M7, v2 L4 |
 | [M7](#m7-a-shard-entry-every-copy-refuses-blocks-that-shards-queue-forever) | A shard entry every copy refuses blocks that shard's queue forever | skilled M3 |
-| [M8](#m8-repairs-have-no-retry-and-refused_again-is-never-repaired-or-replaced) | Repairs have no retry, and `refused_again` is never repaired or replaced | skilled M4 |
+| [M8](#m8-repairs-have-no-retry-refused_again-is-never-repaired-or-replaced-and-a-rebuild-stopped-by-node-is-down-strands-the-copy-failed) | Repairs have no retry, `refused_again` is never repaired or replaced, and a rebuild stopped by `node is down` strands the copy `failed` | skilled M4, graph-copies M4 |
 | [M9](#m9-a-catch-up-refusal-never-enters-the-refused-repair-ladder) | A catch-up refusal never enters the refused repair ladder | v2 M6 |
 | [M10](#m10-rebuild_queue-errors-fail-layoutopen-so-a-slow-search-copy-takes-the-graphs-writer-down) | `rebuild_queue` errors fail `Layout::open`, so a slow search copy takes the graph's writer down | skilled M7 |
-| [M11](#m11-copy-state-writes-are-not-lease-guarded-and-a-fenced-layout-keeps-writing) | Copy-state writes are not lease-guarded and a fenced layout keeps writing | v2 M3 |
-| [M12](#m12-a-graph_jobs-row-is-stranded-when-its-claimant-dies) | A `graph_jobs` row is stranded when its claimant dies | v2 M4 |
-| [M13](#m13-the-shard-backlog-is-unbounded-in-memory-loaded-whole-at-takeover-and-drained-inline-on-the-write-path) | The shard backlog is unbounded in memory, loaded whole at takeover, and drained inline on the write path | pass 1 M8, pass 1 M9, v2 M10 |
-| [M14](#m14-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send) | The guarded-write reply echoes every row, and every entry is validated, serialised, and echoed several times per send | pass 1 L6, skilled M5 |
-| [M15](#m15-the-position-sweep-fires-notify-repl_map-for-every-moved-copy-every-process-reloads-the-whole-map) | The position sweep fires `NOTIFY repl_map` for every moved copy; every process reloads the whole map | skilled M6, v2 L7 |
-| [M16](#m16-reads-after-a-database-switch-fail-as-statement-errors-instead-of-failing-over) | Reads after a database switch fail as statement errors instead of failing over | skilled M9 |
-| [M17](#m17-every-write-costs-every-shard-a-transaction-cursor-only-for-shards-without-items) | Every write costs every shard a transaction, cursor-only for shards without items | skilled M10 |
-| [M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer) | The snapshot transport trusts its temp file, a truncated transfer, and an unbounded peer | pass 1 M1, skilled M8, v2 M11 |
-| [M19](#m19-reader-inputs-have-no-size-limits) | Reader inputs have no size limits | pass 1 M2 |
-| [M20](#m20-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only) | Every connection signs in as SurrealDB root, and reads are not proved read-only | pass 1 M3, v2 L8 |
-| [M21](#m21-the-http-client-reads-responses-whole-and-has-no-response-size-cap) | The HTTP client reads responses whole and has no response size cap | pass 1 M12 |
+| [M11](#m11-a-graph_jobs-row-is-stranded-when-its-claimant-dies) | A `graph_jobs` row is stranded when its claimant dies | v2 M4 |
+| [M12](#m12-the-shard-backlog-is-unbounded-in-memory-loaded-whole-at-takeover-and-drained-inline-on-the-write-path) | The shard backlog is unbounded in memory, loaded whole at takeover, and drained inline on the write path | pass 1 M8, pass 1 M9, v2 M10 |
+| [M13](#m13-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send) | The guarded-write reply echoes every row, and every entry is validated, serialised, and echoed several times per send | pass 1 L6, skilled M5 |
+| [M14](#m14-reads-after-a-database-switch-fail-as-statement-errors-instead-of-failing-over) | Reads after a database switch fail as statement errors instead of failing over | skilled M9 |
+| [M15](#m15-every-write-costs-every-shard-a-transaction-cursor-only-for-shards-without-items) | Every write costs every shard a transaction, cursor-only for shards without items | skilled M10 |
+| [M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer) | The snapshot transport trusts its temp file, a truncated transfer, and an unbounded peer | pass 1 M1, skilled M8, v2 M11 |
+| [M17](#m17-reader-inputs-have-no-size-limits) | Reader inputs have no size limits | pass 1 M2 |
+| [M18](#m18-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only) | Every connection signs in as SurrealDB root, and reads are not proved read-only | pass 1 M3, v2 L8 |
+| [M19](#m19-the-http-client-reads-responses-whole-and-has-no-response-size-cap) | The HTTP client reads responses whole and has no response size cap | pass 1 M12 |
+| [M20](#m20-unwanted-joining-rows-are-never-garbage-collected) | Unwanted `joining` rows are never garbage-collected | third-node H3 |
+| [M21](#m21-remove_copy_rows-never-the-last-copy-subquery-races-under-read-committed) | `remove_copy_row`'s "never the last copy" subquery races under `READ COMMITTED` | third-node M3 |
+| [M22](#m22-lost-cannot-re-run-the-lost-docs-in-production) | `lost` cannot re-run the lost docs in production | graph-copies M2 |
+| [M23](#m23-late-divergent-on-a-graph-set-is-dropped-by-settle_late) | Late `divergent` on a graph set is dropped by `settle_late` | graph-copies M3 |
+| [M24](#m24-common_against-picks-the-first-in_sync-copy-in-map-order-and-can-skip-lost) | `common_against` picks the first `in_sync` copy in map order and can skip `lost` | graph-copies M5 |
+| [M25](#m25-rederive_head-bypasses-quorum-and-extra-tail-rules) | `rederive_head` bypasses quorum and extra-tail rules | graph-copies M6 |
 | [L1](#l1-default-root-credentials-and-plaintext-transport) | Default root credentials and plaintext transport | pass 1 L1 |
 | [L2](#l2-numeric-environment-values-wrap-silently-and-configuration-knobs-accept-zero) | Numeric environment values wrap silently, and configuration knobs accept zero | pass 1 L2, v2 L5 |
 | [L3](#l3-serve-handles-only-ctrl-c) | `serve` handles only Ctrl-C | pass 1 L4 |
-| [L4](#l4-the-dev-shape-is-seeded-into-every-deployment) | The dev shape is seeded into every deployment | v2 L2 |
+| [L4](#l4-the-dev-shape-is-seeded-into-every-deployment-and-graph_copies-is-unvalidated) | The dev shape is seeded into every deployment, and `GRAPH_COPIES` is unvalidated | v2 L2, graph-copies L1 |
 | [L5](#l5-node-ids-sort-as-text) | Node ids sort as text | pass 1 L8 |
 | [L6](#l6-an-epoch-flip-opens-in_sync-copies-on-empty-databases) | An epoch flip opens `in_sync` copies on empty databases | pass 1 L9 |
 | [L7](#l7-sql-text-and-node-responses-reach-the-log) | SQL text and node responses reach the log | pass 1 L10 |
@@ -1736,9 +2579,16 @@ Where each item of this file comes from: [scale-audit-pass1](./scale-audit-pass1
 | [L10](#l10-clusterensure-recreates-the-old-database-name-after-every-switch) | `Cluster::ensure` recreates the old database name after every switch | skilled L2 |
 | [L11](#l11-the-row-verify-pulls-50-full-rows-per-table-per-copy-on-the-probe-task-serially-over-all-sets) | The row verify pulls 50 full rows per table per copy on the probe task, serially over all sets | skilled L3 |
 | [L12](#l12-query_json-makes-three-copies-of-every-result-set-items-are-cloned-about-eight-times-before-the-first-send) | `query_json` makes three copies of every result set; items are cloned about eight times before the first send | skilled L4 |
-| [L13](#l13-small-postgres-sql-and-polling-costs) | Small Postgres, SQL, and polling costs | pass 1 L5, skilled L7 |
+| [L13](#l13-small-postgres-sql-and-polling-costs) | Small Postgres, SQL, and polling costs | pass 1 L5, skilled L7, graph-copies L2 |
 | [L14](#l14-a-refill-reads-every-_layout_item-row-with-its-body) | A refill reads every `_layout_item` row with its body | skilled L6 |
 | [L15](#l15-design-rules-with-no-code-and-journalrs-with-no-design) | Design rules with no code, and `journal.rs` with no design | pass 1 L7, skilled L8 |
+| [L16](#l16-remove_copy-drops-the-lane-while-catch-up-is-in-flight) | `remove_copy` drops the lane while catch-up is in flight | third-node L1 |
+| [L17](#l17-drained_nodes-marks-an-empty-draining-node-removed-on-the-first-tick) | `drained_nodes` marks an empty `draining` node `removed` on the first tick | third-node L2 |
+| [L18](#l18-nodestateparse-silently-maps-unknown-text-to-down) | `NodeState::parse` silently maps unknown text to `Down` | third-node L3 |
+| [L19](#l19-probe_node-reads-one-arbitrary-database-and-treats-does-not-exist-as-healthy) | `probe_node` reads one arbitrary database and treats "does not exist" as healthy | third-node L4 |
+| [L20](#l20-test-coverage-gaps-in-compose-third_node-and-graph_copies) | Test coverage gaps in `compose`, `third_node`, and `graph_copies` | third-node L6, graph-copies L3 |
+| [L21](#l21-reallocate_delay-can-start-late-when-listen-repl_map-is-blocked) | `reallocate_delay` can start late when `LISTEN repl_map` is blocked | third-node L7 |
+| [L22](#l22-implied_element_field-tolerates-in-and-out-for-every-table) | `implied_element_field` tolerates `in` and `out` for every table | graph-copies L4 |
 | [D1](#d1-what-happens-to-a-tip-lsn-whose-outcome-is-unknown) | What happens to a tip lsn whose outcome is unknown | skilled D1 |
 | [D2](#d2-who-checks-a-body-read-back-from-a-peer) | Who checks a body read back from a peer | skilled D2 |
 | [D3](#d3-is-a-job-larger-than-one-entry-one-unit) | Is a job larger than one entry one unit | skilled D3 |
@@ -1748,14 +2598,23 @@ Where each item of this file comes from: [scale-audit-pass1](./scale-audit-pass1
 | [D7](#d7-store-each-item-body-once-on-the-commit-set) | Store each item body once on the commit set? | pass 1 D1 |
 | [D8](#d8-keep-or-rebuild-a-silent-survivor-of-a-wiped-majority) | Keep or rebuild a silent survivor of a wiped majority | v2 D1 |
 | [D9](#d9-trim-the-commit-queue-on-graph-sets-before-step-14) | Trim the commit queue on graph sets before step 14 | v2 D2 |
+| [D10](#d10-what-should-layout-and-serve-do-once-writeris_stopped-is-true) | What should `Layout` and `serve` do once `writer.is_stopped()` is true? | third-node D1 |
+| [D11](#d11-where-does-the-graph-quorum-wait-happen-on-restart) | Where does the graph quorum wait happen on restart? | graph-copies D2 |
+| [D12](#d12-should-draining-remove-a-copy-when-no-spare-zone-exists-to-preserve-setcopies) | Should draining remove a copy when no spare zone exists to preserve `set.copies`? | third-node D2 |
+| [D13](#d13-how-should-a-joining-copy-at-applied_lsn--0-be-filled) | How should a `joining` copy at `applied_lsn = 0` be filled? | third-node D3 |
+| [D14](#d14-when-does-ack-move-from-1-to-2-as-copies-join) | When does `ack` move from 1 to 2 as copies join? | graph-copies D3 |
+| [D15](#d15-which-copies-count-toward-a-takeover-quorum-when-ack--1) | Which copies count toward a takeover quorum when `ack > 1`? | graph-copies D1 |
+| [D16](#d16-how-does-lost-tell-serve-which-docs-to-re-project) | How does `lost` tell `serve` which docs to re-project? | graph-copies D4 |
 
-**Partial merges (bullets of a grab-bag issue went to different items).**
+**Partial merges (bullets or steps of one issue went to different items).**
 
-- pass 1 M12: the credential bullet is in [M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards) and the dump-size bullet in [M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer); the rest is [M21](#m21-the-http-client-reads-responses-whole-and-has-no-response-size-cap).
-- skilled L1: the `https://` bullet is in [H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal), the snapshot deadline in [M18](#m18-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer), the shared holder and the Postgres error in [L9](#l9-small-hardening-gaps).
+- pass 1 M12: the credential bullet is in [M2](#m2-operator-strings-reach-surrealql-as-identifiers-and-http-as-headers-and-like-patterns-as-wildcards) and the dump-size bullet in [M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer); the rest is [M19](#m19-the-http-client-reads-responses-whole-and-has-no-response-size-cap).
+- skilled L1: the `https://` bullet is in [H7](#h7-the-health-probe-rejects-hostnames-and-tls-urls-and-needs-an-ip-literal), the snapshot deadline in [M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer), the shared holder and the Postgres error in [L9](#l9-small-hardening-gaps).
 - v2 M9: the dial and request timeouts (its step 3, E11) are in [L8](#l8-dials-have-no-timeout-single-flight-or-negative-cache-a-black-holed-node-costs-8-s-per-queued-entry-and-a-paused-copy-hangs-the-job-runner); the gate is [H10](#h10-one-gated-socket-per-node-serialises-every-wikis-writes-and-reads).
 - v2 L6: the `send` timeout and the mid-fan-out bullets are in [C1](#c1-a-rolled-back-lsn-is-reissued-while-a-copy-may-hold-the-first-body-the-guards-already-drops-the-second-body-there), the single-flight bullet in [L8](#l8-dials-have-no-timeout-single-flight-or-negative-cache-a-black-holed-node-costs-8-s-per-queued-entry-and-a-paused-copy-hangs-the-job-runner), the rest in [L9](#l9-small-hardening-gaps).
-- v2 L7: the trigger and placement bullets are in [M15](#m15-the-position-sweep-fires-notify-repl_map-for-every-moved-copy-every-process-reloads-the-whole-map), the `claim_job` DDL bullet in [M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever), the monitor-tick and cadence bullets in [L13](#l13-small-postgres-sql-and-polling-costs).
-- v2 L8: the router `accept_read` bullet is in [M20](#m20-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only) and the public-API bullet in [L9](#l9-small-hardening-gaps) and [M20](#m20-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only); `rids` in [M4](#m4-rids-are-deleted-with-no-table-allowlist); `accept_sql` in [M3](#m3-the-body-rule-is-a-denylist-of-four-patterns); `apply` in [M14](#m14-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send); `import` in [M21](#m21-the-http-client-reads-responses-whole-and-has-no-response-size-cap); `Layout::read` in [L13](#l13-small-postgres-sql-and-polling-costs).
-- pass 1 L3 is in [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes); pass 1 L6 in [M14](#m14-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send); pass 1 L7 in [L15](#l15-design-rules-with-no-code-and-journalrs-with-no-design).
+- v2 L7: the trigger and placement bullets are in [H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops), the `claim_job` DDL bullet in [M6](#m6-bad-inputs-panic-instead-of-failing-the-job-and-a-repeating-job-error-is-retried-every-second-forever), the monitor-tick and cadence bullets in [L13](#l13-small-postgres-sql-and-polling-costs).
+- v2 L8: the router `accept_read` bullet is in [M18](#m18-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only) and the public-API bullet in [L9](#l9-small-hardening-gaps) and [M18](#m18-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only); `rids` in [M4](#m4-rids-are-deleted-with-no-table-allowlist); `accept_sql` in [M3](#m3-the-body-rule-is-a-denylist-of-four-patterns); `apply` in [M13](#m13-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send); `import` in [M19](#m19-the-http-client-reads-responses-whole-and-has-no-response-size-cap); `Layout::read` in [L13](#l13-small-postgres-sql-and-polling-costs).
+- pass 1 L3 is in [H1](#h1-engine-io-and-statement-errors-are-classified-by-substring-engine-errors-count-as-body-rejections-and-link-words-eject-nodes); pass 1 L6 in [M13](#m13-the-guarded-write-reply-echoes-every-row-and-every-entry-is-validated-serialised-and-echoed-several-times-per-send); pass 1 L7 in [L15](#l15-design-rules-with-no-code-and-journalrs-with-no-design).
+- third-node C1, M1, and M2 are in [C3](#c3-a-fenced-writers-layout-keeps-acting-placement-and-probe-write-copy-state-and-membership-and-drop-databases-without-the-lease); its H1 and L5 are in [H16](#h16-notify-repl_map-storms-postgres-every-position-write-and-0-row-update-notifies-place_all-runs-per-notice-and-stalls-on-serial-drops); its H4 is in [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish); its L6 is in [L20](#l20-test-coverage-gaps-in-compose-third_node-and-graph_copies).
+- graph-copies C1 is in [C2](#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference); its H1 and M1 in [H12](#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point); its H2 in [H9](#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything); its H4 in [H18](#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish); its M4 in [M8](#m8-repairs-have-no-retry-refused_again-is-never-repaired-or-replaced-and-a-rebuild-stopped-by-node-is-down-strands-the-copy-failed); its L1 in [L4](#l4-the-dev-shape-is-seeded-into-every-deployment-and-graph_copies-is-unvalidated); its L2 in [L13](#l13-small-postgres-sql-and-polling-costs); its L3 in [L20](#l20-test-coverage-gaps-in-compose-third_node-and-graph_copies).
 

@@ -18,3 +18,9 @@ playwright/.cache
 # Nested wiki git (sidecar autoinit on first snapshot). Not the product remote.
 /wiki
 /wiki/
+
+# review skill intermediate artifacts
+.review-work/
+
+# implement-fixes worktrees
+.worktrees/

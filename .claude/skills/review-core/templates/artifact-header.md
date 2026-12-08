@@ -2,7 +2,7 @@
 Artifact header for every intermediate file in the review work directory.
 Copy this block to the top of each artifact and fill it in.
 
-step:    <1 | 2 | 3 | 4ab | 4c | 5>
+step:    <1 | 2 | 3 | 4ab | 4c | 5a decisions | 5b gate | 7 sync>
 role:    <parent | architect | security | performance>
 status:  complete | partial     (complete only when the whole step/role finished)
 date:    <YYYY-MM-DD HH:MM>

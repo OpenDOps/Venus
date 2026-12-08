@@ -39,7 +39,7 @@ Solid arrows are the write. Dotted arrows are the map: a lease claim, a copy cha
 
 ## Why two stores of the same engine
 
-A graph write and a search posting cannot share one transaction once they are different processes. Venus accepts that gap because the graph is replicated and search can be rebuilt from it. The gap is one way: search is behind the graph, or equal to it. Search never knows an edge the graph has dropped.
+A graph write and a search posting cannot share one transaction once they are different processes. Venus accepts that gap because the graph is replicated and search can be rebuilt from it. The gap is one way: search is behind the graph, or equal to it, or short of one item that every shard copy refused and an operator has not released ([write path](#write-path)). Search never knows an edge the graph has dropped.
 
 Exact lookups stay on the graph and do not wait for the projection: `norm` (UUID, email, endpoint), `RELATE`, unresolved `links_to`. Those are the pack. Word search is the leftover (a heading body, a rare word, later a person typing in a box). That leftover is what moves to the second store when readers or a large wiki make postings heavier than edges.
 
@@ -75,7 +75,7 @@ writer.write(set, tx, tag)   → lsn           acked per the set's policy
 read(set, query, min_lsn?)   → rows          any in-sync copy at or past min_lsn
 hooks: schema(set)  → DDL                    statements every new copy gets before its first entry
        rebuild(set)                          owner refills a set with no copy left
-       lost(set, tags)                       owner redoes work a resync discarded
+       lost(set, tags, items)                owner redoes work a resync discarded (items: the item ids of the discarded tail)
 ```
 
 | Owned by surrealastic replication | Owned by surrealastic layout | Owned by Venus |
@@ -101,6 +101,8 @@ A **replica set** is one database with equal copies on different nodes in differ
 | Takeover reads | a majority of copies | every reachable copy |
 | `rebuild` hook | Re-extract from git, then import model edges from the latest backup | The layout refills that shard from `_layout_item` on the commit set. The owner is not called |
 | `lost` hook | Re-run those graph jobs | The layout refills the shard from the commit set. The owner is not called |
+
+Raising a wiki from 1 to 3 graph copies (`GRAPH_COPIES=3`, `set_graph_copies`) raises `copies` first and keeps `ack` at 1; the writer promotes `ack` to 2 once two copies are `in_sync`. No write waits for a join, and during the window durability is what it was before (audit D14).
 
 ## Roles
 
@@ -128,6 +130,7 @@ DEFINE TABLE _repl_log SCHEMAFULL;          -- one row per applied write, id = l
 DEFINE FIELD fence         ON _repl_log TYPE int;
 DEFINE FIELD tag           ON _repl_log TYPE string;
 DEFINE FIELD body          ON _repl_log TYPE object;   -- statements + parameters
+DEFINE FIELD digest        ON _repl_log TYPE string;   -- xxh3 of statements + parameters, bound by the writer (audit D2)
 DEFINE FIELD at            ON _repl_log TYPE datetime;
 ```
 
@@ -135,8 +138,8 @@ DEFINE FIELD at            ON _repl_log TYPE datetime;
 |---|---|
 | `lsn` | Per replica set. Contiguous: 1, 2, 3, … The writer issues `head + 1`. |
 | `fence` | Per wiki writer lease. +1 each time a different process claims it. Stored on every entry. |
-| `(lsn, fence)` | Identifies an entry. Two copies with the same pair at the same `lsn` have the same history up to it, as Raft’s index and term. |
-| `tag` | Opaque to the layer. Venus puts the doc ids or the job id there. |
+| `(lsn, fence)` | Identifies an entry. Two copies with the same pair at the same `lsn` have the same history up to it, as Raft’s index and term. The `digest` makes that checkable: the same pair with another digest is another body. |
+| `tag` | Opaque to the layer. Venus puts the job id there (fixture tests: the doc ids). Which docs a discarded tail names is read from `_layout_commit` on that copy, not from the tag ([divergence](#divergence)). |
 
 The `lsn` is the record id, and it is an **integer**: `_repl_log:42`. RocksDB keys are ordered by table and id, so a range of ids is a key-range read in `lsn` order, with no secondary index:
 
@@ -158,17 +161,21 @@ write(lsn, prev = lsn - 1, prev_fence, fence, writer_fence, tag, body)
 
 BEGIN
   if state.fence > writer_fence                              THROW "fenced"
-  if state.applied_lsn = lsn and state.applied_fence = fence RETURN "already"   retry of the last write
+  if state.applied_lsn = lsn and state.applied_fence = fence
+     and _repl_log:{lsn}.digest = $digest                 RETURN "already"   retry of the last write
+  if state.applied_lsn = lsn and state.applied_fence = fence THROW "divergent" another body at this lsn
   if state.applied_lsn < prev                                THROW "gap at {applied_lsn}"
   if state.applied_lsn > prev                                THROW "divergent"
   if state.applied_fence != prev_fence                       THROW "divergent"
   <body>
-  UPSERT _repl_log:{lsn} CONTENT { fence, tag, body, at: $at }
+  UPSERT _repl_log:{lsn} CONTENT { fence, tag, body, digest: $digest, at: $at }
   UPDATE _repl:state SET fence = writer_fence, applied_lsn = lsn, applied_fence = fence
 COMMIT
 ```
 
 `prev = 0` with `applied_lsn = 0` is the first entry of a set. The log row is an `UPSERT` so that a snapshot import followed by a replay does not fail on an id that is already there.
+
+**Digest.** The writer computes `digest` from the body’s statements and parameters and binds it with the entry; `_repl_log` stores it. `already` requires it, so a second body sent at an lsn a copy already holds is `divergent`, never a silent drop (audit D2). **A body read back from a peer is data**: before a body read from a copy’s `_repl_log`, or from an export, is replayed or resent, the writer checks it. No statement names `_repl`, `_repl_log`, `_layout`, `_layout_item`, `_layout_commit`, or `_layout_rids`; logged DDL passes the `define()` rule; a body that does not parse fails the job and is never replayed empty. The guard is not the only check.
 
 A copy that missed entry 41 refuses entry 42 and reports its own position. It asks nobody. When no write arrives, the copy does not learn it is behind and does not need to: every write reply and every probe returns its `applied_lsn`, and the writer compares that with the head.
 
@@ -281,10 +288,10 @@ sequenceDiagram
   Note over L,S: a shard that cannot ack stays queued; V is not called again
 ```
 
-1. **Commit.** One entry on the commit set: the graph body (pages, headings, mentions, outbound edges) and the `_layout_item` upserts and deletes for the items. Acked on 2 of 3. Not acked (or `key collision`): the call fails, and nothing is sent to a shard.
+1. **Commit.** One entry on the commit set: the graph body (pages, headings, mentions, outbound edges) and the `_layout_item` upserts and deletes for the items. Acked on 2 of 3. A job over `REPL_ENTRY_DOCS` (256) items or `REPL_ENTRY_BYTES` (4 MiB) is several entries, each a commit of its own, cut at item boundaries; the whole job is checked first (`key collision`, item ids). Each entry is fanned out to the shards as soon as it acks, so a later entry that fails leaves the shards behind, never missing an acked one (audit D3). Not acked (or `key collision`): the call fails, and nothing is sent to a shard for that entry.
 2. **Return.** The caller receives `commit`. It does not learn which shard lagged.
 3. **Apply.** The layout groups items by `shard = key % shard_count`. While `shard_count_next` is set, each item also goes to `key % shard_count_next`. Every shard gets an entry for that commit, including a shard with no items: that entry only sets `_layout:cursor`, so lag and a fresh read mean this commit. A shard that has items gets one entry per pack, at most `REPL_ENTRY_DOCS` (256) items or `REPL_ENTRY_BYTES` (4 MiB), and the last pack sets the cursor. The shard sets are applied together. Acked on 1.
-4. **Queue.** A shard with no acking copy keeps that commit queued, behind any earlier queued commits; they apply in commit order. When a copy is up, the layout applies them. The commit set is not written again. The queue is the writer’s memory. A new writer rebuilds it from `_layout_commit` after each [shard cursor](#shard-cursor).
+4. **Queue.** A shard with no acking copy keeps that commit queued, behind any earlier queued commits; they apply in commit order. When a copy is up, the layout applies them. The commit set is not written again. The queue is the writer’s memory. A new writer rebuilds it from `_layout_commit` after each [shard cursor](#shard-cursor). A shard entry that every copy refuses is not a refusal: the body is bad for that shard’s schema, and retrying it would hold the whole shard behind it. The commit is parked in that shard’s dead-letter list with the reason, the set is yellow, later commits keep applying, and a refill skips a parked item. Word search lacks that item until an operator acts on the list (audit D6).
 
 Fan-out inside one set is parallel across its copies. **One write in flight per copy**, in `lsn` order: entry `n + 1` goes to a copy after that copy answered `n`. A copy more than `REPL_LAG_MAX` (64) entries or 1 s behind the head leaves the live stream, becomes `lagging`, and is filled by [catch-up](#catch-up).
 
@@ -296,9 +303,11 @@ The caller is given `Ok(lsn)` only when `ack` copies have committed that entry. 
 
 **The body can still land.** At least one copy has committed, fewer than `ack` have, and every miss is transport or a copy that is only behind. That lsn stays the head and stays occupied by that body. The writer resends the same entry. A copy that already has it answers `already`. The caller does not submit another body for that job while the lsn is occupied. Catch-up of this entry is what reaches `ack`.
 
+**The outcome is unknown.** No copy has answered and the entry has left the socket to at least one copy: a timeout after the send, a reset, a copy that went quiet. That is not a rollback, because a copy may still be inside its transaction and commit it. The lsn stays the head and stays occupied by that body, and the writer resends the same entry until `ack` copies hold it. The head moves back only when every target answered with a body rejection. A lane’s send timeout starts when its query is sent, not when the entry was queued, and it aborts the apply it timed out on, so a late commit is seen by the resend and never met by a second body at the same lsn (audit D1, [guarded write](#guarded-write)).
+
 **A copy refuses a body another copy committed.** Every copy checked the same `(prev, prev_fence)`, and a body gives the same result on every copy ([body rule](#guarded-write)). So the entry is sound, and the copy that refused it does not hold the state its log claims. That copy becomes `refused` and is [repaired](#refused-body). The copies that committed are kept and never restored to `prev`. The lsn stays the head and stays occupied by that body. When the copies left cannot meet `ack`, the call waits, as a graph write waits for a second in-sync copy. It returns `Ok(lsn)` once the repaired copy holds the entry. A resource error (disk full, memory, transaction size) is not a refusal: that copy is `lagging` and retried with backoff.
 
-**Nobody committed, and a later lsn is already issued.** The head moves back only when this lsn is still the tip. A newer entry has already taken the next lsn, so a rollback would leave a hole: every copy answers `gap` on the successor, and no `_repl_log` row exists to fill it. The writer commits an empty entry at this same lsn (`prev` unchanged, empty body, tag `hole`) on `ack` copies, then resends the successors already issued. The caller of the failed body still receives that error. `lost` ignores the tag `hole`. An empty entry is used only when no copy committed the original body.
+**Every copy rejected the body, and a later lsn is already issued.** The head moves back only when this lsn is still the tip. A newer entry has already taken the next lsn, so a rollback would leave a hole: every copy answers `gap` on the successor, and no `_repl_log` row exists to fill it. The writer commits an empty entry at this same lsn (`prev` unchanged, empty body, tag `hole`) on `ack` copies, then resends the successors already issued. The caller of the failed body still receives that error. `lost` ignores the tag `hole`. An empty entry is used only when no copy committed the original body and every copy answered with a rejection. An engine or I/O error (a reset, a memory threshold, a read-only disk) is a resource error, not a rejection: that copy is `lagging`, the entry stays occupied, and the unknown case above applies.
 
 A process that dies while an lsn is occupied leaves the choice to [takeover](#writer-takeover). On a graph set the entry is propagated when it is the tip of the reference just chosen, and that happens before any new lsn. It is discarded, and the job runs again from `lost`, when the majority that can still ack does not contain it. On a shard set `ack` is 1, so the copy that committed holds an acked entry, and the other copy is caught up from it.
 
@@ -306,7 +315,8 @@ A process that dies while an lsn is occupied leaves the choice to [takeover](#wr
 
 | Path | Transport |
 |---|---|
-| Writes, catch-up, reads | SurrealDB **WebSocket** RPC, crate `surrealdb` `protocol-ws`. One connection per node per process, signed in once, requests multiplexed. Bodies are bound parameters. |
+| Live writes | SurrealDB **WebSocket** RPC, crate `surrealdb` `protocol-ws`. One gated connection per node per process, signed in once. Each script starts with `USE NS … DB`, per-connection session state, so live entries to a node are one at a time: a node’s live-entry throughput is one entry per entry latency, whatever the number of wikis. Nothing else shares that connection. Bodies are bound parameters. |
+| Catch-up range reads, refill and `_layout_commit` page reads, retention, the row check, router reads | The same RPC on a small pool of maintenance connections per node. A maintenance read never delays a live entry. A lane’s timeout starts when its query is sent. A read timeout ejects the node for routing only; it never drops the connection the writers use (audit D4). |
 | Snapshot | HTTP `GET /export` from the source copy, `POST /import` into the empty copy |
 | Probe | HTTP `GET /health`, plus a one-row read of `_repl:state` |
 | Map and leases | Postgres, plus `LISTEN repl_map` |
@@ -338,7 +348,7 @@ sequenceDiagram
 
 Live writes and catch-up for one set run on that set’s queue in the writer, so a backfill and a new write never race. Each backfilled entry is the same guarded transaction, sent with its own `fence` and the current `writer_fence`. A repeat is `already`. An out-of-order entry is a `gap`.
 
-Catch-up reads at most `REPL_CATCHUP_BATCH` (500) entries per range read.
+Catch-up reads at most `REPL_CATCHUP_BATCH` (500) entries per range read, on the maintenance connection, so a range read never holds up a live entry ([protocol](#protocol)). A body read from the source copy is checked before it is replayed ([guarded write](#guarded-write)).
 
 ## Snapshot
 
@@ -360,7 +370,7 @@ At most `REPL_MAX_BUILDS_PER_NODE` (2) builds (snapshots and refills) run into o
 The writer process holds no data. Every log is on its copies. When the lease moves:
 
 1. The new process claims lease `writer:{workspace_id}`. Postgres returns a higher `fence`.
-2. For each set it reads `_repl:state` from copies: `copies − ack + 1` of them when `ack > 1` (a **majority** for a graph set), else **every reachable** copy (a search set). Fewer than that reachable: that set’s writes wait. On an `ack` 1 set, a copy that does not answer (a refused connection or a timeout alike) is **unseen**: it may hold the only acked tip, so no new lsn is issued until it answers, or until its node is down (`REPL_DOWN_MS`, 10 s without an answer, the writer's own rule until the monitor of [failure detection](#failure-detection) gives one) while another copy is a target. Then it is `lagging` and is checked for divergence when it returns. A set none of whose copies answers within `REPL_DOWN_MS` is claimed anyway with every copy unseen: the claim returns, and that set's writes wait instead.
+2. For each set it reads `_repl:state` from copies: `copies − ack + 1` of them when `ack > 1` (a **majority** for a graph set), else **every reachable** copy (a search set). The read set is formed from copies that are not `joining` and that hold a `_repl:state` row: a `joining` copy has never been part of an ack quorum, so it cannot be one of the copies whose overlap makes the reference safe, and an empty copy counts only when every configured copy answers empty (a new set, or every copy wiped) (audit D15). Fewer than that reachable: that set’s writes wait. The claim still returns: `serve` starts the router and the monitor first and opens workspaces side by side, and a set short of its majority waits with its writes gated (no head is chosen and no lsn is issued until the majority is read and fenced), while reads, probes, and the other workspaces continue (audit D11). On an `ack` 1 set, a copy that does not answer (a refused connection or a timeout alike) is **unseen**: it may hold the only acked tip, so no new lsn is issued until it answers, or until its node is down (`REPL_DOWN_MS`, 10 s without an answer, the writer's own rule until the monitor of [failure detection](#failure-detection) gives one) while another copy is a target. Then it is `lagging` and is checked for divergence when it returns. A set none of whose copies answers within `REPL_DOWN_MS` is claimed anyway with every copy unseen: the claim returns, and that set's writes wait instead.
 3. It stores that fence on each copy in the read set before it appends any data entry and before it chooses the reference. The write touches one row and adds no log entry:
 
 ```surql
@@ -368,18 +378,20 @@ UPDATE _repl:state SET fence = $fence WHERE applied_lsn = $seen AND fence < $fen
 ```
 
    `$seen` is the `applied_lsn` just read. Zero rows means the row moved: read it again. A late commit from the dead process updates this same row, so it either lands before the fence write and shows up in the re-read, or it conflicts with the fence write and aborts. Repeat until every copy in the read set has `fence` equal to the new fence and `applied_lsn` unchanged since that write.
-4. For a graph set, the copy with the highest `(applied_lsn, applied_fence)` in that stable majority is the **reference**. It holds every acked entry, because any majority overlaps any acknowledged pair. Propagate its last entry to the other copies before any new lsn, when that entry is the tip just chosen and no different successor has been written. An entry that this majority does not contain stays off the reference. The copy that has it is divergent. Taking it as the tip would let one copy override the two that `ack` required, and a caller that was never given `Ok` would run the job again on top of that body.
+4. For a graph set, the copy with the highest `(applied_lsn, applied_fence)` in that stable majority is the **reference**. It holds every acked entry, because any majority overlaps any acknowledged pair. A `joining` copy is never the reference, and a copy with a `_repl:state` row is preferred over one without. Propagate its last entry to the other copies before any new lsn, when that entry is the tip just chosen and no different successor has been written. An entry that this majority does not contain stays off the reference. The copy that has it is divergent. Taking it as the tip would let one copy override the two that `ack` required, and a caller that was never given `Ok` would run the job again on top of that body.
 5. For a search shard, `ack` is 1, so one copy’s commit is the acknowledgement, and the commit set already holds the item. Every shard entry follows an acked commit, so a copy whose log is a prefix of the other copy’s log is only behind, and it is caught up from that copy’s `_repl_log`. Two copies that hold a different `(lsn, fence)` at the same `lsn` are divergent: the writer continues from the copy that can still ack, and the other copy is emptied and refilled from `_layout_item` and `_layout_commit`. Its `_repl_log` is not copied anywhere: that log can be a projection the commit set has already replaced.
 6. Graph copies that are behind the reference are caught up from its `_repl_log`. A shard copy that is behind the commit head is then brought forward from `_layout_commit` after its cursor. On a set that is not a shard, the claim returns once `ack` copies hold the head: a divergent copy is snapshotted, and a copy that is behind is caught up, in the background, retried until it is back. Health is yellow meanwhile. A shard's divergent copies are refilled after the claim too; its catch-ups stay in the claim, because abandoning a dead reference's tip depends on them.
-7. New entries continue from the reference’s head. Their fence is the one already stored. The old process, if it is still alive, fails the guard with `fenced`.
+7. New entries continue from the reference’s head. Their fence is the one already stored. The old process, if it is still alive, fails the guard with `fenced`. Its layout stops with it: every background task of a layout whose writer is `fenced` exits, every map write it could still attempt (copy state, a `joining` row, a copy removal, a database drop) is fenced on `repl_lease` and changes nothing, and `serve` drops the layout and claims that workspace again on a backoff ([replacement and join](#replacement-and-join), audit D10).
 
 A `lagging` copy is never chosen as the reference while a quorum of others answers.
+
+**A majority that read empty.** When every configured copy answered empty, the set restarts at lsn 0 (a new set, or every copy wiped). A configured copy outside that read set whose Postgres `applied_lsn` is above 0 is a **survivor**: it is marked `failed` with reason `survivor` the moment it answers, is never a write target, a catch-up source, or a rebuild target, and the writer logs one line telling the operator how to export it before anything else happens to it. The set runs on the empty majority meanwhile. Two wiped copies with the third merely slow do not reach this: their read set is not all empty, so the claim waits for the third copy. A survivor is never rebuilt from an empty reference. The entries it holds were acked when the other copies were alive, and the layer is the only thing left that could destroy them (audit D8).
 
 ## Divergence
 
 A copy can hold an entry that no one else has: the old writer sent it, that one copy committed, and the write was never acked. Propagate it when it is the last entry of the reference just chosen, and do that before any new lsn. Leave it divergent when the copies that can still meet `ack` without it do not contain it. The copy’s next write then fails the guard (`applied_lsn > prev`, or the fence at `prev` differs).
 
-A divergent graph copy is rebuilt by [snapshot](#snapshot) from the reference. Before that rebuild, the writer reads the copy’s entries past the common point and passes their `tag`s to `lost(set, tags)`. The owner re-runs those jobs as a new lsn after the extra tail is outside the reference, so both bodies are not in the log. The tag `hole` is not passed to `lost`. A tag names work to re-derive from the current source (for Venus, the doc at git HEAD), not a saved input to replay: a later job for the same doc may already have committed, and replaying the old input would move the doc backwards. A re-run is idempotent (review L4).
+A divergent graph copy is rebuilt by [snapshot](#snapshot) from the reference. Before that rebuild, the writer reads the copy’s entries past the common point and passes their `tag`s, with the item ids those commits name (read from `_layout_commit` on that copy past the common point, paged), to `lost(set, tags, items)`. The owner re-runs those jobs as a new lsn after the extra tail is outside the reference, so both bodies are not in the log. For Venus a tag names the workspace only, so the item ids are what names the work: `requeue` merges them into `graph_jobs.dirty_doc_ids`, deduplicated, and keeps a non-empty `wiki_sha`; `serve` does not delete a re-queued row that names docs without projecting them (audit D16). The tag `hole` is not passed to `lost`. A tag names work to re-derive from the current source (for Venus, the doc at git HEAD), not a saved input to replay: a later job for the same doc may already have committed, and replaying the old input would move the doc backwards. A re-run is idempotent (review L4).
 
 A divergent shard copy is rebuilt from the commit set, not from its other copy and not from another shard. The layout empties it and refills it from `_layout_item` and `_layout_commit`. The owner is not called. One shard commit was enough to acknowledge the write, and the item is already on the commit set, so the projection comes back from there. Copying the divergent copy’s `_repl_log` onto the other copy would install a projection the commit set may already have replaced. A shard copy that is only behind is not divergent; it is caught up from the other copy’s `_repl_log`. When that log no longer reaches it, it is snapshotted from its other copy, which holds the same projection: one export and import instead of a full item-table read. The rule is by cause: divergent is refilled from the commit set, only behind is caught up or snapshotted from the other copy.
 
@@ -394,15 +406,15 @@ A copy is `refused` when its transaction failed on a body that another copy comm
 
 Logs that match do not prove rows match: a manual edit, a schema change outside the log, or an engine difference can leave them apart. Every `REPL_VERIFY_MS` (30 s) the layout's probe compares each set's in-sync copies with a reference copy: for every data table, the row count and the first 50 rows by id, only while both copies stay at the same `(applied_lsn, applied_fence)` (a check that sees either move is dropped). `_repl_log` and `_layout_commit` are logs that retention trims copy by copy and are not compared. A copy that differs is `failed` as `divergent` and rebuilt (refilled, for a shard). An engine upgrade rolls one node at a time: while a node's version differs, a copy that refuses on it is `failed` as `version` and not rebuilt (a rebuild would refuse the same body); once the versions match again, the next claim or row check rebuilds it (review L3, D15).
 
-Every copy refusing the same body is not a refusal. The body is bad: the caller receives the error, and the head rolls back or the lsn becomes a `hole`.
+Every copy refusing the same body is not a refusal. The body is bad: the caller receives the error, and the head rolls back or the lsn becomes a `hole`. On a shard set the caller is the layout, not the owner: the commit is parked on that shard instead ([write path](#write-path)), and the set is yellow until an operator acts.
 
-A `failed` copy records why in `repl_copy.reason`: `divergent` (its log or rows disagree with the reference), `version` (step 1), or `refused_again` (step 4). A copy that leaves `failed` loses its reason. A writer that claims the lease repairs what the previous writer left, without holding the claim: a `refused` copy goes through this ladder again with the entry at its `applied_lsn + 1` from the reference, resent under the new writer's fence; a copy `failed` as `divergent` is refilled (shard) or snapshotted. A copy `failed` as `version` or `refused_again` is left for the monitor and placement.
+A `failed` copy records why in `repl_copy.reason`: `divergent` (its log or rows disagree with the reference), `version` (step 1), `refused_again` (step 4), or `survivor` ([writer takeover](#writer-takeover): it holds acked entries the new majority lacks, and is left for the operator). A copy that leaves `failed` loses its reason. A writer that claims the lease repairs what the previous writer left, without holding the claim: a `refused` copy goes through this ladder again with the entry at its `applied_lsn + 1` from the reference, resent under the new writer's fence; a copy `failed` as `divergent` is refilled (shard) or snapshotted. A copy `failed` as `version` or `refused_again` is left for the monitor and placement; a `survivor` is left for the operator.
 
 ## Log retention
 
 The writer deletes log entries every copy of the set has applied, keeping that tip row so a later claim can still compare it, and entries past `REPL_LOG_RETAIN` (beyond the newest 1M entries) or `REPL_LOG_RETAIN_SECS` (older than 24 h), whichever limit is hit first. A limit that has passed the tip deletes that row too. A copy that is down longer than that returns through a snapshot, not a replay. A running catch-up, snapshot, refill, or replay pins the first entry it still reads, and retention does not delete at or above a live pin, so a large copy on a busy set still comes back. A pin ends with its job, or after twice `REPL_LOG_RETAIN_SECS` (at least ten minutes), so a stuck job cannot hold the log forever; retention logs when a pin holds it back.
 
-A graph commit set is not trimmed before step 14: a point-in-time restore needs the log from the oldest kept backup's `L0` on, and until step 14 there is no backup to anchor that, so every graph entry stays (`trim_graph` is off in `venus-graph serve`). The log grows by commits per day × average entry size (a commit's body plus its `_layout_item` rows). Each retention run checks the log's length in memory: past `REPL_LOG_ALERT` entries (5M) the writer logs one alert, and again only after the log drops back under it; the operator decides. Once step 14 keeps backups, a graph set's floor is also the oldest kept backup's `L0`, and archived ranges can go. A range delete returns disk only when RocksDB compacts that key range; retention does not force a compaction (review L2, D14).
+A graph commit set’s `_repl_log` is not trimmed before step 14: a point-in-time restore needs the log from the oldest kept backup's `L0` on, and until step 14 there is no backup to anchor that, so every graph entry stays (`trim_graph` is off in `venus-graph serve`). `_layout_commit` on a graph commit set is trimmed by its own floor (below) like any other commit set, and counts toward the size alert: a point-in-time restore replays the log, never the queue (audit D9). The log grows by commits per day × average entry size (a commit's body plus its `_layout_item` rows). Each retention run checks the log's length in memory: past `REPL_LOG_ALERT` entries (5M) the writer logs one alert, and again only after the log drops back under it; the operator decides. Once step 14 keeps backups, a graph set's floor is also the oldest kept backup's `L0`, and archived ranges can go. A range delete returns disk only when RocksDB compacts that key range; retention does not force a compaction (review L2, D14).
 
 Graph sets archive each range to object storage before deleting it. Search sets do not archive.
 
@@ -480,7 +492,7 @@ After the delay, the writer walks the ranking past the homes and places a `joini
 
 A removed node keeps its row with state `removed`, so its `node_id` is never handed out again.
 
-In `crates/surrealastic` each layout runs this placement for its own sets (`REPL_PLACE`, on by default): on every `repl_map` change, and on the probe timer while a node is `down`. A wanted node without a copy gets a `joining` row, filled by catch-up from an in-sync copy (a snapshot when the log is trimmed); a `joining` copy is never a catch-up source. A copy that is not wanted is removed (row, then database, best effort) only when every wanted node that is not a replaced home holds an `in_sync` copy, and never a set's last copy. The monitor marks a `draining` node that holds no copy `removed`. Operators call `Cluster::join_node`, `drain_node`, and `remove_node`; `add_node` with an id that has a row is refused.
+In `crates/surrealastic` each layout runs this placement for its own sets (`REPL_PLACE`, on by default): on every `repl_map` change, and on the probe timer while a node is `down`. A wanted node without a copy gets a `joining` row, filled by catch-up from an in-sync copy (a snapshot when the log is trimmed); a `joining` copy is never a catch-up source. A copy that is not wanted is removed (row, then database, best effort) only when every wanted node that is not a replaced home holds an `in_sync` copy, and never a set's last copy. A copy on a `draining` node is removed only when a successor exists: the wanted homes still hold `set.copies` `in_sync` copies once it is gone. With fewer zones than `copies` left (two of three search nodes drained at `copies = 2`; one of three graph nodes drained at `copies = 3` with no fourth), the copy stays on the draining node, the node stays `draining`, and the writer logs one warning per set; an operator who wants the node out anyway uses `remove_node` (audit D12). A layout whose writer lost the lease stops: its tasks exit on `is_stopped()`, and the map writes placement and probe could still make (copy state, a `joining` row, a copy removal, a database drop) are fenced on `repl_lease`, so a stopped writer changes no row and drops no database (audit D10). The monitor marks a `draining` node that holds no copy `removed`. Operators call `Cluster::join_node`, `drain_node`, and `remove_node`; `add_node` with an id that has a row is refused.
 
 Join a node:
 
@@ -529,17 +541,17 @@ The monitor holds lease `monitor` (10 s, renewed every 3 s). Any `venus-graph` p
 | `up` → `suspect` | 3 missed probes. Routers prefer other copies. Nothing moves. |
 | `suspect` → `down` | `REPL_DOWN_MS` (10 s) without a good probe. Writers stop sending to that node’s copies and mark them `lagging`. The replacement delay starts. |
 | → `up` | First good probe. Its lagging copies start catch-up. |
-| `draining` | Set by an operator. Copies move off, then the node is `removed`. |
+| `draining` | Set by an operator. Copies move off, then the node is `removed`; a copy stays when no successor can keep its set at `copies` ([replacement and join](#replacement-and-join), audit D12). |
 | `removed` | Final. Not a member. The row stays so the `node_id` is never reused. |
 | Router errors | Eject the node locally for 5 s. No Postgres write. |
-| Writer errors | `gap`, timeout, or a resource error: that copy `lagging`. `divergent`: that copy is resynced. A body another copy committed: that copy `refused`, then [repaired](#refused-body). `fenced`: this process lost the lease and stops. |
+| Writer errors | `gap`, timeout, or a resource error: that copy `lagging`. `divergent`: that copy is resynced. A body another copy committed: that copy `refused`, then [repaired](#refused-body). `fenced`: this process lost the lease and stops, layout included ([writer takeover](#writer-takeover)). |
 
-Node state is written by one monitor, only while it holds lease `monitor`; it never writes copy state or data. Writers follow `NOTIFY repl_map`: a node that turns `down` has its copies marked `lagging`, and they get no entries and no catch-up even if this writer's own probe still reaches the node. A node back to `up` starts their catch-up at once. A catch-up running when its node turns `down` stops at its next batch and leaves the copy `lagging`. A writer whose own probe has reached a node for `REPL_DOWN_MS` while its row still says `down` (no monitor is correcting it) treats it as up again; the row stays the monitor's. The replacement delay counts from `repl_node.state_at`, so a new writer does not restart it. Copy state is written by that wiki’s writer. Positions (`applied_lsn`) come from write replies, catch-up, and a sweep every `REPL_SWEEP_MS` (30 s): a copy written since the last sweep stores the position its replies gave, any other copy is read from its own `_repl:state`, and `repl_copy.applied_lsn` is written only when it changed.
+Node state is written by one monitor, only while it holds lease `monitor`; it never writes copy state or data. Writers follow `NOTIFY repl_map`: a node that turns `down` has its copies marked `lagging`, and they get no entries and no catch-up even if this writer's own probe still reaches the node. A node back to `up` starts their catch-up at once. A catch-up running when its node turns `down` stops at its next batch and leaves the copy `lagging`. A writer whose own probe has reached a node for `REPL_DOWN_MS` while its row still says `down` (no monitor is correcting it) treats it as up again; the row stays the monitor's. The replacement delay counts from `repl_node.state_at`, so a new writer does not restart it. Copy state is written by that wiki’s writer, and so is membership (a `joining` row, a copy removal, a database drop); each write is fenced on its lease, and a copy removed under one lease is dropped only under the fence that removed it. Positions (`applied_lsn`) come from write replies, catch-up, and a sweep every `REPL_SWEEP_MS` (30 s): a copy written since the last sweep stores the position its replies gave, any other copy is read from its own `_repl:state`, and `repl_copy.applied_lsn` is written only when it changed.
 
 | Health | Meaning |
 |---|---|
 | **Green** | Every set has `copies` in-sync copies on `up` nodes. |
-| **Yellow** | Every set can still ack (graph: 2 in sync; search: 1). Some have fewer than `copies`. |
+| **Yellow** | Every set can still ack (graph: 2 in sync; search: 1). Some have fewer than `copies`, or a shard holds a parked commit ([write path](#write-path)). |
 | **Red** | A set cannot ack. Graph: writes wait, reads continue from any in-sync copy. Search: that shard is absent from word search; the graph still answers links and `norm`. |
 
 ## Restore, case by case
@@ -550,8 +562,9 @@ Node state is written by one monitor, only while it holds lease `monitor`; it ne
 | Node restarted inside the delay | Its copies report `applied_lsn` from their own disk. Catch-up. Usually seconds. |
 | Node down past the delay | Replacement copy on the next ranked node: snapshot, then catch-up. |
 | Volume wiped | `applied_lsn = 0`. Log from 1 retained: replay. Otherwise snapshot, then catch-up. |
-| Copy divergent | Graph: `lost(tags)`, then snapshot from the reference. The tag `hole` is skipped. Shard: empty the copy and refill it from the commit set. Its other copy’s log is not the source. A shard copy that is only behind is caught up instead. |
-| Writer stalls past its lease | Its writes are `fenced` on every copy. |
+| Copy divergent | Graph: `lost(tags, items)`, then snapshot from the reference. The tag `hole` is skipped. Shard: empty the copy and refill it from the commit set. Its other copy’s log is not the source. A shard copy that is only behind is caught up instead. |
+| A shard entry every copy refuses | Parked on that shard with the reason; the set is yellow; later commits apply. Word search lacks that item until an operator acts. |
+| Writer stalls past its lease | Its writes are `fenced` on every copy. Its layout stops, and its `serve` claims the workspace again on a backoff. |
 | Writer dies mid-write | Next writer stores the new fence on the read set and re-reads any copy whose `applied_lsn` moved. A graph set takes the highest stable copy of a majority and propagates that tip before any new lsn. A search shard continues from a copy that can still ack; a shard copy that is only behind is caught up, and a divergent one is refilled from the commit set. A late commit is either inside that decision or aborted on `_repl:state`. |
 | Write committed on fewer copies than `ack`, body can be resent | Same lsn stays occupied. Resend until `ack`. The caller does not submit a second body. |
 | A copy refuses a body another copy committed | That copy is `refused`. The copies that committed are kept. Version check, then `ensure` and one resend, then refill (shard) or snapshot from a committed copy. A copy that refuses again is `failed`. The lsn stays occupied, and the call returns `Ok` once `ack` copies hold the entry. |
@@ -559,7 +572,8 @@ Node state is written by one monitor, only while it holds lease `monitor`; it ne
 | Writer dies with shard commits queued | Next writer reads each shard’s `_layout:cursor` and applies `_layout_commit` after it, in order. |
 | Shard cursor behind the retained commit log | Refill from `_layout_item`. |
 | One graph copy | Writes continue on 2 of 3. Reads from the others. |
-| Two graph copies | Reads continue from the third. Writes wait until a second copy is in sync. |
+| Two graph copies | Reads, the monitor, and the other workspaces continue. That wiki’s writes wait until a second copy is in sync. |
+| Two graph copies wiped, the third silent at the claim | The claim waits for the third copy (the read set is not all empty). If the claim did restart at 0 with every copy empty and a copy later answers holding entries, it is `failed` as `survivor` and never rebuilt: the operator exports it first. |
 | Every copy of a search set | The layout refills it from `_layout_item` on the commit set. Never from a sibling shard. |
 | Every copy of a graph set | `rebuild`: re-extract from git, import model edges from the backup, replay the archive. |
 | Postgres | Reads continue from the cached map. Writes stop (leases cannot renew). Flush stops too. |
@@ -625,7 +639,7 @@ UPDATE repl_lease
 RETURNING fence;
 ```
 
-A claim that meets a copy storing a higher fence than the lease handed out (Postgres was restored from an older backup) raises its fence past the stored one in one conditional update and claims again. The stored fence is only a high-water mark: every holder it remembers has a lower fence, so the next write fences that holder out.
+A claim that meets a copy storing a higher fence than the lease handed out (Postgres was restored from an older backup) raises its fence past the stored one in one conditional update and claims again. The raise is bounded: a stored fence more than `1 << 20` above the lease is not a restore but a corrupt or hostile copy, and the claim fails with that error and leaves the lease alone. A copy that keeps reporting a moved `applied_lsn` through the fence write is given `REPL_DOWN_MS`, then treated as unseen (audit D5). The stored fence is only a high-water mark: every holder it remembers has a lower fence, so the next write fences that holder out.
 
 No row returned: another process holds the lease, and the writer stops. A renew that fails with an error (Postgres restarting or failing over) is retried, with a backoff up to the renew interval, and does not stop the writer. Past `lease_until` the writer refuses writes. A renew that succeeds after that, with the fence unchanged, means nobody else held the lease in between, so the writer resumes. A renew that comes back with a newer fence means another holder had the lease in between: the writer stops and gives the lease back at once. Safety does not depend on any of this: every copy checks the fence.
 
@@ -649,7 +663,7 @@ No row returned: another process holds the lease, and the writer stops. A renew 
 | `SEARCH_SHARD_TIMEOUT_MS` | 2 000 |
 | `SEARCH_HYDRATE_MS` | 100 |
 | `SEARCH_P95_TARGET_MS` | 200 (split trigger) |
-| `GRAPH_COPIES` | 1 in dev, 3 in HA; `ack` is a majority |
+| `GRAPH_COPIES` | 1 in dev, 3 in HA; `ack` is a majority, promoted once two copies are `in_sync` ([replica sets and policy](#replica-sets-and-policy), audit D14) |
 | `REPL_ARCHIVE_URL` | `file://` in dev, `s3://` in production; graph sets only |
 | `REPL_BACKUP_AT` | 03:00 UTC, nightly graph export |
 
@@ -687,6 +701,15 @@ Moved to [semantic graph README — Compared with Elasticsearch](./README.md#com
 - Use `rand::*`, `time::now()`, id-less `CREATE`, or increments in a replicated body.
 - Choose a lagging copy as the takeover reference while a quorum answers.
 - Give the caller a new lsn while a body that committed on fewer copies than `ack` is still on a copy.
+- Roll the head back over an lsn that was sent to a copy unless every copy rejected the body: a transport miss is an unknown outcome, and the same body is resent.
+- Count a `joining` copy, or an empty copy while another copy is not empty, toward a takeover majority.
+- Rebuild a copy that holds acked entries the new majority lacks (`survivor`).
+- Hold a wiki’s reads, probes, or other workspaces behind one set’s quorum wait: gate that set’s writes.
+- Write copy state or membership, or drop a database, from a layout whose writer lost the lease.
+- Remove a copy from a `draining` node when no successor can keep the set at `copies`.
+- Raise a lease fence on a copy’s word without bound.
+- Retry a shard entry every copy refuses in a loop: park it.
+- Send maintenance reads on the connection that carries live entries.
 - Leave an lsn with no `_repl_log` row between a copy’s `applied_lsn` and the head.
 - Append a data entry during takeover before the new fence is stored on the copies the reference was chosen from.
 - Read from a `joining`, `lagging`, `refused`, or `failed` copy.

@@ -1,0 +1,82 @@
+# Spec sync: align design, subplans, plan, and READMEs to taken decisions
+
+One module, two entry points:
+
+- **Automatic** — Step 7 of a review skill ([design-code-review-v2](../design-code-review-v2/SKILL.md), [security-audit-review](../security-audit-review/SKILL.md)), after the review file is written, when `review` / `audit` runs with `--autofix-specs`. It applies the **auto-takeable** decisions with their recommended option. Those decisions passed the gate, so they contradict no plan: the run is **additions, not rule changes** — new sentences, rows, Do-not lines, interface additions, and the lower-level amendments the verdicts listed.
+- **Manual** — the standalone `spec-sync` skill ([`../spec-sync/SKILL.md`](../spec-sync/SKILL.md)), or the `sync` mode of a review skill, after decisions were **taken by hand** (`--decision`, or a status edit in the review file). It applies every decision whose status is `Taken`, with the option that was chosen — including level-1 amendments, because a person decided them.
+
+Both entry points run the procedure below and write the same artifact. Code is never touched; the review's issues are never touched.
+
+## 1. Inputs
+
+1. **The review file.** Its Decisions block: per decision the status (`Open`; `Taken (auto)`; or `Taken: <option>`), each written with its color marker in front (`🟡 Open`, `🟢 Taken…`, `🟡 Taken in part`) — a reader matches the word after the marker, the **Auto-take verdict** line, and the **What each option touches** line. When the work directory exists, `05-decisions.md` supplies the option notes and matrices in full.
+2. **The rule register** `01-rules.md` from `.review-work/<review-stem>/`. When it is missing (the review predates the register, or was written elsewhere), **bootstrap it first** (§3, step 2): no document is edited before every touched rule has an id and a level.
+3. **The documents by authority level** — design (1), subplan (2), plan (3), README (4) — from the register's `source` column. The documents read in Steps 1–3 of the review; the register is their index.
+
+## 2. Scope and safety rules
+
+- **Apply only decisions with status `Taken`, each with its recorded option.** An open decision is never applied. A `Taken` decision without a recorded option is asked for, never guessed.
+- **Automatic path: additions only.** Allowed relations are `restores` (no design text change), `strengthens`, `adds`, additive interface changes, and an `amends` at levels 2–4 **that the verdict listed**. A level-1 `amends` on this path means the verdict was wrong: stop, report it, change nothing.
+- **Manual path: the chosen option's relations, all of them**, including a level-1 `amends`. Show every planned level-1 rewrite to the user before applying it unless the user has already said to go ahead.
+- **Never edit:** code; the review's issues; a plan `gate` or `exit` rule — unless the chosen option explicitly amends that gate, which only the manual path may do, and then the gate row gets a dated note and the artifact says so.
+- **Never edit a rule the decision does not touch.** The option notes are the whole edit list; a rule not in them stays as it is, even when the text nearby looks wrong (that is a finding for the next review, not a sync edit).
+- **Every edit carries the decision id and the date**, in the document's existing dated-note style; when it has none, `(Dn, YYYY-MM-DD)`.
+- **Never delete a rule silently.** The previous wording is recorded in the artifact (`before`); the document states the new rule, with a dated note when the document's style keeps history (step plans) and without one when it is a living design that states the current rule.
+- **Edit the design first, then every document that restates the rule** (subplan, plan, README), found by searching each document for the rule's key terms. A stale restatement is a defect of the sync: re-run the search at the end.
+
+## 3. Procedure
+
+1. **Load.** Decisions with statuses and option notes; the register; the documents. Record the run in `00-run.md` (step 7 `in_progress`).
+2. **Bootstrap the register when missing.** From each `Taken` decision's cited rules and document sections, write `01-rules.md` into `.review-work/<review-stem>/` (create the directory): one row per cited statement, level by the authority table in [rule-register.md](rule-register.md), `source` anchors, `kind`, numbered from `R1`. Mark the header `bootstrapped: YYYY-MM-DD`. Later runs reuse and extend it.
+3. **Plan the edits.** For each `Taken` decision and each rule its option touches, one entry in the edit list — file, section (from the register's anchor), action, exact text:
+
+   | Relation | Design (level 1) | Lower levels that restate it | Register |
+   | --- | --- | --- | --- |
+   | `restores` | unchanged | a plan *Done/Shipped* line that claims the behaviour gets a dated note that the code does not do it yet (issue ids) | unchanged |
+   | `strengthens` | one sentence next to the rule, stating the stricter condition; a Do-not line when it is a prohibition | the restatements get the same sentence | same id, note `strengthened by Dn` |
+   | `adds` | one sentence where sibling rules live; a table row when rules of that kind live in a table; a Do-not line when it is a prohibition | the plan step gets a dated bullet (`After the audit (date; Dn): …`); the README gets its operator line | **new row**, next id, level 1 |
+   | `amends` (levels 2–4, automatic path) | unchanged | the line is rewritten with a dated amendment note (`Amended YYYY-MM-DD (Dn): …`) | same id, note `amended by Dn (level n)`, `before` recorded |
+   | `amends` (level 1, manual path only) | the rule's sentence is rewritten to the new rule | every restatement in lower levels is rewritten the same way | same id, note `amended by Dn (level 1)`, `before` recorded |
+   | interface (additive) | the interface definition gains the parameter, field, or value | every document that lists the interface | same id (interface rule), note |
+
+4. **Apply** with the smallest diff that keeps the document's voice and structure. One decision at a time; after each decision, its edits are complete across all levels before the next begins.
+5. **Update the register:** amended rules keep their id and gain the note; added rules get the next ids; `source` anchors stay current when a heading changed.
+6. **Mark the review's Doc updates lines** for the applied decisions as landed (`landed YYYY-MM-DD, Dn`), so the review and the documents agree. A status this module writes carries its marker (`🟢 Taken (auto), option A, …`; `🟡 Taken in part`); `../scripts/status-colors.py <review-file>` sets or corrects every marker of the file, and `--check` verifies them.
+7. **Verify.** Every internal and cross-file anchor in each edited document resolves. Every `Taken` decision has at least one edit, or an explicit `no document change (restores R…)` entry. Re-run the key-term search for each amended rule: no stale restatement remains. The register has a row for every rule the edits mention.
+8. **Write `06-spec-sync.md`** (header: `step: 7`, `role: parent`, `status`, `date`, `inputs`) and mark step 7 in `00-run.md`:
+
+   ```
+   ## Applied
+   | decision | status / option | relation | file | section | before → after (gist) | register |
+   | D2 | Taken (auto) / o1 | adds | design.md | #limits | — → "a peer-supplied position never raises the bound past … (D2, 2026-12-06)" | R31 added |
+   | D3 | Taken (auto) / o1 | amends (level 2) | subplan.md | #compaction | "nothing is compacted before the archive" → "the cold table is compacted by its floor … Amended 2026-12-06 (D3)" | R44 amended |
+
+   ## No document change
+   | decision | reason |
+   | D1 | restores R3, R7; the design already states it; plan step 4 "Shipped" line noted |
+
+   ## Refused
+   | decision | why |        (automatic path only: a level-1 amend, a gate edit, an open decision)
+
+   ## Verification
+   anchors checked per file; restatement searches re-run; register rows added / amended
+   ```
+
+## 4. What "addition, not rule change" looks like
+
+- A sentence added next to the rule it strengthens: "…; a peer-supplied value never moves the bound past that ceiling (D2, 2026-12-06)."
+- A new row in an existing table (a restore table, a policy table), a new Do-not line, a new value in an enumerated list of reasons.
+- A dated bullet under a plan step ("After the audit (date; Dn): …"); the step's *Done/Shipped* text stays as the record of what shipped.
+- A dated amendment inside a lower-level sentence, only when the verdict listed it.
+- The interface definition gains an optional parameter and every list of it is updated.
+
+Never on the automatic path: a rewritten design sentence, a changed default, a removed row, a changed gate.
+
+## 5. Standalone use
+
+`spec-sync <review-file>` (or `design-code-review-v2 sync <review-file>`, `security-audit-review sync <review-file>`) `[--only D3,D5]` `[--dry-run]` `[--yes]`:
+
+- Read the Decisions block; for each `Taken` decision take the recorded option — from the status text (`Taken: option 2`), from a `--decision` record in the run log, or from the review's decision paragraph (`**Taken (date).** …`).
+- `--dry-run` writes the edit list and the artifact with `status: planned` and touches no document.
+- Without `--yes`, show the planned level-1 rewrites and gate edits and wait for the go-ahead; additions and lower-level amendments listed by a verdict need no confirmation.
+- Then run §3 steps 3–8 unchanged.

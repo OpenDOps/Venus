@@ -17,7 +17,7 @@ Mark **status** here and on the step together. Steps 1 through 5 are done (2026-
 | [1](#1-snapshot-stages) | `snapshot-stages` | done | Stop the existing snapshot after each stage, and check that stage on the trimmed-log rebuild. | L0 before export, Empty database, State is L0, Source too low, Catch-up from L0 |
 | [2](#2-detect) | `detect` | done | Tell a prefix from an extra tail. Leave the extra tail off the reference. | Behind is catch-up, Common point, Divergent tip |
 | [3](#3-plain-rebuild) | `plain-rebuild` | done | Snapshot a divergent copy of a set that is not a shard. Walk the stages while the extra row is still the thing being deleted. | Extra row gone, Divergent, Not a shard |
-| [4](#4-commit-lost) | `commit-lost` | done | On a commit set, pass the extra tail's tags to `lost` before the database is removed. Skip `hole`. | Lost before remove, Hole skipped, Plain owner |
+| [4](#4-commit-lost) | `commit-lost` | done | On a commit set, pass the extra tail's tags to `lost` before the database is removed. Skip `hole`. Amended 2026-12-06 (audit D16): the item ids of the tail as well. | Lost before remove, Hole skipped, Plain owner |
 | [5](#5-refused) | `refused` | done | Repair a `refused` copy in order: version, schema, then one data snapshot. | Version mismatch, Schema drift, Schema already matches, Rejected body, Rejected after rebuild |
 
 ## Steps
@@ -87,7 +87,7 @@ The common point is the highest `lsn` through the shorter tip at which both `_re
 
 A copy that is only behind has no extra tail. It is caught up from the reference's `_repl_log`. No snapshot runs.
 
-This step records the common point and quarantines the copy. It does not rebuild it. `a_divergent_tip_is_quarantined` already covers the quarantine; it stays, and the new tests add the common point and the prefix.
+This step records the common point and quarantines the copy. It does not rebuild it. Amended 2026-12-06 (audit D8): a copy `failed` as `survivor`, one that holds acked entries a majority which read empty did not have, is quarantined the same way and is never rebuilt; the operator exports it first ([scale.md — writer takeover](../scale.md#writer-takeover); [audit C2](./scale-audit.md#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)). `a_divergent_tip_is_quarantined` already covers the quarantine; it stays, and the new tests add the common point and the prefix.
 
 #### Done
 
@@ -173,6 +173,8 @@ A plain set is its own source of truth. The owner is not called. The Venus `lost
 #### Done
 
 A commit-set rebuild reads the copy's `_repl_log` after the common point and calls `lost(set, tags)` after the export is in hand and before the live database is removed. The tag `hole` is left out. A later snapshot of the same tail calls `lost` again. A plain set does not call the owner.
+
+Amended 2026-12-06 (audit D16): `lost` also receives the item ids of the discarded tail, read from `_layout_commit` on the divergent copy, and Venus merges them into `graph_jobs.dirty_doc_ids`, so under `serve` the lost docs are re-projected and not only the workspace re-queued. The rule is in [scale.md — divergence](../scale.md#divergence); the code change is [audit M22](./scale-audit.md#m22-lost-cannot-re-run-the-lost-docs-in-production). The tail is read as `id, tag` in key-range pages, never as the whole log with bodies ([audit H12](./scale-audit.md#h12-whole-log-reads-on-the-claim-and-rebuild-paths-report_lost-log_fences1tip-and-divergence_point)).
 
 Tests in `tests/recover.rs`: `lost_before_remove`, `hole_skipped`. `divergent_write_rebuilds` is the plain-owner case: a recording owner, and `lost` is not called.
 

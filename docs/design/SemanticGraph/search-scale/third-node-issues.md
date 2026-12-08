@@ -1,5 +1,8 @@
 # Third node and placement review
 
+> **Merged (2026-12-06).** This file's findings are merged into [scale-audit.md](./scale-audit.md), which is the record to work from. This file stays as the record of its own run; its old ids map to the merged ids through the [merged issue index](./scale-audit.md#merged-issue-index).
+
+
 This review covers the code that [plan.md](./plan.md#12-step-third-node) step 12 added (2026-12-04): the third search node (`surreal-search-2`), `repl_node_seq` and `removed` state, rendezvous join, delayed replacement, draining, and copy removal. The rules are in [scale.md](../scale.md): placement, replacement and join, failure detection, and Postgres tables.
 
 Code is referenced by function name in [layout.rs](../../../../crates/surrealastic/src/layout.rs), [writer.rs](../../../../crates/surrealastic/src/writer.rs), [store.rs](../../../../crates/surrealastic/src/store.rs), [place.rs](../../../../crates/surrealastic/src/place.rs), [monitor.rs](../../../../crates/surrealastic/src/monitor.rs), [cluster.rs](../../../../crates/surrealastic/src/cluster.rs), [main.rs](../../../../crates/venus-graph/src/main.rs), [docker-compose.yml](../../../../docker-compose.yml), and [third_node.rs](../../../../crates/venus-graph/tests/third_node.rs). Issues marked **Live** happen with default `REPL_PLACE=1` today. **Latent** issues need multiple workspaces, concurrent operators, or a later step.

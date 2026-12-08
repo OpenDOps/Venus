@@ -1,6 +1,6 @@
 # Search scale
 
-**Status:** step-repl-core done. Every search shard and every wiki graph is a set of equal copies, written through **surrealastic** (`crates/surrealastic`) with a fence, a contiguous `lsn`, and a per-copy log ([scale.md](../scale.md)). Step 5 adds the layout in that same crate and moves the step-3 allocation rows onto it. Profile `graph` starts the three processes. Image `surrealdb/surrealdb:v2.7.0`. First board: [plan.md](./plan.md).
+**Status:** steps 1–13 of the first board done (step 13, three graph copies, on 2026-12-04); steps 14–15 (backup and archive, split) are next. The shipped system was audited as a whole on 2026-12-04–06: [scale-audit.md](./scale-audit.md) (69 issues; decisions D1–D6, D8–D12, and D14–D16 taken on 2026-12-04/06, D7 and D13 open; its fix order is the work before step 14). Every search shard and every wiki graph is a set of equal copies, written through **surrealastic** (`crates/surrealastic`) with a fence, a contiguous `lsn`, and a per-copy log ([scale.md](../scale.md)). Step 5 adds the layout in that same crate and moves the step-3 allocation rows onto it. Profile `graph` starts the three processes. Image `surrealdb/surrealdb:v2.7.0`. First board: [plan.md](./plan.md).
 
 Word search is a projection of heading and mention text. It is not the graph. Edges, `mention.norm`, and model binds stay on `surreal-graph`. How this cluster compares with Elasticsearch, and how a Tantivy index replaces `SEARCH` later: [semantic graph README — Compared with Elasticsearch](../README.md#compared-with-elasticsearch). How a question is answered once the graph exists, with keyword lookup kept and vector search set aside: [locate](../locate.md).
 
@@ -39,7 +39,7 @@ Dev shape, and [the first board](./plan.md): `shard_count = 2`, `replica_count =
 | **Shard key** | The layout computes `key % shard_count`. Venus sets `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endian, shifted right by 1. Not the node count. [scale.md — shards](../scale.md#shards) |
 | **Copies** | `1 + replica_count` per shard, in distinct zones. Each takes writes and reads. |
 | **Placement** | Rendezvous hashing over `(set_id, node_id)` in pool `search`. Exact for any N. [scale.md — placement](../scale.md#placement) |
-| **Write** | One `layout.write`. The commit set acks, then one log entry per touched shard goes to every `in_sync` copy in parallel. Acked on **one** copy. The caller does not see a shard failure. [scale.md — write path](../scale.md#write-path) |
+| **Write** | One `layout.write`. The commit set acks, then one log entry per touched shard goes to every `in_sync` copy in parallel, as each pack of the job commits. Acked on **one** copy. The caller does not see a shard failure. A shard entry every copy refuses is parked on that shard, not retried. [scale.md — write path](../scale.md#write-path) |
 | **Guard** | Each copy checks the lease `fence` and that the entry’s `prev` equals its own `applied_lsn`. Otherwise `fenced`, `gap`, or `divergent`. [scale.md — guarded write](../scale.md#guarded-write) |
 | **Read** | Any `venus-graph` process. One `in_sync` copy per shard, fewer requests in flight, hedge after p95, fail over in the same request. [scale.md — read path](../scale.md#read-path) |
 | **Catch-up** | The writer reads `_repl_log` entries after the lagging copy’s `applied_lsn` from an in-sync copy, and replays them in order. Snapshot when the log no longer reaches back. The layout refills from the commit set’s `_layout_item` only when no copy is left, or when the shard’s cursor is behind the retained commit log. |
@@ -51,7 +51,7 @@ Tables, exact columns, and defaults: [scale.md — Postgres tables](../scale.md#
 | Health | Meaning |
 |---|---|
 | **Green** | Every shard has `1 + replica_count` `in_sync` copies on `up` nodes. |
-| **Yellow** | Every shard has at least one `in_sync` copy. Some have fewer. Writes and reads continue. |
+| **Yellow** | Every shard has at least one `in_sync` copy. Some have fewer, or a shard holds a parked commit (every copy refused it). Writes and reads continue. |
 | **Red** | A shard has no `in_sync` copy. Those docs are absent from word search. The graph still answers links and `norm`. |
 
 ## High availability
@@ -78,13 +78,13 @@ Every `serve` process routes reads, holds `writer:{ws}` for the workspaces it ca
 | `VENUS_GRAPH_WORKSPACES` | Comma-separated workspaces this process may write. Required. |
 | `VENUS_GRAPH_HOLDER` | Lease holder name. Default: `venus-graph-{host}-{pid}-{start}`. Two processes must never share one: a claim by the same holder counts as a renewal. Set it only to a value unique per process. |
 | `REPL_*`, `SEARCH_*` | Timers and limits from [scale.md — defaults](../scale.md#defaults). |
-| `GRAPH_COPIES` | 1 in dev. 3 for HA: graph nodes 4 (:28734) and 5 (:28735) join, and each wiki graph acks on 2 of 3. Raising it later is in place: the new copies join by snapshot. |
+| `GRAPH_COPIES` | 1 in dev. 3 for HA: graph nodes 4 (:28734) and 5 (:28735) join, and each wiki graph acks on 2 of 3. Raising it later is in place: `copies` go to 3 first and `ack` follows to 2 once two copies are `in_sync`, so no write waits for the join. |
 
-- **It keeps running without a writer lease.** A process whose workspaces are all held elsewhere still routes reads and stands by for `monitor` and for any writer lease that expires. It does not exit. A supervisor that waited for that exit must not.
+- **It keeps running without a writer lease.** A process whose workspaces are all held elsewhere still routes reads and stands by for `monitor` and for any writer lease that expires. It does not exit. A supervisor that waited for that exit must not. A workspace whose lease this process lost or never got is claimed again on a backoff; a layout whose writer was fenced is dropped, and its tasks exit at once, so a stopped writer changes no copy row and drops no database. A workspace whose graph set is short of its majority at start does not hold back the router, the monitor, or the other workspaces: only that wiki’s writes wait.
 - **Stopping.** `Ctrl-C` (SIGINT) ends it. Any other kill is the same as a crash: its leases expire after one lease, then another process claims them. Nothing is lost: a new writer reads every copy's position before it writes (recover.md step 5).
 - **Node states** (`up`, `suspect`, `down`) are written only by the monitor ([scale.md — failure detection](../scale.md#failure-detection)). `draining` is set by an operator and left alone. Do not write `up` or `down` by hand while a monitor runs; it corrects the row on its next probe. A writer that keeps reaching a node whose row says `down` treats it as up after `REPL_DOWN_MS`.
 - **Adding a search node.** Start it with its own volume, then `Cluster::join_node("search", url, zone, weight)`: the id comes from `repl_node_seq`. Every writer moves the copies for which it is now a home, and removes the old ones once the new ones are `in_sync`.
-- **Taking a node out.** `Cluster::drain_node(id)`: its copies move to their next homes, then the monitor marks it `removed`. A node that died for good: `Cluster::remove_node(id)`; its replacements (placed after `REPL_REALLOCATE_DELAY_MS`) stay. A removed id is never reused: `add_node` with it is refused, and the same machine joins again under a new id with an empty volume.
+- **Taking a node out.** `Cluster::drain_node(id)`: its copies move to their next homes, then the monitor marks it `removed`. A drain never takes a set below `copies` `in_sync` copies: with no spare zone, the copy stays on the draining node, the node stays `draining`, and the writer warns once per set. A node that died for good: `Cluster::remove_node(id)`; its replacements (placed after `REPL_REALLOCATE_DELAY_MS`) stay, and it is also the way to force a stuck drain. A removed id is never reused: `add_node` with it is refused, and the same machine joins again under a new id with an empty volume.
 - **Health** per pool: `Cluster::pool_health("search" | "graph")`, worst set first (red, then yellow, then green).
 
 ## Rebuild
@@ -94,11 +94,14 @@ A lagging copy is refilled from another copy of **that shard**, through the writ
 | Lost | Restore | Then |
 |---|---|---|
 | Some entries on one copy | Catch-up from an in-sync copy’s `_repl_log` | `in_sync`. Green. |
+| A write whose copies did not answer (a timeout after the send, a reset) | The lsn stays occupied and the writer resends the same body until `ack` copies hold it; never a second body at that lsn | `Ok` once `ack` copies hold it. |
 | One node, back inside the delay | Catch-up for each copy on it, from its own `applied_lsn` | Green. No copy moved. |
 | One node, past the delay | New copy on the next ranked node: snapshot, then catch-up | Green on the remaining nodes. |
 | One volume wiped | Replay from 1 if the log reaches back, else snapshot | Green. |
 | Divergent copy | Snapshot from an in-sync copy of that shard. The owner is not called. | Green. |
 | Every copy of a shard | The layout refills it from `_layout_item` on the commit set | Red until the first copy is `in_sync`. |
+| A shard entry every copy refuses | Parked on that shard with the reason; later commits keep applying | Yellow until an operator releases or drops the item. |
+| Two graph copies wiped, the third silent at the claim | The claim waits for the third copy. A copy that answers holding entries after a restart at 0 is `failed` as `survivor` and never rebuilt | The operator exports it first. |
 | All search nodes | The commit set, every shard | Shard cursors catch up. |
 
 Lose every copy of a shard and the graph still has the rows. Elasticsearch cannot do that step unless a snapshot exists. Do not rebuild a shard from markdown while the graph for that SHA exists.

@@ -1,6 +1,6 @@
 # Security audit reference: attack classes, briefs, rubrics
 
-Used by [SKILL.md](SKILL.md). This is the only long security checklist: [design-code-review](../design-code-review/reference.md) keeps a short lens for step reviews and escalates here. The checklists are the fallback when a Trail of Bits or Cloudflare skill is not installed; with them installed, the same questions are put to the skill and its output is verified here.
+Used by [SKILL.md](SKILL.md). This is the only long security checklist: [design-code-review-v2](../design-code-review-v2/reference.md) keeps a short lens for step reviews and escalates here. The work directory, the rule register, the decision gate (criteria C1–C7), the report skeleton, and spec sync are the shared modules in [../review-core/README.md](../review-core/README.md); this file defines only the security analysis. The checklists are the fallback when a Trail of Bits or Cloudflare skill is not installed; with them installed, the same questions are put to the skill and its output is verified here.
 
 ---
 
@@ -29,7 +29,7 @@ Trust boundaries (ledger rows): user content, operator input (CLI, env, SQL), pe
 
 ## Hunter brief
 
-You are auditing `<target>` for attack classes `<list>`. Read `<architecture.md>` first. For each ledger row assigned to you (`<rows>`):
+You are `hunter <group>`, auditing `<target>` for attack classes `<list>`. Read `<architecture.md>` first. For each ledger row assigned to you (`<rows>`):
 
 1. List every source in the row's trust boundary (function and parameter).
 2. For each source, follow the value to every sink. Name each function on the way and the exact validation or control that applies; say where it stops holding.
@@ -58,7 +58,7 @@ Checked-clean format: `fingerprint`, `control that holds`, `one line why`.
 
 ## Verifier brief
 
-You did not hunt this candidate. Verify it against the source: `<candidate>`.
+You are `verify <candidate>` — `reverify <candidate>` for the second pass of `deep`. You did not hunt this candidate. Verify it against the source: `<candidate>`.
 
 1. Open every function on the path and confirm the value flows as claimed. Quote the controlling lines by function name.
 2. Name the precondition precisely, and whether it is reachable in the default configuration (Live) or needs something else (Latent, say what).
@@ -71,7 +71,7 @@ Read only; write nothing outside your scratch directory.
 
 ## Severity rubric (security)
 
-Same scale as design-code-review, read for security impact.
+Same scale as the shared rubric in [design-code-review-v2](../design-code-review-v2/reference.md), read for security impact.
 
 | Severity | Criteria |
 | --- | --- |
@@ -134,10 +134,10 @@ Its rules that this skill keeps whatever is installed: the parent alone writes s
 
 ---
 
-## House conventions (shared with design-code-review)
+## House conventions
 
-- Review file next to the reviewed document, `<topic>-security-audit.md`; stable anchors `#c1-…`, `#d1-…`; back-to-summary links.
-- Decisions block first, issues block second, `Needs validation` and `Rejected` after the issues, then the coverage ledger and doc updates.
-- Code by function name and file; line numbers move.
-- Statuses: `Open` → `🟢 **Done**`; decisions `Open` → `🟢 **Taken**`.
-- Run directory git-ignored; `findings.json` is the machine-readable twin of the issues block and must agree with it.
+Shared, defined in [../review-core/report.md](../review-core/report.md) §3 and [../review-core/rule-register.md](../review-core/rule-register.md) §0: review file next to the reviewed document, written from [../review-core/templates/review-template.md](../review-core/templates/review-template.md); stable anchors `#c1-…`, `#d1-…`; back-to-summary links; decisions block first (each with its verdict), issues block second; code by function name and file; statuses `Open` → `Done`, decisions `Open` → `Taken`; the work directory `.review-work/<stem>/` git-ignored and shared with the design review of the same target.
+
+- This skill's additions: the file is named `<topic>-security-audit.md`; `Needs validation` and `Rejected` follow the issues, then the coverage ledger and doc updates.
+- Every subagent is spawned under its name and uses it as its agent id — `hunter <group>`, `verify <candidate>`, `reverify <candidate>`; the names are defined once in [SKILL.md](SKILL.md), Agent names, and the rule behind them in [../review-core/README.md](../review-core/README.md), Subagent names.
+- `findings.json` is the machine-readable twin of the issues block and must agree with it.
