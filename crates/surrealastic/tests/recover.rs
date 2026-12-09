@@ -2743,8 +2743,9 @@ async fn closed_at_assertion_is_refused_not_lagging() {
     drop_set(&cluster, &database).await;
 }
 
-/// Nobody committed, every miss transport: the entry never became history.
-/// The head rolls back and the caller gets the error; the lsn is not occupied.
+/// Nobody committed, every miss transport, and no send left a socket (the
+/// copies are not reached): the entry never became history. The head rolls
+/// back and the caller gets the error; the lsn is not occupied.
 #[tokio::test]
 async fn nobody_committed_rolls_back() {
     let _guard = lock();
@@ -2772,9 +2773,10 @@ async fn nobody_committed_rolls_back() {
 }
 
 /// DropConnection on both copies while two writes overlap: neither entry
-/// lands, the head is past every copy, and without a rederive every later
-/// write would get `gap` and fail. After the fault is cleared the set takes
-/// the next write at the copies' real head, and both logs stay contiguous.
+/// lands (no send left a socket), the head is past every copy, and without a
+/// rederive every later write would get `gap` and fail. After the fault is
+/// cleared the set takes the next write at the copies' real head, and both
+/// logs stay contiguous.
 #[tokio::test]
 async fn overlapping_drop_connection_does_not_kill_the_set() {
     let _guard = lock();
@@ -2848,6 +2850,140 @@ async fn a_rederive_that_reached_no_copy_runs_again() {
     );
     assert_eq!(log_of(&cluster, A, &database).await, vec![1, 2, 3, 4]);
     assert_eq!(log_of(&cluster, B, &database).await, vec![1, 2, 3, 4]);
+    drop_set(&cluster, &database).await;
+}
+
+/// C1 (D2): :28732 holds another body at lsn 4 under this fence, as a
+/// rolled-back entry that still landed there would. The write of 4 is not
+/// `already` there: the guard compares the digest of the logged body, answers
+/// `divergent`, and the copy is rebuilt from :28731. The call returns `Ok(4)`
+/// with both copies holding the same rows. The log row carries the digest of
+/// its body, and a body read back from the row digests the same.
+#[tokio::test]
+async fn a_second_body_at_the_same_lsn_is_divergent() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 3).await;
+    let fence = writer.fence();
+    let planted = apply(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        &Entry {
+            lsn: 4,
+            prev: 3,
+            prev_fence: fence,
+            fence,
+            tag: "planted".into(),
+            at: "2026-12-06T00:00:00Z".into(),
+            body: doc(99),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(planted.status, ApplyStatus::Ok), "{planted:?}");
+    let digest = raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "SELECT VALUE digest FROM ONLY _repl_log:4;",
+    )
+    .await
+    .unwrap();
+    let digest = digest
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'')
+        .to_string();
+    assert_eq!(
+        digest,
+        doc(99).digest(),
+        "the log row does not carry the digest of its body"
+    );
+    let body = sql_json(
+        B,
+        &format!("USE NS {NS} DB `{database}`; SELECT VALUE body FROM ONLY _repl_log:4;"),
+    );
+    let read_back = Body::from_logged(&body).expect("a logged body");
+    assert_eq!(
+        read_back.digest(),
+        digest,
+        "a body read back from the row digests differently"
+    );
+    let snapshots = cluster.snapshots();
+    assert_eq!(
+        timeout_write(&writer, &set_id, 4)
+            .await
+            .expect("the call returns once the copy is rebuilt"),
+        4
+    );
+    assert!(
+        cluster.snapshots() > snapshots,
+        ":28732 kept another body at lsn 4"
+    );
+    until_in_sync(&cluster, &set_id, &database, 4).await;
+    same_copies(&cluster, &set_id, &database, 4).await;
+    drop_set(&cluster, &database).await;
+}
+
+/// C1 step 4: a catch-up finds :28732 above the head (it holds lsn 4, which
+/// the writer never issued). The copy is not made `in_sync` at an lsn the
+/// head does not know: the head is rederived from the copies and :28731 is
+/// caught up from :28732's log. The next write takes lsn 5, not 4.
+#[tokio::test]
+async fn a_copy_found_above_the_head_moves_the_head() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 3).await;
+    let fence = writer.fence();
+    apply(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        &Entry {
+            lsn: 4,
+            prev: 3,
+            prev_fence: fence,
+            fence,
+            tag: "late".into(),
+            at: "2026-12-06T00:00:00Z".into(),
+            body: doc(4),
+        },
+    )
+    .await
+    .unwrap();
+    writer.force_lagging(&set_id, B.0).await.unwrap();
+    writer.catch_up(&set_id).await.expect("catch-up");
+    assert_eq!(
+        writer.writer_head(&set_id).await,
+        4,
+        "the head stayed below the copy"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while applied(&cluster, A, &database).await < 4
+        || state(&cluster, &set_id, A.0).await != "in_sync"
+    {
+        assert!(
+            Instant::now() < deadline,
+            ":28731 was not caught up from the copy above the head"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        timeout_write(&writer, &set_id, 5).await.unwrap(),
+        5,
+        "the next write took the lsn the copy already held"
+    );
+    same_copies(&cluster, &set_id, &database, 5).await;
     drop_set(&cluster, &database).await;
 }
 
@@ -3477,6 +3613,39 @@ fn spawn_write(
 ) -> tokio::task::JoinHandle<anyhow::Result<i64>> {
     let (writer, set_id) = (writer.clone(), set_id.to_string());
     tokio::spawn(async move { writer.write(&set_id, doc(n), "t").await })
+}
+
+/// The result of one `/sql` statement on a copy, as JSON: the only way a test
+/// reads a stored object back exactly as the store holds it.
+fn sql_json((_, url): (&str, &str), body: &str) -> serde_json::Value {
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "10",
+            "-u",
+            "venus:venus",
+            "-H",
+            "Accept: application/json",
+            "-H",
+            "Content-Type: text/plain",
+            "--data-binary",
+            body,
+            &format!("{url}/sql"),
+        ])
+        .output()
+        .expect("curl");
+    let replies: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let result = replies
+        .as_array()
+        .and_then(|replies| replies.last())
+        .and_then(|last| last.get("result"))
+        .cloned()
+        .expect("the last statement's result");
+    match result.as_array() {
+        Some(rows) if rows.len() == 1 => rows[0].clone(),
+        _ => result,
+    }
 }
 
 /// Hole: two overlapping writes. Entry 4 is rejected on every copy after
@@ -4749,6 +4918,10 @@ async fn queued_takeover() {
     let (layout, lay) = open_layout(&cluster, 2, "w", None).await;
     let paused_a = Paused::search_0();
     let paused_b = Paused::search_1();
+    // Over the sockets the writer already holds, each paused copy takes the
+    // request and only goes quiet: that is the unknown outcome (C1, D1). The
+    // lsn stays occupied and is resent, and the shard write returns at once
+    // with the error, so the commit stays queued for the next writer.
     layout
         .write(Body::new(), vec![lay_item(0, "one"), lay_item(1, "one")])
         .await

@@ -323,6 +323,10 @@ fn send_does_not_lock_per_copy() {
         "send still locks a shared in-flight map"
     );
     assert!(
+        send.contains("apply.abort()"),
+        "a send that times out must abort its apply task, not detach it"
+    );
+    assert!(
         send.contains("#[cfg(feature = \"fault\")]")
             && send.contains("count_send(")
             && send.contains("take_fault("),
@@ -352,7 +356,9 @@ fn send_does_not_lock_per_copy() {
 }
 
 /// The occupied gate and the lsn issue share one lock; `Unsettle` exists
-/// before any lane send, and a closed lane rolls the head back.
+/// before any lane send. A lane that is closed before any lane took the entry
+/// rolls the head back; one that closes after an earlier lane took it does
+/// not (the entry's outcome is then unknown).
 #[test]
 fn write_gate_and_unsettle_cover_l1_l2() {
     let source =
@@ -375,9 +381,59 @@ fn write_gate_and_unsettle_cover_l1_l2() {
         insert < guard && guard < send,
         "Unsettle must be created after insert and before any send"
     );
+    let closed = write
+        .split(".is_err()")
+        .nth(1)
+        .expect("closed lane branch")
+        .split("anyhow::bail!(\"lane closed\")")
+        .next()
+        .unwrap()
+        .to_string();
+    let first_lane = closed.find("waits.is_empty()").expect("no lane took it");
+    let rollback = closed.find("entry.prev_fence").expect("head rolls back");
     assert!(
-        write.contains("lane closed") && write.contains("entry.prev_fence"),
-        "lane closed must roll the head back"
+        first_lane < rollback,
+        "the head rolls back only while no lane took the entry: {closed}"
+    );
+}
+
+/// Nobody confirmed the entry. Only the outcome scale.md calls unknown (a
+/// send that left a socket and went unanswered, or every copy behind an
+/// earlier lsn that is still unsettled) keeps the lsn occupied for
+/// `settle_short`. When nothing can hold the entry, the head moves back or is
+/// rederived and the call fails, as before.
+#[test]
+fn an_unknown_outcome_is_resent_not_rolled_back() {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/writer.rs")).unwrap();
+    let write = source
+        .split("pub async fn write(")
+        .nth(1)
+        .expect("write")
+        .split("\n    async fn ")
+        .next()
+        .unwrap();
+    let decided = write
+        .split("nobody_committed(")
+        .nth(1)
+        .expect("the outcome is decided by the scale.md boundary")
+        .split("// Short of ack.")
+        .next()
+        .unwrap()
+        .to_string();
+    let guard = decided
+        .find("if !matches!(nobody, Nobody::Unknown) {")
+        .expect("only the unknown outcome is left to settle_short");
+    let hole = decided.find("queue_hole").expect("hole");
+    let rollback = decided.find("rollback_head").expect("head rolls back");
+    let rederive = decided.find("rederive_head").expect("head rederived");
+    assert!(
+        guard < hole && hole < rollback && rollback < rederive,
+        "the head moves back only when no send left a socket: {decided}"
+    );
+    assert!(
+        write.contains("if left_the_socket(err) {"),
+        "a miss must count as unknown only when its send left the socket"
     );
 }
 
