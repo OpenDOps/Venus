@@ -43,6 +43,14 @@ pub struct ExactHit {
     pub norm: String,
 }
 
+/// The most hits one `search` returns. A caller that needs more pages with `offset`.
+const MAX_K: u32 = 100;
+/// The most hits one `search` skips: the deepest first page.
+const MAX_OFFSET: u32 = 1_000;
+/// The most bytes of `words`, or of the `norm` of an `exact` lookup. The text is a
+/// term for the analyzer on every shard, so it is refused before it is scanned.
+const MAX_TEXT: usize = 512;
+
 /// `@@` across the wiki, or across the one shard that holds `doc_id`.
 pub async fn search(
     router: &Router,
@@ -56,19 +64,13 @@ pub async fn search(
     min_lsn: Option<i64>,
 ) -> anyhow::Result<SearchOut> {
     let timeout = router.shard_timeout();
-    let limit = k.saturating_add(offset).max(1);
-    let query = search_sql(words, limit)?;
+    let query = search_sql(words, k, offset)?;
     let key = doc_id.map(hkey);
     let read = router
         .read_layout(&db_id(ws), &query, min_commit, key, timeout)
         .await
         .context("search read")?;
-    let found = merge_hits(parse_hits(&read.rows));
-    let found: Vec<Hit> = found
-        .into_iter()
-        .skip(offset as usize)
-        .take(k as usize)
-        .collect();
+    let found = page(merge_hits(parse_hits(&read.rows)), k, offset);
     let hits = match hydrate(router, ws, &found, min_lsn, router.hydrate_budget()).await {
         Ok(rows) => keep_or_drop(found, rows),
         Err(_) => found
@@ -117,8 +119,17 @@ pub async fn exact(
 
 /// `heading_text` indexes `text` and `body`. Surreal matches both through
 /// `text @1@`. A `body @1@` predicate is rejected once a later record is indexed.
-fn search_sql(words: &str, limit: u32) -> anyhow::Result<String> {
+/// The `LIMIT` is `k + offset`: the page, and every hit it hydrates. Each of the
+/// two is capped, since nothing else bounds the read a caller can ask for.
+fn search_sql(words: &str, k: u32, offset: u32) -> anyhow::Result<String> {
+    if k > MAX_K {
+        anyhow::bail!("k must be at most {MAX_K}");
+    }
+    if offset > MAX_OFFSET {
+        anyhow::bail!("offset must be at most {MAX_OFFSET}");
+    }
     let words = literal(words)?;
+    let limit = k.saturating_add(offset).max(1);
     Ok(format!(
         "SELECT type::string(id) AS rid, doc_id, text, block_id, level, search::score(1) AS score, \
          type::thing('page', doc_id).title AS title, \
@@ -128,11 +139,44 @@ fn search_sql(words: &str, limit: u32) -> anyhow::Result<String> {
     ))
 }
 
+/// The text stays inside its string literal and is at most [`MAX_TEXT`] bytes.
+/// The length is checked first, so a text of any size is refused before it is scanned.
 fn literal(value: &str) -> anyhow::Result<String> {
+    if value.len() > MAX_TEXT {
+        anyhow::bail!("search text must be at most {MAX_TEXT} bytes");
+    }
     if value.contains('\'') || value.contains('\\') || value.contains(';') {
         anyhow::bail!("search text");
     }
     Ok(value.to_string())
+}
+
+/// The page `search` returns and hydrates: the merged hits after `offset`, at most `k`.
+fn page(found: Vec<Hit>, k: u32, offset: u32) -> Vec<Hit> {
+    found
+        .into_iter()
+        .skip(offset as usize)
+        .take(k as usize)
+        .collect()
+}
+
+/// `FROM` the accepted id of every hit of the page, or `None` when there is none.
+fn hydrate_sql(hits: &[Hit]) -> Option<String> {
+    let ids = hits
+        .iter()
+        .map(|hit| hit.id.as_str())
+        .filter(|id| accepted_rid(id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ids.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "SELECT type::string(id) AS rid, doc_id, block_id, level, text, \
+         type::thing('page', doc_id).title AS title, \
+         type::thing('page', doc_id).git_path AS git_path \
+         FROM {ids}"
+    ))
 }
 
 async fn hydrate(
@@ -142,24 +186,9 @@ async fn hydrate(
     min_lsn: Option<i64>,
     timeout: Duration,
 ) -> anyhow::Result<HashMap<String, Hit>> {
-    if hits.is_empty() {
+    let Some(query) = hydrate_sql(hits) else {
         return Ok(HashMap::new());
-    }
-    let ids = hits
-        .iter()
-        .map(|hit| hit.id.as_str())
-        .filter(|id| accepted_rid(id))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let query = format!(
-        "SELECT type::string(id) AS rid, doc_id, block_id, level, text, \
-         type::thing('page', doc_id).title AS title, \
-         type::thing('page', doc_id).git_path AS git_path \
-         FROM {ids}"
-    );
+    };
     let text = router
         .read_set(&commit_set_id(ws), &query, None, min_lsn, timeout)
         .await
@@ -336,5 +365,76 @@ fn text_field(row: &Value, name: &str) -> Option<String> {
         Value::String(text) => Some(text.clone()),
         Value::Null => None,
         other => Some(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hydrate_sql, literal, page, search_sql, Hit, MAX_K, MAX_OFFSET, MAX_TEXT};
+
+    fn hit(n: usize) -> Hit {
+        Hit {
+            id: format!("heading:h{n}"),
+            doc_id: format!("doc{n}"),
+            title: String::new(),
+            git_path: String::new(),
+            text: String::new(),
+            block_id: String::new(),
+            level: 1,
+            score: 1.0,
+            unverified: false,
+        }
+    }
+
+    /// review M17: nothing capped `k`, so `k = u32::MAX` was a `LIMIT 4294967295`.
+    #[test]
+    fn k_is_capped() {
+        assert!(search_sql("word", MAX_K, 0).is_ok());
+        let err = search_sql("word", 101, 0).expect_err("k = 101");
+        assert!(
+            format!("{err:#}").contains("k must be at most 100"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn offset_is_capped() {
+        assert!(search_sql("word", 0, MAX_OFFSET).is_ok());
+        let err = search_sql("word", 0, 1001).expect_err("offset = 1001");
+        assert!(
+            format!("{err:#}").contains("offset must be at most 1000"),
+            "{err:#}"
+        );
+    }
+
+    /// The deepest page: the `LIMIT` is `k + offset`, at most `1100`.
+    #[test]
+    fn limit_is_the_page() {
+        let sql = search_sql("word", MAX_K, MAX_OFFSET).expect("at both caps");
+        assert!(sql.ends_with("LIMIT 1100"), "{sql}");
+        let sql = search_sql("word", 0, 0).expect("k = 0");
+        assert!(sql.ends_with("LIMIT 1"), "{sql}");
+    }
+
+    /// `words` and the `norm` of an `exact` lookup both pass through `literal`.
+    #[test]
+    fn text_is_capped() {
+        assert!(literal(&"a".repeat(MAX_TEXT)).is_ok());
+        let err = literal(&"a".repeat(513)).expect_err("513 bytes");
+        assert!(format!("{err:#}").contains("at most 512 bytes"), "{err:#}");
+        assert!(search_sql(&"a".repeat(513), 10, 0).is_err());
+    }
+
+    /// The hydrate batch is the page: the merged hits after `skip(offset).take(k)`,
+    /// so it holds at most `k` ids whatever the search returned.
+    #[test]
+    fn hydrate_batch_is_the_page() {
+        let found = page((0..250).map(hit).collect(), MAX_K, 10);
+        assert_eq!(found.len(), 100);
+        let sql = hydrate_sql(&found).expect("every id is accepted");
+        assert_eq!(sql.matches("heading:").count(), 100, "{sql}");
+        let found = page((0..5).map(hit).collect(), MAX_K, 5);
+        assert!(found.is_empty());
+        assert!(hydrate_sql(&found).is_none());
     }
 }

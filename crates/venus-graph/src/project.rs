@@ -275,9 +275,7 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
     let mut body = Body::new();
     let mut items = Vec::with_capacity(docs.len());
     for doc in docs {
-        if doc.doc_id.is_empty() || !doc.doc_id.chars().all(|c| c.is_ascii_alphanumeric()) {
-            anyhow::bail!("doc id must be letters and digits");
-        }
+        check_doc_id(&doc.doc_id)?;
         let key = hkey(&doc.doc_id);
         let page = page_id(&doc.doc_id);
         let headings = heading_blocks(doc)?;
@@ -440,6 +438,23 @@ struct WrittenHeading {
     body: String,
     id: String,
     contains: String,
+}
+
+/// The most bytes of a `doc_id`. It is part of every record id of its page and
+/// of its item key.
+const MAX_DOC_ID: usize = 256;
+
+/// A document id is letters and digits, at most [`MAX_DOC_ID`] bytes. The length
+/// is checked first, so an id of any size is refused before it is scanned. `jobs`
+/// reads `doc id must be` to fail the row instead of re-queuing it.
+fn check_doc_id(doc_id: &str) -> anyhow::Result<()> {
+    if doc_id.len() > MAX_DOC_ID {
+        anyhow::bail!("doc id must be at most {MAX_DOC_ID} bytes");
+    }
+    if doc_id.is_empty() || !doc_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        anyhow::bail!("doc id must be letters and digits");
+    }
+    Ok(())
 }
 
 /// The document's headings, `h1` first. Every block id is validated the way
@@ -607,6 +622,31 @@ mod heading_tests {
                 format!("{err:#}").contains("heading block id h1 repeats")
                     || format!("{err:#}").contains("heading block id h2 repeats"),
                 "{extras:?}: {err:#}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod doc_id_tests {
+    use super::{check_doc_id, MAX_DOC_ID};
+
+    /// review M17: an id of any length was accepted and became part of every
+    /// record id and of the item key. At the cap it is kept; one byte more is
+    /// refused with the phrase `jobs` fails a row on.
+    #[test]
+    fn doc_id_is_capped() {
+        assert!(check_doc_id(&"a".repeat(MAX_DOC_ID)).is_ok());
+        let err = check_doc_id(&"a".repeat(257)).expect_err("a 257-byte id");
+        assert!(
+            format!("{err:#}").contains("doc id must be at most 256 bytes"),
+            "{err:#}"
+        );
+        for bad in ["", "a-b", "a_b"] {
+            let err = check_doc_id(bad).expect_err(bad);
+            assert!(
+                format!("{err:#}").contains("doc id must be"),
+                "{bad:?}: {err:#}"
             );
         }
     }
