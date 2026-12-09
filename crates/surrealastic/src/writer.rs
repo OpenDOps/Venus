@@ -415,9 +415,12 @@ struct SetRt {
     /// The log passed `REPL_LOG_ALERT` and the alert was logged; it is logged
     /// again only after the log drops back under the limit (review L2).
     log_alerted: bool,
-    /// Lsns that committed on fewer than `ack` copies and are not settled.
-    /// No new lsn is issued for this set while any is (recover.md step 3).
-    occupied: BTreeSet<i64>,
+    /// Lsns that committed on fewer than `ack` copies and are not settled,
+    /// each with the digest of the body that occupies it. No new lsn is
+    /// issued for this set while any is (recover.md step 3). A shard write
+    /// of the very body an occupied lsn holds is the pump re-sending a commit
+    /// a settle already resends: that one returns at once (C1).
+    occupied: BTreeMap<i64, String>,
     /// Lsns issued and not yet resolved. A successor whose copies answer `gap`
     /// waits while an earlier lsn here may still become a hole (step 4).
     unsettled: BTreeSet<i64>,
@@ -656,6 +659,90 @@ pub(crate) fn transport(err: &anyhow::Error) -> bool {
     })
 }
 
+/// A send that never reached its copy: the dial, the sign-in, the socket
+/// gate, or the lane itself did not complete. Nothing was written there, so
+/// nothing can land there.
+#[derive(Debug)]
+struct NotReached;
+
+impl std::fmt::Display for NotReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the copy was not reached")
+    }
+}
+
+impl std::error::Error for NotReached {}
+
+/// A transport miss that wrote nothing to the copy.
+fn unreached(what: impl std::fmt::Display) -> SendError {
+    SendError::Transport(anyhow::Error::new(NotReached).context(what.to_string()))
+}
+
+/// Whether a failed send may have left the socket: a transport miss that got
+/// past the dial, the sign-in, and the gate (a timeout or a reset after the
+/// send, a reply dropped after the apply). Only that outcome is unknown.
+fn left_the_socket(err: &SendError) -> bool {
+    match err {
+        SendError::Transport(cause) => !cause
+            .chain()
+            .any(|cause| cause.downcast_ref::<NotReached>().is_some()),
+        _ => false,
+    }
+}
+
+/// What a write does when no copy confirmed its entry (scale.md, "when a
+/// write does not reach ack").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nobody {
+    /// Every target rejected the body: it never became history.
+    Rejected,
+    /// No send left a socket, and no earlier lsn is pending below: no copy
+    /// can hold the entry. The head moves back, or is rederived.
+    NotSent,
+    /// A send left a socket and went unanswered, or every copy is behind an
+    /// earlier lsn that is still unsettled: the outcome is unknown. The lsn
+    /// stays occupied and the same body is resent until `ack` copies hold it.
+    Unknown,
+}
+
+/// `refusing`, `resend`, and `gaps` count the replies; `left_socket` counts
+/// the misses that may have reached a copy.
+fn nobody_committed(
+    refusing: usize,
+    resend: usize,
+    gaps: usize,
+    left_socket: usize,
+    unsettled_below: bool,
+) -> Nobody {
+    if refusing > 0 && resend == 0 {
+        Nobody::Rejected
+    } else if left_socket > 0 {
+        Nobody::Unknown
+    } else if refusing == 0 && resend > 0 && gaps == resend && unsettled_below {
+        // Behind an earlier lsn that is still unsettled: its write fills the gap.
+        Nobody::Unknown
+    } else {
+        Nobody::NotSent
+    }
+}
+
+/// `Some(lsn)` when a write returns at once instead of waiting at the
+/// occupied gate: a shard set's write whose body is the one an occupied lsn
+/// holds. That is the layout's pump re-sending a commit a settle already
+/// resends; the pump must not be held, so it gets the error and the commit
+/// stays queued (scale.md, write path step 4). Every other body waits for the
+/// settle while any lsn is occupied (recover.md step 3), a job's write of the
+/// same body included (D1: the caller waits, then gets `Ok`).
+fn resent_elsewhere(occupied: &BTreeMap<i64, String>, digest: &str, shard: bool) -> Option<i64> {
+    if !shard {
+        return None;
+    }
+    occupied
+        .iter()
+        .find(|(_, held)| *held == digest)
+        .map(|(lsn, _)| *lsn)
+}
+
 /// How a copy answered one entry.
 enum Reply {
     Committed,
@@ -871,7 +958,7 @@ impl Writer {
                 trimmed: 0,
                 commit_trimmed: 0,
                 log_alerted: false,
-                occupied: BTreeSet::new(),
+                occupied: BTreeMap::new(),
                 unsettled: BTreeSet::new(),
                 copies: copy_rt,
                 unseen,
@@ -2880,13 +2967,14 @@ impl Writer {
             at: iso_now(),
             body,
         });
+        let digest = pending.as_ref().expect("issued once").body.digest();
         // The gate and the issue share one lock: a waiter never sees a free
         // gate then fails because another write occupied it. The lsn is queued
         // on every target lane under that lock, so lanes receive entries in
         // lsn order, and a catch-up job queued under the same lock is either
         // before or after this entry. `Unsettle` is created before any send,
         // so a closed lane cannot leave the lsn in `unsettled`.
-        let (entry, waits, lags, ack, unsettle) = loop {
+        let (entry, waits, lags, ack, unsettle, closed) = loop {
             if self.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
             }
@@ -2903,6 +2991,12 @@ impl Writer {
             if !set.unseen.is_empty() {
                 drop(sets);
                 anyhow::bail!("unseen copy");
+            }
+            if let Some(lsn) = resent_elsewhere(&set.occupied, &digest, set.shard) {
+                drop(sets);
+                anyhow::bail!(
+                    "lsn {lsn} with this body is still unsettled; it is resent until ack"
+                );
             }
             if !set.occupied.is_empty() {
                 drop(sets);
@@ -2980,6 +3074,7 @@ impl Writer {
             };
             let entry = Arc::new(entry);
             let mut waits = Vec::new();
+            let mut closed = Vec::new();
             for (node, lane) in targets {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if lane
@@ -2990,17 +3085,26 @@ impl Writer {
                     })
                     .is_err()
                 {
-                    if set.head == entry.lsn {
-                        set.head = entry.prev;
-                        set.head_fence = entry.prev_fence;
+                    if waits.is_empty() {
+                        // No lane took the entry, so nothing can land: the
+                        // lsn is free again.
+                        if set.head == entry.lsn {
+                            set.head = entry.prev;
+                            set.head_fence = entry.prev_fence;
+                        }
+                        drop(sets);
+                        drop(unsettle);
+                        anyhow::bail!("lane closed");
                     }
-                    drop(sets);
-                    drop(unsettle);
-                    anyhow::bail!("lane closed");
+                    // A lane closed after an earlier one took the entry. That
+                    // copy was not reached; the head stays over the entry the
+                    // earlier lane holds.
+                    closed.push(node);
+                    continue;
                 }
                 waits.push((node, reply_rx));
             }
-            break (entry, waits, lags, ack, unsettle);
+            break (entry, waits, lags, ack, unsettle, closed);
         };
         for node in &lags {
             store::set_copy_state(self.cluster.pool(), set_id, node, "lagging").await?;
@@ -3015,8 +3119,22 @@ impl Writer {
         let mut committed: Vec<String> = Vec::new();
         let mut resend: Vec<String> = Vec::new();
         let mut gaps = 0_usize;
+        // Misses that may have reached a copy: only those make the outcome
+        // unknown.
+        let mut left_socket = 0_usize;
         let mut refusing: Vec<(String, anyhow::Error)> = Vec::new();
         let mut fenced = false;
+        // A lane that closed after an earlier one took the entry: that copy
+        // was not reached. It is `lagging` and is caught up later.
+        for node in closed {
+            if let Err(mark_err) = self.mark_lagging(set_id, &node, entry.lsn).await {
+                eprintln!(
+                    "surrealastic: mark_lagging {set_id} {node} lsn {}: {mark_err:#}",
+                    entry.lsn
+                );
+            }
+            resend.push(node);
+        }
         // Replies are polled here. One task per copy would only forward the
         // oneshot into a channel; a 200-write burst on two copies spawned 400
         // of those. Leftovers after ack move into `settle_late` as this set.
@@ -3055,6 +3173,9 @@ impl Writer {
                                 );
                             }
                             if err.is_transport() {
+                                if left_the_socket(err) {
+                                    left_socket += 1;
+                                }
                                 self.cluster.disconnect(&node).await;
                             }
                         }
@@ -3073,7 +3194,9 @@ impl Writer {
             }
         }
         if fenced {
-            if committed.is_empty() {
+            // The same boundary: the head does not move back over an entry a
+            // copy may still hold.
+            if committed.is_empty() && left_socket == 0 {
                 self.rollback_head(set_id, entry.as_ref()).await;
             }
             anyhow::bail!("fenced");
@@ -3090,54 +3213,70 @@ impl Writer {
             self.mover.note_written(set_id, entry.lsn).await;
             return Ok(entry.lsn);
         }
-        let short_on_gaps = committed.is_empty()
-            && refusing.is_empty()
-            && !resend.is_empty()
-            && gaps == resend.len()
-            && self.mover.unsettled_below(set_id, entry.lsn).await;
-        if committed.is_empty() && !short_on_gaps {
-            // Nobody committed: the entry never became history.
-            let every_copy_rejected = !refusing.is_empty() && resend.is_empty();
-            let is_tip = self.mover.is_tip(set_id, entry.lsn).await;
-            if every_copy_rejected && !is_tip {
-                // A newer lsn is already issued (recover.md step 4). Rolling
-                // back would leave an lsn with no log row under it: fill it
-                // with an empty entry tagged `hole`, then the successors land.
-                // The hole task owns occupied and unsettled; this caller gets
-                // the rejection without waiting for ack copies to hold it.
-                self.mover
-                    .queue_hole(set_id, entry.as_ref(), ack as usize, unsettle)
-                    .await;
+        if committed.is_empty() {
+            let nobody = nobody_committed(
+                refusing.len(),
+                resend.len(),
+                gaps,
+                left_socket,
+                self.mover.unsettled_below(set_id, entry.lsn).await,
+            );
+            if !matches!(nobody, Nobody::Unknown) {
+                // Nothing can hold the entry: every copy rejected it, or no
+                // send left a socket, or every copy is behind with nothing
+                // pending to fill it. The entry never became history.
+                let is_tip = self.mover.is_tip(set_id, entry.lsn).await;
+                if matches!(nobody, Nobody::Rejected) && !is_tip {
+                    // A newer lsn is already issued (recover.md step 4). Rolling
+                    // back would leave an lsn with no log row under it: fill it
+                    // with an empty entry tagged `hole`, then the successors land.
+                    // The hole task owns occupied and unsettled; this caller gets
+                    // the rejection without waiting for ack copies to hold it.
+                    self.mover
+                        .queue_hole(set_id, entry.as_ref(), ack as usize, unsettle)
+                        .await;
+                    if let Some((_, err)) = refusing.into_iter().next() {
+                        return Err(err);
+                    }
+                    anyhow::bail!("acked 0 of {ack}");
+                }
+                if is_tip {
+                    // The head moves back when this lsn is still the tip. A copy
+                    // that was not reached is `lagging` and is caught up later.
+                    // `lost` is not called.
+                    self.rollback_head(set_id, entry.as_ref()).await;
+                } else {
+                    // A newer lsn is already issued: rollback would be a no-op
+                    // and leave the head past every copy. Rederive from
+                    // `_repl:state` the way `load_set` does on restart.
+                    self.mover.rederive_head(set_id).await;
+                }
+                drop(unsettle);
                 if let Some((_, err)) = refusing.into_iter().next() {
                     return Err(err);
                 }
                 anyhow::bail!("acked 0 of {ack}");
-            } else if !is_tip {
-                // Transport miss, and a newer lsn is already issued: rollback
-                // would be a no-op and leave the head past every copy. Rederive
-                // from `_repl:state` the way `load_set` does on restart.
-                self.mover.rederive_head(set_id).await;
-            } else {
-                // The head moves back when this lsn is still the tip. A copy
-                // that missed it on transport is `lagging` and is caught up
-                // later. `lost` is not called.
-                self.rollback_head(set_id, entry.as_ref()).await;
             }
-            drop(unsettle);
-            if let Some((_, err)) = refusing.into_iter().next() {
-                return Err(err);
-            }
-            anyhow::bail!("acked 0 of {ack}");
         }
-        // Short of ack. Either a copy committed (the entry is history), or every
-        // copy answered `gap` behind an earlier lsn that may become a hole.
-        // The lsn stays occupied by this body until `ack` copies hold it. A
-        // task owns the outcome, so a caller that stops waiting does not leave
-        // the set stuck.
-        {
+        // Short of ack. A copy committed (the entry is history), a send left a
+        // socket and went unanswered, or every copy is behind an earlier lsn
+        // that is still unsettled. An unanswered send is an unknown outcome,
+        // not a rollback: the entry may still land there (C1, D1), so the head
+        // never moves back over it. The lsn stays occupied by this body until
+        // `ack` copies hold it. A task owns the outcome, so a caller that
+        // stops waiting does not leave the set stuck.
+        //
+        // Who waits for the task is the set's. A job's write (a commit set)
+        // waits and gets `Ok(lsn)` once `ack` copies hold the entry (D1). The
+        // caller of a shard set's write is the layout's pump, which must not
+        // be held: it gets the error and the commit stays queued (scale.md,
+        // write path step 4), while the task resends the same body. Its next
+        // attempt finds the occupied lsn by this body's digest and returns at
+        // once until the entry has landed.
+        let shard = {
             let mut sets = self.sets.lock().await;
             if let Some(set) = sets.get_mut(set_id) {
-                set.occupied.insert(entry.lsn);
+                set.occupied.insert(entry.lsn, digest);
                 // Copies out of the live stream that may still take the entry.
                 for (node, copy) in &set.copies {
                     let known = committed.contains(node)
@@ -3147,9 +3286,13 @@ impl Writer {
                         resend.push(node.clone());
                     }
                 }
+                set.shard
+            } else {
+                false
             }
-        }
+        };
         let mover = self.mover.clone();
+        let settled_lsn = entry.lsn;
         let set_id = set_id.to_string();
         let settled = tokio::spawn(async move {
             let result = mover
@@ -3158,6 +3301,11 @@ impl Writer {
             drop(unsettle);
             result
         });
+        if shard {
+            anyhow::bail!(
+                "the outcome of lsn {settled_lsn} is unknown: no copy answered and the entry left the socket; it is resent until {ack} copies hold it"
+            );
+        }
         settled
             .await
             .unwrap_or_else(|err| Err(anyhow::anyhow!("settle task: {err}")))
@@ -4102,6 +4250,13 @@ impl Mover {
         }
     }
 
+    /// `rederive_head` behind a boxed future. It starts catch-ups, and a
+    /// catch-up's `finish` calls it: `finish` cannot name the future of a
+    /// function that reaches back into `finish` that way.
+    fn rederive_head_boxed<'a>(&'a self, set_id: &'a str) -> crate::hooks::BoxFut<'a, ()> {
+        Box::pin(self.rederive_head(set_id))
+    }
+
     /// Every copy rejected `entry` and a newer lsn is already issued (recover.md
     /// step 4). Queue an empty entry tagged `hole` at the same lsn, with the
     /// same `prev`, then return. A background task lands it on `ack` copies so
@@ -4109,12 +4264,6 @@ impl Mover {
     /// body is not used. `unsettle` stays held until the hole settles, so a
     /// successor that answers `gap` waits instead of giving up.
     async fn queue_hole(&self, set_id: &str, entry: &Entry, ack: usize, unsettle: Unsettle) {
-        {
-            let mut sets = self.sets.lock().await;
-            if let Some(set) = sets.get_mut(set_id) {
-                set.occupied.insert(entry.lsn);
-            }
-        }
         let hole = Arc::new(Entry {
             lsn: entry.lsn,
             prev: entry.prev,
@@ -4124,6 +4273,12 @@ impl Mover {
             at: iso_now(),
             body: Body::new(),
         });
+        {
+            let mut sets = self.sets.lock().await;
+            if let Some(set) = sets.get_mut(set_id) {
+                set.occupied.insert(entry.lsn, hole.body.digest());
+            }
+        }
         let mover = self.clone();
         let set_id = set_id.to_string();
         tokio::spawn(async move {
@@ -4359,6 +4514,15 @@ impl Mover {
                         self.mark_in_sync(set_id, &node, lsn).await;
                         committed.push(node);
                         if committed.len() >= ack {
+                            // The body is history: a copy that rejected it does
+                            // not hold the state its log claims. This round may
+                            // be the one that confirmed the entry, so the loop
+                            // head never saw a committed copy.
+                            let nodes: Vec<String> =
+                                refusing.drain(..).map(|(node, _)| node).collect();
+                            for node in nodes {
+                                self.on_body_error(set_id, &node, &entry).await;
+                            }
                             self.settle(set_id, lsn).await;
                             self.note_written(set_id, lsn).await;
                             return Ok(lsn);
@@ -4943,6 +5107,11 @@ impl Mover {
     /// `to` is already queued behind the job on its lane. On error it stays
     /// `lagging` for the probe. `refused` stays refused. A `failed` copy that
     /// reached `to` was rebuilt and is a live target again.
+    ///
+    /// The copy's position is where the job found it (`reached`), never the
+    /// job's `to`. A copy found above the head the writer issued holds
+    /// entries the writer never handed out: the head is rederived from the
+    /// copies, so the next lsn is not one that copy already holds (C1).
     async fn finish(
         &self,
         set_id: &str,
@@ -4953,14 +5122,18 @@ impl Mover {
         match result {
             Ok(reached) => {
                 let down = node_is_down(&self.down, node);
+                let mut above_head = false;
                 let revive = {
                     let mut sets = self.sets.lock().await;
+                    if let Some(set) = sets.get_mut(set_id) {
+                        above_head = reached > set.head;
+                    }
                     if let Some(copy) = sets
                         .get_mut(set_id)
                         .and_then(|set| set.copies.get_mut(node))
                     {
                         copy.catching = false;
-                        copy.applied = copy.applied.max(reached.max(to));
+                        copy.applied = copy.applied.max(reached);
                         // `refused` stays out until its own repair. A `failed`
                         // copy that reached `to` was rebuilt from the reference
                         // and is a live target again (divergence.md step 3).
@@ -4986,6 +5159,9 @@ impl Mover {
                 }
                 if reached >= to {
                     self.retain_scheduled(set_id).await;
+                }
+                if above_head && !down {
+                    self.rederive_head_boxed(set_id).await;
                 }
                 Ok(())
             }
@@ -5433,16 +5609,12 @@ impl LaneCopy {
             }
             Some(Fault::DropConnection) => {
                 self.leave_send();
-                return Err(SendError::Transport(anyhow::anyhow!(
-                    "connection reset (fault)"
-                )));
+                return Err(unreached("connection reset (fault)"));
             }
             Some(Fault::DropConnectionSlowOnce) => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 self.leave_send();
-                return Err(SendError::Transport(anyhow::anyhow!(
-                    "connection reset (fault)"
-                )));
+                return Err(unreached("connection reset (fault)"));
             }
             Some(Fault::RejectBodySlowOnce) => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5471,25 +5643,46 @@ impl LaneCopy {
                 }
             }
         }
-        let apply = tokio::spawn({
+        // Raised once the request is handed to the socket: a send that stops
+        // before that wrote nothing to the copy.
+        let sent = Arc::new(AtomicBool::new(false));
+        let mut apply = tokio::spawn({
             let lane = self.clone();
             let entry = Arc::clone(&entry);
+            let sent = Arc::clone(&sent);
             async move {
-                let conn = lane
-                    .cluster
-                    .conn(&lane.node_id, &lane.url)
-                    .await
-                    .map_err(SendError::Transport)?;
+                // The dial and the sign-in: a failure here wrote nothing.
+                let conn = match lane.cluster.conn(&lane.node_id, &lane.url).await {
+                    Ok(conn) => conn,
+                    Err(err) => return Err(unreached(err)),
+                };
                 let database = lane.db();
-                crate::link::apply(&conn, &lane.namespace, &database, &entry, writer_fence).await
+                crate::link::apply_past_the_gate(
+                    &conn,
+                    &lane.namespace,
+                    &database,
+                    &entry,
+                    writer_fence,
+                    Some(&sent),
+                )
+                .await
             }
         });
-        let result = match tokio::time::timeout(Duration::from_secs(8), apply).await {
+        let result = match tokio::time::timeout(Duration::from_secs(8), &mut apply).await {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => Err(SendError::Transport(anyhow::anyhow!(err))),
             Err(_) => {
+                // The task must not commit after the lane has moved on. Past
+                // the gate the entry may have left the socket, so its outcome
+                // is unknown: the resend meets `already` or applies it. Before
+                // it nothing was written.
+                apply.abort();
                 self.cluster.disconnect(&self.node_id).await;
-                Err(SendError::Transport(anyhow::anyhow!("timed out")))
+                Err(if sent.load(Ordering::Acquire) {
+                    SendError::Transport(anyhow::anyhow!("timed out"))
+                } else {
+                    unreached("timed out")
+                })
             }
         };
         self.leave_send();
@@ -5521,6 +5714,15 @@ impl LaneCopy {
         let target = self.db();
         let (mut applied, mut fence) =
             crate::link::state_of(&conn, &self.namespace, &target).await?;
+        // The log schema as this release writes it (`_repl_log.digest`). A
+        // copy whose rows an earlier release wrote has no such field yet: a
+        // row replayed onto it would be stored without its digest, and the
+        // guard would have nothing to compare at that lsn from then on. It
+        // runs before the reference is read for the last time, not between
+        // that read and the replay: a reference that stops answering in that
+        // gap leaves the replay's first read on a socket that never answers
+        // (`a_gone_reference_abandons_the_tip`, 2026-12-09).
+        crate::link::ensure(&conn, &self.namespace, &target).await?;
         // The target's tip must be the source's history at that lsn before
         // its fence anchors the replay, or before "already at the head" is
         // believed. A copy that missed the claim (paused, say) can hold an
@@ -6396,7 +6598,7 @@ mod tests {
             trimmed: 0,
             commit_trimmed: 0,
             log_alerted: false,
-            occupied: BTreeSet::new(),
+            occupied: BTreeMap::new(),
             unsettled: BTreeSet::from([lsn]),
             copies: HashMap::new(),
             unseen: HashSet::new(),
@@ -6496,5 +6698,179 @@ mod tests {
         leave(&inflight);
         assert_eq!(inflight.load(Ordering::Relaxed), 0);
         assert_eq!(peak.load(Ordering::Relaxed), 2);
+    }
+
+    /// A catch-up that finds its copy above the head records where the copy
+    /// is and rederives the head from the copies. It never raises the copy to
+    /// the job's `to`: that made a copy holding a rolled-back body `in_sync`
+    /// at an lsn the writer then issued again (C1).
+    #[test]
+    fn finish_does_not_promote_a_copy_above_to() {
+        let source = include_str!("writer.rs");
+        let finish = source
+            .split("async fn finish(")
+            .nth(1)
+            .expect("finish")
+            .split("\n    async fn ")
+            .next()
+            .unwrap();
+        assert!(
+            !finish.contains("reached.max(to)"),
+            "finish must not raise a copy to `to`"
+        );
+        assert!(
+            finish.contains("rederive_head_boxed(set_id)"),
+            "finish must rederive the head from a copy found above it"
+        );
+    }
+
+    /// A timeout in `send` aborts the apply task: the entry may have left the
+    /// socket (the outcome is unknown and the resend meets `already`), but the
+    /// task must not commit after the lane moved on.
+    #[test]
+    fn a_timed_out_apply_is_aborted() {
+        let source = include_str!("writer.rs");
+        let send = source
+            .split("async fn send(")
+            .nth(1)
+            .expect("send")
+            .split("\n    async fn ")
+            .next()
+            .unwrap();
+        let timeout = send.find("Err(_) => {").expect("timeout arm");
+        let abort = send
+            .find("apply.abort();")
+            .expect("the apply task is aborted");
+        assert!(timeout < abort, "{send}");
+    }
+
+    /// scale.md "when a write does not reach ack". A miss whose send left a
+    /// socket is an unknown outcome: the lsn stays occupied and the same body
+    /// is resent. A miss that never reached the copy is not: with nothing else
+    /// that can hold the entry, the head moves back and the call fails.
+    #[test]
+    fn only_a_send_that_left_the_socket_is_an_unknown_outcome() {
+        assert_eq!(nobody_committed(0, 2, 0, 1, false), Nobody::Unknown);
+        assert_eq!(nobody_committed(0, 2, 0, 2, false), Nobody::Unknown);
+        assert_eq!(
+            nobody_committed(1, 1, 0, 1, false),
+            Nobody::Unknown,
+            "a rejection beside an unanswered send"
+        );
+        // Stopped or paused copies, a lane that closed: nothing was written.
+        assert_eq!(nobody_committed(0, 2, 0, 0, false), Nobody::NotSent);
+        assert_eq!(
+            nobody_committed(1, 1, 0, 0, false),
+            Nobody::NotSent,
+            "a rejection beside a copy that was not reached"
+        );
+        // Every copy is behind, and nothing is pending to fill it.
+        assert_eq!(nobody_committed(0, 2, 2, 0, false), Nobody::NotSent);
+        // Behind an earlier lsn that is still unsettled: its write fills it.
+        assert_eq!(nobody_committed(0, 2, 2, 0, true), Nobody::Unknown);
+        assert_eq!(
+            nobody_committed(2, 0, 0, 0, false),
+            Nobody::Rejected,
+            "every copy rejected the body"
+        );
+        assert_eq!(
+            nobody_committed(0, 0, 0, 0, false),
+            Nobody::NotSent,
+            "only divergent replies"
+        );
+    }
+
+    /// A send that never reached its copy is still a transport error for
+    /// every other decision, and says so for this one.
+    #[test]
+    fn a_send_that_never_reached_the_copy_is_marked() {
+        for what in ["connection reset (fault)", "timed out"] {
+            let err = unreached(what);
+            assert!(!left_the_socket(&err), "{what}");
+            assert!(
+                transport(&anyhow::Error::new(err)),
+                "{what} must still be a transport error"
+            );
+        }
+        for what in ["timed out", "connection reset (fault, after apply)"] {
+            assert!(
+                left_the_socket(&SendError::Transport(anyhow::anyhow!(what))),
+                "{what}"
+            );
+        }
+        assert!(!left_the_socket(&SendError::Resource(anyhow::anyhow!(
+            "no space left on device"
+        ))));
+        assert!(!left_the_socket(&SendError::Body(anyhow::anyhow!(
+            "the copy rejected the body"
+        ))));
+        assert_eq!(
+            unreached("timed out").to_string(),
+            "timed out: the copy was not reached"
+        );
+    }
+
+    /// scale.md, write path step 4 and "when a write does not reach ack". The
+    /// caller of a shard set's write is the pump and is not held: when the
+    /// very body it sends occupies an lsn (a settle resends it), the write
+    /// returns at once and the commit stays queued. Any other body waits at
+    /// the gate, and a job's write of the same body waits too (D1).
+    #[test]
+    fn only_a_shard_write_of_the_occupied_body_returns_at_once() {
+        let occupied = BTreeMap::from([(4, "body-a".to_string()), (6, "body-b".to_string())]);
+        assert_eq!(
+            resent_elsewhere(&occupied, "body-a", true),
+            Some(4),
+            "the pump re-sending the commit a settle resends"
+        );
+        assert_eq!(
+            resent_elsewhere(&occupied, "body-b", true),
+            Some(6),
+            "the second of two occupied lsns"
+        );
+        assert_eq!(
+            resent_elsewhere(&occupied, "body-c", true),
+            None,
+            "another body of the shard waits for the settle"
+        );
+        assert_eq!(
+            resent_elsewhere(&occupied, "body-a", false),
+            None,
+            "a job's write of the same body waits for the settle"
+        );
+        assert_eq!(resent_elsewhere(&BTreeMap::new(), "body-a", true), None);
+    }
+
+    /// The shard write hands the settle to its task and returns before the
+    /// task is awaited; a job's write awaits it.
+    #[test]
+    fn a_shard_write_is_not_held_for_the_settle() {
+        let source = include_str!("writer.rs");
+        let write = source
+            .split("pub async fn write(")
+            .nth(1)
+            .expect("write")
+            .split("\n    async fn ")
+            .next()
+            .unwrap();
+        let spawn = write
+            .find(".settle_short(&set_id")
+            .expect("the settle task");
+        let shard = write
+            .find("if shard {\n            anyhow::bail!(")
+            .expect("a shard set returns the error at once");
+        let awaited = write
+            .find("settled\n            .await")
+            .expect("a job's write awaits the settle");
+        assert!(spawn < shard && shard < awaited, "{write}");
+        assert!(
+            write.contains("set.occupied.insert(entry.lsn, digest);"),
+            "an occupied lsn must carry its body's digest"
+        );
+        let gate = write
+            .find("resent_elsewhere(&set.occupied, &digest, set.shard)")
+            .expect("the gate returns at once for the occupied body");
+        let waits = write.find("wait.await;").expect("the gate waits");
+        assert!(gate < waits);
     }
 }

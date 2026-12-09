@@ -47,8 +47,10 @@ async fn graph_copies_live() {
     fresh_read(&env).await;
     short_of_ack(&env).await;
     no_lost_ack(&env).await;
+    resent_until_ack(&env).await;
     divergent(&env).await;
     quorum_wait(&env).await;
+    refused_body_with_lost_replies(&env).await;
     monitor.shutdown().await;
 }
 
@@ -249,6 +251,94 @@ async fn no_lost_ack(env: &Env) {
     }
 }
 
+/// Resent until ack: :28730 is cut off, :28734's reply is dropped after it
+/// applied, and :28735 is down, so no copy confirms the entry. That outcome
+/// is unknown, not "nobody committed": the lsn stays occupied and the call
+/// returns `Ok` only once the resend put the same body on :28730 too. Both
+/// hold that one body at the lsn, and the next body takes the next lsn.
+async fn resent_until_ack(env: &Env) {
+    let set = commit_set_id(&env.ws);
+    let stopped5 = stop(&[G5.2]);
+    let head = position(env, G0).await.0;
+    let lsn = head + 1;
+    let job = format!(
+        "job-resent-{}",
+        env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let docs = docs_for("resent", &next_ids(env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    env.cluster
+        .set_fault(&set, G0.0, Some(Fault::DropConnection));
+    env.cluster
+        .set_fault(&set, G4.0, Some(Fault::DropReplyOnce));
+    let call = {
+        let layout = env.layout.lock().await;
+        let job = job.clone();
+        // Run the write on its own task with a raw pointer to the layout the
+        // test keeps alive until the task ends.
+        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        tokio::spawn(async move { project(layout, &job, &docs).await })
+    };
+    wait_for(
+        "Resent until ack: :28734 applied the entry",
+        Duration::from_secs(15),
+        || async { position(env, G4).await.0 == lsn },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        position(env, G0).await.0,
+        head,
+        "Resent until ack: :28730 was reached"
+    );
+    if call.is_finished() {
+        let out = call.await.unwrap();
+        panic!("Resent until ack: the call returned {out:?} while only :28734 held {lsn}");
+    }
+    env.cluster.set_fault(&set, G0.0, None);
+    let got = tokio::time::timeout(Duration::from_secs(30), call)
+        .await
+        .expect("Resent until ack: the call never returned")
+        .unwrap()
+        .expect("Resent until ack: the write failed");
+    assert_eq!(got, lsn, "Resent until ack: the entry took another lsn");
+    for node in [G0, G4] {
+        assert_eq!(
+            tag_at(env, node, lsn).await,
+            job,
+            "Resent until ack: {} lacks the entry",
+            node.1
+        );
+    }
+    assert_eq!(
+        log_body(env, G0, lsn).await,
+        log_body(env, G4, lsn).await,
+        "Resent until ack: the copies hold different bodies at {lsn}"
+    );
+    env.cluster.set_fault(&set, G4.0, None);
+    drop(stopped5);
+    wait_port(G5.1);
+    wait_for(
+        "Resent until ack: all in_sync",
+        Duration::from_secs(60),
+        || async {
+            graph_states(env).await == vec!["in_sync"; 3] && position(env, G5).await.0 >= lsn
+        },
+    )
+    .await;
+    let next = write(env, "after-resent").await;
+    assert_eq!(
+        next,
+        lsn + 1,
+        "Resent until ack: the next body took the lsn a copy already holds"
+    );
+    assert_ne!(
+        log_body(env, G0, next).await,
+        log_body(env, G0, lsn).await,
+        "Resent until ack: the next write stored the first body"
+    );
+}
+
 /// Divergent: an entry commits on :28735 only, under the old fence. :28735 is
 /// paused, a new writer takes over on :28730 and :28734 and writes one entry.
 /// :28735 resumes, replies `divergent`, its job reaches `lost` and is re-run,
@@ -367,6 +457,65 @@ async fn quorum_wait(env: &Env) {
     .await;
 }
 
+/// Refused with lost replies: :28734 rejects the body while :28730 and
+/// :28735 apply it and lose the reply, so nobody confirms the entry. The
+/// resends meet `already` on the two that hold it and the call returns `Ok`.
+/// The copy that rejected is not left in the live stream: the repair's
+/// resend is refused again and it is `failed`. `lost` is not called. Last,
+/// because :28734 stays `failed`.
+async fn refused_body_with_lost_replies(env: &Env) {
+    let set = commit_set_id(&env.ws);
+    let lost_before = env.owner.lock().await.lost_jobs().len();
+    let head = position(env, G0).await.0;
+    let lsn = head + 1;
+    let job = format!(
+        "job-refused-miss-{}",
+        env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let docs = docs_for("refused-miss", &next_ids(env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    for node in [G0, G5] {
+        env.cluster
+            .set_fault(&set, node.0, Some(Fault::DropReplyOnce));
+    }
+    env.cluster
+        .set_fault(&set, G4.0, Some(Fault::RejectBodyAlways));
+    let layout = env.layout.lock().await;
+    let got = tokio::time::timeout(
+        Duration::from_secs(30),
+        project(layout.as_ref().expect("writer"), &job, &docs),
+    )
+    .await
+    .expect("Refused with lost replies: the call never returned")
+    .expect("Refused with lost replies: the write failed");
+    drop(layout);
+    assert_eq!(
+        got, lsn,
+        "Refused with lost replies: the entry took another lsn"
+    );
+    for node in [G0, G5] {
+        env.cluster.set_fault(&set, node.0, None);
+        assert_eq!(
+            tag_at(env, node, lsn).await,
+            job,
+            "Refused with lost replies: {} lacks the entry",
+            node.1
+        );
+    }
+    wait_for(
+        "Refused with lost replies: :28734 left the live stream",
+        Duration::from_secs(30),
+        || async { graph_states(env).await == vec!["in_sync", "failed", "in_sync"] },
+    )
+    .await;
+    env.cluster.set_fault(&set, G4.0, None);
+    assert_eq!(
+        env.owner.lock().await.lost_jobs().len(),
+        lost_before,
+        "Refused with lost replies: lost was called"
+    );
+}
+
 // ---------------------------------------------------------------------------
 
 fn next_ids(env: &Env) -> Vec<String> {
@@ -426,6 +575,23 @@ async fn tag_at(env: &Env, node: (&str, u16, &str), lsn: i64) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+/// `tag` and `body` of one log row, as the copy stored it.
+async fn log_body(env: &Env, node: (&str, u16, &str), lsn: i64) -> String {
+    let database = copy_database(env, node.0).await;
+    let out = sql_quiet(
+        node.1,
+        &format!("USE NS graph DB `{database}`; SELECT tag, body FROM ONLY _repl_log:{lsn};"),
+    )
+    .unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    value
+        .as_array()
+        .and_then(|results| results.last())
+        .and_then(|last| last.get("result"))
+        .map(|row| row.to_string())
+        .unwrap_or_default()
 }
 
 async fn log_tags(env: &Env, node: (&str, u16, &str)) -> Vec<String> {

@@ -141,6 +141,19 @@ impl Body {
         Ok(Self { statements, params })
     }
 
+    /// Digest of the logged body: xxh3 over the statements and the
+    /// parameters, 16 hex digits. Stored on the `_repl_log` row by the writer
+    /// and compared by the guard's `already` branch, so a second body at the
+    /// same `(lsn, fence)` cannot pass as already applied. The parameters
+    /// enter with their keys sorted, at every depth: a body read back from a
+    /// log row comes in the store's order, not the writer's.
+    pub fn digest(&self) -> String {
+        let params = sorted(&Value::Object(self.params.clone()));
+        let bytes =
+            serde_json::to_vec(&serde_json::json!([self.statements, params])).unwrap_or_default();
+        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes))
+    }
+
     /// One statement that already passes the body rule.
     pub fn statement(mut self, sql: &str) -> anyhow::Result<Self> {
         let sql = sql.trim().trim_end_matches(';').trim();
@@ -361,6 +374,25 @@ fn rename_params(sql: &str, map: &std::collections::HashMap<String, String>) -> 
     out
 }
 
+/// The same JSON with every object's keys in sorted order. `serde_json` maps
+/// keep the order keys were inserted in, which is the writer's for a body it
+/// built and the store's for one read back from a row.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                out.insert(key.clone(), sorted(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        other => other.clone(),
+    }
+}
+
 fn record_id(id: &str) -> anyhow::Result<String> {
     if !is_record_id(id) {
         bail!("record id must be table:key, got {id}");
@@ -526,5 +558,47 @@ mod tests {
             format!("{range:#}").contains("table name must be"),
             "{range:#}"
         );
+    }
+
+    /// The digest follows the statements and the parameters, not the order
+    /// the parameters were bound in: a body read back from a log row comes
+    /// in the store's order and must digest the same as the writer's.
+    #[test]
+    fn the_digest_is_one_bodys_whatever_the_key_order() {
+        let body = Body::new().upsert("row:a", json!({ "n": 1, "v": "a" }));
+        let rebound = Body::new().upsert("row:a", json!({ "v": "a", "n": 1 }));
+        assert_eq!(
+            body.digest(),
+            rebound.digest(),
+            "the order of the parameters changed the digest"
+        );
+        assert_eq!(
+            body.digest(),
+            Body::from_logged(&body.logged()).expect("logged").digest(),
+            "a body read back from a log row digests differently"
+        );
+        assert_eq!(body.digest().len(), 16, "xxh3, 16 hex digits");
+        assert_ne!(
+            body.digest(),
+            Body::new()
+                .upsert("row:a", json!({ "n": 1, "v": "b" }))
+                .digest(),
+            "another parameter value has the same digest"
+        );
+        assert_ne!(
+            body.digest(),
+            Body::new()
+                .upsert("row:b", json!({ "n": 1, "v": "a" }))
+                .digest(),
+            "another statement has the same digest"
+        );
+        assert_ne!(
+            body.digest(),
+            body.clone()
+                .upsert("row:c", json!({ "n": 1, "v": "a" }))
+                .digest(),
+            "a longer body has the same digest"
+        );
+        assert_ne!(Body::new().digest(), body.digest(), "the empty body");
     }
 }

@@ -305,6 +305,7 @@ DEFINE TABLE IF NOT EXISTS _repl_log SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS fence ON _repl_log TYPE int;
 DEFINE FIELD IF NOT EXISTS tag ON _repl_log TYPE string;
 DEFINE FIELD IF NOT EXISTS body ON _repl_log FLEXIBLE TYPE object;
+DEFINE FIELD IF NOT EXISTS digest ON _repl_log TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS at ON _repl_log TYPE datetime;
 UPSERT _repl:state SET fence = fence ?? 0, applied_lsn = applied_lsn ?? 0, applied_fence = applied_fence ?? 0;
 "#
@@ -357,6 +358,20 @@ pub async fn apply(
     entry: &Entry,
     writer_fence: i64,
 ) -> Result<ApplyReply, SendError> {
+    apply_past_the_gate(conn, namespace, database, entry, writer_fence, None).await
+}
+
+/// `apply`, raising `sent` once the request is handed to the socket. A send
+/// that fails or is abandoned before that wrote nothing to the copy; one
+/// that fails after it has an unknown outcome.
+pub(crate) async fn apply_past_the_gate(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    entry: &Entry,
+    writer_fence: i64,
+    sent: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ApplyReply, SendError> {
     accept_sql(&entry.body.sql()).map_err(SendError::Body)?;
     let sql = script(namespace, database, entry);
     let _gate = conn.gate.lock().await;
@@ -370,9 +385,13 @@ pub async fn apply(
         .bind(("wfence", writer_fence))
         .bind(("tag", entry.tag.clone()))
         .bind(("at", entry.at.clone()))
-        .bind(("logbody", entry.body.logged()));
+        .bind(("logbody", entry.body.logged()))
+        .bind(("digest", entry.body.digest()));
     for (key, value) in entry.body.params() {
         query = query.bind((key.clone(), value.clone()));
+    }
+    if let Some(sent) = sent {
+        sent.store(true, std::sync::atomic::Ordering::Release);
     }
     match query.await {
         Ok(mut response) => parse_reply(&mut response),
