@@ -67,12 +67,14 @@ ALTER TABLE repl_copy ADD COLUMN IF NOT EXISTS database TEXT;
 
 -- Why a copy is `failed` (review D7). The next writer repairs `divergent`
 -- (refill or snapshot). It leaves `version` and `refused_again` for the
--- monitor and placement. NULL for any other state, and for a `failed` row
+-- monitor and placement. `survivor` (review D8) is a copy that still holds the
+-- history of before a commit set restarted from lsn 0: it is left alone until
+-- an operator exports it. NULL for any other state, and for a `failed` row
 -- written before this column existed. No semicolons here: the DDL is split on them.
 ALTER TABLE repl_copy ADD COLUMN IF NOT EXISTS reason TEXT;
 ALTER TABLE repl_copy DROP CONSTRAINT IF EXISTS repl_copy_reason_check;
 ALTER TABLE repl_copy ADD CONSTRAINT repl_copy_reason_check
-    CHECK (reason IS NULL OR reason IN ('divergent', 'version', 'refused_again'));
+    CHECK (reason IS NULL OR reason IN ('divergent', 'version', 'refused_again', 'survivor'));
 
 -- Build slots per node, shared by every process (review M8, D11). A snapshot
 -- or a refill into a node holds one row while it imports. At most
@@ -661,7 +663,8 @@ pub struct CopyRow {
     pub applied_lsn: i64,
     /// Database this copy serves. `repl_set.database` when the column is NULL.
     pub database: String,
-    /// Why a `failed` copy failed (`divergent`, `version`, `refused_again`).
+    /// Why a `failed` copy failed (`divergent`, `version`, `refused_again`,
+    /// `survivor`).
     pub reason: Option<String>,
 }
 
@@ -705,6 +708,11 @@ pub enum FailReason {
     Version,
     /// It refused the same entry again after it was rebuilt.
     RefusedAgain,
+    /// It holds history from before its commit set restarted from lsn 0
+    /// (review D8): a copy outside the read set of a restarted claim that
+    /// answered with data. Never rebuilt, never written to, never a source,
+    /// until an operator exports it.
+    Survivor,
 }
 
 impl FailReason {
@@ -713,6 +721,7 @@ impl FailReason {
             FailReason::Divergent => "divergent",
             FailReason::Version => "version",
             FailReason::RefusedAgain => "refused_again",
+            FailReason::Survivor => "survivor",
         }
     }
 }
