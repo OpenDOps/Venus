@@ -68,6 +68,26 @@ fn read_set_need(ack: i32, copies: usize) -> usize {
     }
 }
 
+/// Whether a copy may be part of an ack quorum (D15, review C2): configured,
+/// not `joining`, and not on a `removed` node. A `joining` copy has never
+/// been written to; a `removed` node never answers again.
+fn quorum_member(copy: &store::CopyRow) -> bool {
+    copy.state != "joining" && copy.node_state != "removed"
+}
+
+/// The answers that end an `ack` > 1 claim (D15, review C2): `majority`
+/// member copies that hold a `_repl:state` row, or every member answered
+/// empty (a new set, or every copy wiped). An empty copy counts only then:
+/// while a member has not answered, it may still hold the acknowledged
+/// history that two wiped disks would otherwise outvote. One row-holding
+/// copy is not a majority of two: the operator lowers `copies` or restores
+/// a copy from a backup.
+fn quorum_reached(majority: usize, members: usize, confirmed: &[&Seen]) -> bool {
+    let rows = confirmed.iter().filter(|seen| seen.row).count();
+    let empty = confirmed.iter().filter(|seen| !seen.row).count();
+    rows >= majority || (members > 0 && empty >= members)
+}
+
 #[derive(Clone)]
 struct Seen {
     node: String,
@@ -79,8 +99,8 @@ struct Seen {
     pg_state: String,
     /// `false` when the copy has no `_repl:state` row yet (a database that
     /// does not exist reads as position 0; there is nothing to fence).
-    /// The fence pass branches on that before building `Seen`.
-    #[allow(dead_code)]
+    /// The fence pass branches on that before building `Seen`; the quorum
+    /// counts such a copy only when every member answered empty (D15).
     row: bool,
 }
 
@@ -347,22 +367,29 @@ fn common_point(left: &BTreeMap<i64, i64>, right: &BTreeMap<i64, i64>, tip: i64)
 /// Highest `(applied_lsn, applied_fence)` in the read set. On a set that is
 /// not a shard, a `lagging` copy is left out while enough others answer.
 /// On a shard the higher tip is valid history even when Postgres still says
-/// `lagging` (recover-5 H3). `refused` and `failed` never win.
+/// `lagging` (recover-5 H3). `refused` and `failed` never win. A `joining`
+/// copy never wins and is not "another answer" (D15, review C2): it has
+/// never been part of an ack quorum. A copy that holds a `_repl:state` row
+/// wins over one that has none, whatever the order of the read set.
 fn reference_of(ack: i32, copies: usize, read: &[Seen], shard: bool) -> Option<&Seen> {
     let need = read_set_need(ack, copies);
     let others = read
         .iter()
-        .filter(|row| row.pg_state != "lagging" && !refused_or_failed(&row.pg_state))
+        .filter(|row| {
+            row.pg_state != "lagging"
+                && row.pg_state != "joining"
+                && !refused_or_failed(&row.pg_state)
+        })
         .count();
     let enough = if ack > 1 { others >= need } else { others > 0 };
     read.iter()
         .filter(|row| {
-            if refused_or_failed(&row.pg_state) {
+            if refused_or_failed(&row.pg_state) || row.pg_state == "joining" {
                 return false;
             }
             shard || !enough || row.pg_state != "lagging"
         })
-        .max_by_key(|row| (row.applied, row.applied_fence))
+        .max_by_key(|row| (row.row, row.applied, row.applied_fence))
 }
 
 /// First pause between `settle_short` resend rounds. Doubles up to the probe
@@ -485,6 +512,9 @@ struct CatchUp {
     commit: bool,
     /// Highest lsn this copy still shares with the reference.
     common: Option<i64>,
+    /// This copy was recorded as a survivor of the restarted history (review
+    /// D8, C2). A catch-up that finds data on it keeps it instead.
+    survivor: bool,
     /// Owner that receives `lost` for a commit set. A plain set passes none.
     owner: Option<Arc<dyn crate::hooks::Owner>>,
     /// Layout DDL and owner schema. Applied when this copy is at 0.
@@ -582,7 +612,14 @@ struct Mover {
     /// stops at its next batch, and a job that ends is not `in_sync`
     /// (monitor review M5).
     down: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Per commit set: the copies that may hold the history from before the
+    /// set restarted at this claim (review D8, C2). The moment one answers
+    /// with data it is `failed`/`survivor`: never a target, a source, or a
+    /// rebuild target.
+    survivors: Survivors,
 }
+
+type Survivors = Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>;
 
 type Pins = Arc<std::sync::Mutex<HashMap<String, Vec<(u64, i64, Instant)>>>>;
 
@@ -827,6 +864,7 @@ impl Writer {
             pins: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_pin: Arc::new(AtomicU64::new(1)),
             down: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            survivors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         let writer = Self {
             cluster,
@@ -876,7 +914,11 @@ impl Writer {
         };
         let shard = crate::layout::is_shard_set(self.cluster.pool(), &set_id).await?;
         let commit = crate::layout::is_commit_set(self.cluster.pool(), &set_id).await?;
-        let (reference, extras) = self.elect_reference(&set, copies.len(), &read, shard).await;
+        // The reference is chosen among the set's members (D15, review C2).
+        let members = copies.iter().filter(|copy| quorum_member(copy)).count();
+        let (reference, extras) = self
+            .elect_reference(&set, members.max(1), &read, shard)
+            .await;
         let (mut head, mut head_fence) = reference
             .map(|row| (row.applied, row.applied_fence))
             .unwrap_or((0, 0));
@@ -885,12 +927,14 @@ impl Writer {
         // It stays unseen until it answers, or until it has been silent for
         // `config.down` while another copy is a target (H5, review M3). A
         // claim that no copy answered leaves every copy unseen: writes wait.
+        // A `joining` copy holds no next lsn: it is filled, not admitted.
         let nobody = read.is_empty();
         let unseen = if shard || set.ack <= 1 || nobody {
             copies
                 .iter()
                 .filter(|copy| {
                     node_live(&copy.node_state)
+                        && copy.state != "joining"
                         && !refused_or_failed(&copy.state)
                         && !gone.contains(&copy.node_id)
                         && !read.iter().any(|row| row.node == copy.node_id)
@@ -1103,7 +1147,8 @@ impl Writer {
         }
         // Both databases are gone. The owner restores a commit set; a shard
         // is refilled from that set and does not call the owner (step 8).
-        if commit && !read.is_empty() && read.iter().all(|row| !row.row) {
+        let restarted = commit && !read.is_empty() && read.iter().all(|row| !row.row);
+        if restarted {
             self.restarted
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
@@ -1111,6 +1156,18 @@ impl Writer {
             if let Some(owner) = &self.owner {
                 owner.rebuild(&set_id).await?;
             }
+            // A copy this claim did not read that Postgres last saw above
+            // lsn 0 may still hold the acknowledged history the empty copies
+            // know nothing of (review D8, C2). The moment it answers with
+            // data it is a survivor: kept, never rebuilt.
+            let survivors = copies
+                .iter()
+                .filter(|copy| {
+                    copy.applied_lsn > 0 && !read.iter().any(|row| row.node == copy.node_id)
+                })
+                .map(|copy| copy.node_id.clone())
+                .collect::<Vec<_>>();
+            self.mover.remember_survivors(&set_id, survivors);
         }
         // After the fill, so catch-up still reads the log it needs.
         self.mover.retain_scheduled(&set_id).await;
@@ -1339,6 +1396,9 @@ impl Writer {
             for row in read {
                 if (row.applied, row.applied_fence) != (head, head_fence)
                     || refused_or_failed(&row.pg_state)
+                    // A `joining` copy is filled by catch-up, which makes it
+                    // `in_sync`; an empty head is not a fill (D15, review C2).
+                    || row.pg_state == "joining"
                 {
                     continue;
                 }
@@ -1868,6 +1928,32 @@ impl Writer {
                 .map(|row| (row.applied, row.applied_fence))
                 .unwrap_or(current)
         };
+        // The write proceeds from lsn 0 on copies that hold nothing, without
+        // an unseen copy that did not answer: silent, or its node `down` in
+        // Postgres by now. Postgres last saw that copy above 0, so it may hold
+        // the acknowledged history (review D8, C2): a survivor, kept when it
+        // answers with data, never adopted as the head.
+        if head == 0 && !answered.is_empty() {
+            let commit = self
+                .sets
+                .lock()
+                .await
+                .get(set_id)
+                .is_some_and(|set| set.commit);
+            if commit {
+                let survivors = unseen
+                    .iter()
+                    .filter(|node| {
+                        !answered.iter().any(|row| row.node == **node)
+                            && members
+                                .iter()
+                                .any(|copy| copy.node_id == **node && copy.applied_lsn > 0)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.mover.remember_survivors(set_id, survivors);
+            }
+        }
         {
             let mut sets = self.sets.lock().await;
             let Some(set) = sets.get_mut(set_id) else {
@@ -2008,8 +2094,22 @@ impl Writer {
         // of the copies on live nodes. With fewer live nodes than that, the
         // `down` ones are read too: the claim waits for a majority instead of
         // choosing a reference without one (step 13).
+        //
+        // The quorum is formed by the set's members (D15, review C2): a
+        // `joining` copy has never been part of an ack quorum, so it is read
+        // (it comes back in the read set and is filled from the reference)
+        // but counts for nothing. A set whose copies are all `joining` has
+        // no member: its copies count as before, so a claim still returns.
+        let mut members: Vec<&store::CopyRow> =
+            copies.iter().filter(|copy| quorum_member(copy)).collect();
+        if members.is_empty() {
+            members = copies
+                .iter()
+                .filter(|copy| copy.node_state != "removed")
+                .collect();
+        }
         let majority = if set.ack > 1 {
-            read_set_need(set.ack, usize::try_from(set.copies).unwrap_or(1).max(1))
+            read_set_need(set.ack, members.len().max(1))
         } else {
             0
         };
@@ -2017,7 +2117,8 @@ impl Writer {
             .iter()
             .filter(|copy| node_live(&copy.node_state))
             .collect();
-        if set.ack > 1 && live.len() < majority {
+        let live_members = live.iter().filter(|copy| quorum_member(copy)).count();
+        if set.ack > 1 && live_members < majority {
             live = copies
                 .iter()
                 .filter(|copy| copy.node_state != "removed")
@@ -2038,6 +2139,17 @@ impl Writer {
             if self.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
             }
+            // Only member answers count toward the quorum. An empty member
+            // counts once every member answered empty.
+            let answers: Vec<&Seen> = members
+                .iter()
+                .filter_map(|copy| confirmed.get(&copy.node_id))
+                .collect();
+            let enough = if set.ack > 1 {
+                quorum_reached(majority, members.len(), &answers)
+            } else {
+                false
+            };
             let pending: Vec<&store::CopyRow> = live
                 .iter()
                 .copied()
@@ -2045,7 +2157,10 @@ impl Writer {
                     !confirmed.contains_key(&copy.node_id) && !gone.contains(&copy.node_id)
                 })
                 .collect();
-            if pending.is_empty() {
+            // Every live copy answered and it is still not a quorum (two
+            // wiped copies, the survivor on a `down` node): the claim waits,
+            // it does not return the empties as the read set.
+            if pending.is_empty() && (set.ack <= 1 || enough) {
                 return Ok((confirmed_in_order(&live, &confirmed), gone));
             }
             let mut to_fence = Vec::new();
@@ -2094,7 +2209,20 @@ impl Writer {
                     }
                 }
             }
-            let any_answer = !confirmed.is_empty() || moved;
+            // An answer, for `ack` > 1: a member that holds a row, the
+            // complete all-empty set, or a `joining` copy (a live copy of the
+            // set, so the set's nodes are not down). Two empty members are
+            // not an answer: the third copy may hold the history they would
+            // outvote (D15, review C2). `ack` 1 counts every answer, as before.
+            let any_answer = if set.ack > 1 {
+                enough
+                    || moved
+                    || confirmed
+                        .values()
+                        .any(|seen| seen.row || seen.pg_state == "joining")
+            } else {
+                !confirmed.is_empty() || moved
+            };
             let unreachable = if any_answer {
                 live.iter()
                     .filter(|copy| {
@@ -2106,12 +2234,9 @@ impl Writer {
             } else {
                 0
             };
-            let need = if set.ack > 1 {
-                majority
-            } else {
-                live.len().saturating_sub(unreachable)
-            };
-            if !moved && !retry && confirmed.len() >= need {
+            // `ack` 1 needs every live copy, less the unreachable ones.
+            let need = live.len().saturating_sub(unreachable);
+            if !moved && !retry && (enough || (set.ack <= 1 && confirmed.len() >= need)) {
                 return Ok((confirmed_in_order(&live, &confirmed), gone));
             }
             // Nobody answered for `down`: the set's nodes are down. Open
@@ -3436,6 +3561,62 @@ impl Writer {
 }
 
 impl Mover {
+    /// Copies of a commit set that may hold history from before it restarted
+    /// at this claim (review D8, C2): recorded when the claim restarts.
+    fn remember_survivors(&self, set_id: &str, nodes: impl IntoIterator<Item = String>) {
+        self.survivors
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(set_id.to_string())
+            .or_default()
+            .extend(nodes);
+    }
+
+    fn is_survivor(&self, set_id: &str, node: &str) -> bool {
+        self.survivors
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(set_id)
+            .is_some_and(|nodes| nodes.contains(node))
+    }
+
+    /// `failed` with the reason `survivor`, and one line that tells the
+    /// operator how to export the copy before anything removes it. The copy
+    /// is no target, no source, and no rebuild target from here on; the
+    /// monitor and placement leave it alone, as they leave `version`.
+    async fn quarantine_survivor(&self, set_id: &str, node: &str) {
+        fail_at(
+            &self.cluster,
+            &self.sets,
+            set_id,
+            node,
+            None,
+            store::FailReason::Survivor,
+        )
+        .await;
+        let seen = {
+            let sets = self.sets.lock().await;
+            sets.get(set_id).and_then(|set| {
+                set.copies.get(node).map(|copy| {
+                    (
+                        copy.url.clone(),
+                        copy.db(),
+                        set.row.namespace.clone(),
+                        copy.applied,
+                    )
+                })
+            })
+        };
+        let Some((url, database, namespace, applied)) = seen else {
+            eprintln!("surrealastic: {set_id} {node}: survivor of the restarted history; kept, failed/survivor, not rebuilt");
+            return;
+        };
+        eprintln!(
+            "surrealastic: {set_id} {node} ({url}, {namespace}/{database}): survivor of the restarted history, last seen at lsn {applied}; kept, failed/survivor, never written to or rebuilt. Export it before anything removes it: curl -sS -u {}:<password> -H 'surreal-ns: {namespace}' -H 'surreal-db: {database}' -H 'Accept: application/octet-stream' {url}/export -o {database}-{node}.surql",
+            self.cluster.config().surreal_user
+        );
+    }
+
     /// A `divergent` reply. A shard is emptied and refilled from the commit
     /// set. Any other copy is snapshotted from the reference. The extra tail
     /// stays off the reference (divergence.md step 3, recover.md step 8).
@@ -3452,6 +3633,13 @@ impl Mover {
                 eprintln!("surrealastic: refill {set_id} {node}: {err:#}");
                 fail_at(&self.cluster, &self.sets, set_id, node, None, store::FailReason::Divergent).await;
             }
+            return;
+        }
+        // This copy holds history from before the set restarted (review D8,
+        // C2): it answered with data the claim never read. It is kept for
+        // the operator, not rebuilt from the empty reference.
+        if self.is_survivor(set_id, node) {
+            self.quarantine_survivor(set_id, node).await;
             return;
         }
         let common = self.common_against(set_id, node).await;
@@ -3578,6 +3766,9 @@ impl Mover {
                 set.row.namespace.clone(),
                 set.copies
                     .iter()
+                    // A survivor holds history from before the restart (review
+                    // D8, C2): it never defines the head.
+                    .filter(|(node, _)| !self.is_survivor(set_id, node))
                     .map(|(node, copy)| (node.clone(), copy.url.clone(), copy.db()))
                     .collect::<Vec<_>>(),
             )
@@ -4187,6 +4378,9 @@ impl Mover {
                 set.row.namespace.clone(),
                 set.copies
                     .iter()
+                    // A survivor holds history from before the restart (review
+                    // D8, C2): it never defines the head.
+                    .filter(|(node, _)| !self.is_survivor(set_id, node))
                     .map(|(node, copy)| (node.clone(), copy.url.clone(), copy.db()))
                     .collect::<Vec<_>>(),
             )
@@ -4707,6 +4901,7 @@ impl Mover {
                     shard,
                     commit,
                     common,
+                    survivor: self.is_survivor(set_id, node),
                     owner: self.owner.clone(),
                     schema,
                     #[cfg(feature = "fault")]
@@ -4758,6 +4953,15 @@ impl Mover {
     async fn rebuild(&self, set_id: &str, node: &str) -> anyhow::Result<()> {
         if self.stopped.load(Ordering::Relaxed) {
             anyhow::bail!("writer stopped");
+        }
+        // A survivor of a restarted history is never snapshotted over
+        // (review D8, C2), whichever path asked for the rebuild: a live
+        // `divergent` reply or a catch-up that found another history.
+        if self.is_survivor(set_id, node) {
+            self.quarantine_survivor(set_id, node).await;
+            anyhow::bail!(
+                "{node} of {set_id} is a survivor of the restarted history: kept, not rebuilt"
+            );
         }
         let (lane_tx, lane_rx) = oneshot::channel();
         let (to, pin_from) = {
@@ -4811,6 +5015,7 @@ impl Mover {
                     shard,
                     commit,
                     common,
+                    survivor: false,
                     owner: self.owner.clone(),
                     schema,
                     #[cfg(feature = "fault")]
@@ -5166,6 +5371,21 @@ impl Mover {
                 Ok(())
             }
             Err(err) => {
+                if catch_up_survivor(&err) {
+                    // It answered with data from before the restart (review
+                    // D8, C2): `failed`/`survivor`, kept, never rebuilt.
+                    {
+                        let mut sets = self.sets.lock().await;
+                        if let Some(copy) = sets
+                            .get_mut(set_id)
+                            .and_then(|set| set.copies.get_mut(node))
+                        {
+                            copy.catching = false;
+                        }
+                    }
+                    self.quarantine_survivor(set_id, node).await;
+                    return Err(err);
+                }
                 if let Some(common) = catch_up_divergent(&err) {
                     // Not behind: its tip is another history. The same repair
                     // as a live `divergent` reply: a shard copy is refilled
@@ -5257,6 +5477,14 @@ async fn mark_lagging(
 /// A catch-up that found the target's tip off the source's history ends
 /// with this, then the common lsn.
 const CATCH_UP_DIVERGENT: &str = "catch-up divergent, common ";
+
+/// Start of a catch-up's error when its copy answered with data and is a
+/// recorded survivor of the restarted history (review D8, C2).
+const CATCH_UP_SURVIVOR: &str = "catch-up refused: survivor of the restarted history at lsn ";
+
+fn catch_up_survivor(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains(CATCH_UP_SURVIVOR)
+}
 
 /// The common lsn from a catch-up that found the target divergent.
 fn catch_up_divergent(err: &anyhow::Error) -> Option<i64> {
@@ -5714,6 +5942,15 @@ impl LaneCopy {
         let target = self.db();
         let (mut applied, mut fence) =
             crate::link::state_of(&conn, &self.namespace, &target).await?;
+        // A copy recorded as a survivor of the restarted history that answers
+        // with data is kept for the operator: never caught up, never a
+        // source, never rebuilt (review D8, C2). Its tip looks "not behind"
+        // to a source that was wiped, so it is refused before anything reads
+        // its log or touches its schema. One that answers empty was wiped
+        // since: it is filled like any empty copy.
+        if job.survivor && applied > 0 {
+            anyhow::bail!("{CATCH_UP_SURVIVOR}{applied}");
+        }
         // The log schema as this release writes it (`_repl_log.digest`). A
         // copy whose rows an earlier release wrote has no such field yet: a
         // row replayed onto it would be stored without its digest, and the
@@ -6512,6 +6749,124 @@ mod tests {
             "b",
             "at the same lsn the higher fence wins"
         );
+        // D15 (review C2): a `joining` copy has never been part of an ack
+        // quorum. It elects nothing and does not count as "another answer":
+        // the populated copy is the reference even when Postgres calls it
+        // `lagging` (the monitor marked its node `down`).
+        let scale_up = vec![
+            Seen {
+                node: "a".into(),
+                applied: 500,
+                applied_fence: 1,
+                pg_state: "lagging".into(),
+                row: true,
+                ..read[0].clone()
+            },
+            Seen {
+                node: "b".into(),
+                applied: 0,
+                applied_fence: 0,
+                pg_state: "joining".into(),
+                row: false,
+                ..read[1].clone()
+            },
+            Seen {
+                node: "c".into(),
+                applied: 0,
+                applied_fence: 0,
+                pg_state: "joining".into(),
+                row: false,
+                ..read[1].clone()
+            },
+        ];
+        assert_eq!(
+            reference_of(2, 3, &scale_up, false).unwrap().node,
+            "a",
+            "two joining copies outvoted the copy that holds the history"
+        );
+        assert_eq!(reference_of(2, 1, &scale_up, false).unwrap().node, "a");
+        let only_joining = vec![scale_up[1].clone(), scale_up[2].clone()];
+        assert!(
+            reference_of(2, 3, &only_joining, false).is_none(),
+            "a joining copy became the reference"
+        );
+        // A copy that holds a `_repl:state` row wins over one that has none,
+        // whatever the order of the read set.
+        let wiped_first = vec![
+            Seen {
+                node: "a".into(),
+                applied: 0,
+                applied_fence: 0,
+                pg_state: "in_sync".into(),
+                row: false,
+                ..read[0].clone()
+            },
+            Seen {
+                node: "b".into(),
+                applied: 0,
+                applied_fence: 0,
+                pg_state: "in_sync".into(),
+                row: true,
+                ..read[1].clone()
+            },
+        ];
+        let wiped_last = vec![wiped_first[1].clone(), wiped_first[0].clone()];
+        for read in [&wiped_first, &wiped_last] {
+            assert_eq!(
+                reference_of(2, 2, read, false).unwrap().node,
+                "b",
+                "an empty copy was elected over one that holds a row"
+            );
+        }
+    }
+
+    /// D15 (review C2): on an `ack` > 1 set a majority read set counts only
+    /// copies that hold a `_repl:state` row. An empty copy counts only when
+    /// every member answered empty (a new set, or all copies wiped).
+    #[test]
+    fn an_empty_copy_counts_only_when_every_member_is_empty() {
+        let seen = |node: &str, applied: i64, pg_state: &str, row: bool| Seen {
+            node: node.into(),
+            url: String::new(),
+            database: "db".into(),
+            applied,
+            applied_fence: 1,
+            pg_state: pg_state.into(),
+            row,
+        };
+        let a = seen("a", 0, "in_sync", false);
+        let b = seen("b", 0, "in_sync", false);
+        let c = seen("c", 0, "in_sync", false);
+        // Two wiped copies and a third that has not answered: no quorum. One
+        // row-holding copy is not a quorum either (the operator lowers
+        // `copies` or restores a copy).
+        assert!(
+            !quorum_reached(2, 3, &[&a, &b]),
+            "two empty copies formed the quorum"
+        );
+        let survivor = seen("c", 5, "in_sync", true);
+        assert!(
+            !quorum_reached(2, 3, &[&a, &b, &survivor]),
+            "one row-holding copy formed a majority of two"
+        );
+        // Every member empty: the set restarts at 0, as today.
+        assert!(quorum_reached(2, 3, &[&a, &b, &c]));
+        // Two populated copies of three: the quorum, the third silent or empty.
+        let populated = seen("a", 9, "in_sync", true);
+        let behind = seen("b", 4, "in_sync", true);
+        assert!(quorum_reached(2, 3, &[&populated, &behind, &c]));
+        assert!(quorum_reached(2, 3, &[&populated, &behind]));
+        // A `joining` copy is not passed in (`fence_read_set` hands the
+        // member answers only): one populated copy alone is the quorum of a
+        // set raised from one copy to three mid-join.
+        assert!(quorum_reached(1, 1, &[&populated]));
+        // A `lagging` copy that holds a row counts (recover-5 H3). So does a
+        // `failed` one: its position overlaps the acked pairs, and the claim
+        // repairs it; it is just never the reference.
+        let lagging = seen("b", 6, "lagging", true);
+        assert!(quorum_reached(2, 3, &[&populated, &lagging]));
+        let failed = seen("b", 6, "failed", true);
+        assert!(quorum_reached(2, 3, &[&populated, &failed]));
     }
 
     #[test]

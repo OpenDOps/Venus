@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use surrealastic::{Cluster, Config, Fault, Health, Layout, Monitor, Router};
 use venus_graph::{
-    commit_set_id, ensure_wiki, graph_database, lease_name, migrate_allocation, open_writer_with,
-    project, set_graph_copies, set_node_url, Doc, GraphOwner,
+    commit_set_id, db_id, ensure_wiki, graph_database, lease_name, migrate_allocation,
+    open_writer_with, project, set_graph_copies, set_node_url, Doc, GraphOwner,
 };
 
 const MENTION: &str = "11111111-1111-4111-8111-111111111111";
@@ -40,6 +40,7 @@ struct Env {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn graph_copies_live() {
     let env = build_env().await;
+    joining_copies_do_not_form_the_quorum(&env).await;
     let watch = Cluster::connect(&world().pg, config()).await.expect("monitor cluster");
     let monitor = Monitor::start(watch, "graph-monitor").await.expect("monitor");
     wait_for("monitor", Duration::from_secs(15), || async { monitor.holds() }).await;
@@ -51,6 +52,7 @@ async fn graph_copies_live() {
     divergent(&env).await;
     quorum_wait(&env).await;
     refused_body_with_lost_replies(&env).await;
+    a_silent_survivor_is_quarantined(&env).await;
     monitor.shutdown().await;
 }
 
@@ -232,16 +234,45 @@ async fn short_of_ack(env: &Env) {
     .await;
 }
 
-/// No lost ack: an entry acked on two copies, then one of them wiped. After a
-/// takeover the entry is on the reference and on the rebuilt copy.
+/// No lost ack: an entry acked on two copies, then one of them wiped. The
+/// takeover waits for the silent third copy (D15, review C2: one row and an
+/// empty copy are no majority of three), so :28735 comes back while it
+/// waits. Then the entry is on the reference and on the rebuilt copy.
 async fn no_lost_ack(env: &Env) {
     let stopped5 = stop(&[G5.2]);
     let lsn = write(env, "acked").await;
     let tag = tag_at(env, G0, lsn).await;
     wipe(env, G4).await;
-    take_over(env).await;
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("expire lease");
+    let n = env
+        .holders
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owner = Arc::new(GraphOwner::with_rerun(env.rerun_tx.clone()));
+    *env.owner.lock().await = Arc::clone(&owner);
+    let claim = tokio::spawn({
+        let cluster = env.cluster.clone();
+        let ws = env.ws.clone();
+        async move { open_writer_with(&cluster, &ws, &format!("graph-writer-{n}"), owner).await }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !claim.is_finished(),
+        "No lost ack: the takeover formed a majority without :28735"
+    );
     drop(stopped5);
     wait_port(G5.1);
+    let layout = tokio::time::timeout(Duration::from_secs(60), claim)
+        .await
+        .expect("No lost ack: the takeover never returned")
+        .unwrap()
+        .expect("No lost ack: open")
+        .expect("No lost ack: lease");
+    *env.layout.lock().await = Some(layout);
     wait_for("No lost ack: rebuilt", Duration::from_secs(60), || async {
         graph_states(env).await == vec!["in_sync"; 3] && position(env, G4).await.0 >= lsn
     })
@@ -516,6 +547,230 @@ async fn refused_body_with_lost_replies(env: &Env) {
     );
 }
 
+/// Review C2, case 1 (D15): a wiki raised from one copy to three mid-join.
+/// The two new rows are `joining`, with no database behind them, and a new
+/// writer claims while :28730 misses the state read. The joining copies elect
+/// nothing: the claim waits for :28730, keeps it as the reference, fills the
+/// joining copies from it, and the next write continues its history. Nothing
+/// restarts at lsn 0 and no epoch moves.
+async fn joining_copies_do_not_form_the_quorum(env: &Env) {
+    let world = world();
+    let ws = format!("gcj{}", std::process::id());
+    let set = commit_set_id(&ws);
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let first = open_writer_with(
+        &env.cluster,
+        &ws,
+        "graph-writer-join-1",
+        Arc::new(GraphOwner::default()),
+    )
+    .await
+    .expect("open")
+    .expect("lease");
+    let mut seeded = Vec::new();
+    for n in 0..5 {
+        seeded.push(write_on(env, &first, &format!("joining-{n}")).await);
+    }
+    assert_eq!(seeded, vec![1, 2, 3, 4, 5], "Joining: the seed writes");
+    drop(first);
+    env.cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+    // Raised to three copies while no writer holds the set: the two new rows
+    // are `joining`, and no database is behind them.
+    set_graph_copies(&world.pg, &ws, 3)
+        .await
+        .expect("graph copies");
+    for node in [G4, G5] {
+        env.cluster
+            .upsert_copy(&set, node.0, "joining")
+            .await
+            .expect("joining copy");
+    }
+    let epoch = layout_epoch(env, &ws).await;
+    let kept = log_tags_of(env, &set, G0).await;
+    // :28730 misses the state read: one miss, then another, as a slow node does.
+    let url = url_of(G0);
+    env.cluster
+        .hold_state(G0.0, &url, true)
+        .await
+        .expect("hold :28730");
+    let claim = tokio::spawn({
+        let cluster = env.cluster.clone();
+        let ws = ws.clone();
+        let owner = Arc::new(GraphOwner::default());
+        async move { open_writer_with(&cluster, &ws, "graph-writer-join-2", owner).await }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !claim.is_finished(),
+        "Joining: the takeover formed its quorum from the joining copies"
+    );
+    env.cluster
+        .hold_state(G0.0, &url, false)
+        .await
+        .expect("release :28730");
+    let second = tokio::time::timeout(Duration::from_secs(60), claim)
+        .await
+        .expect("Joining: the takeover never returned")
+        .unwrap()
+        .expect("Joining: open")
+        .expect("Joining: lease");
+    // :28730 is the reference: the next write continues its history.
+    let next = write_on(env, &second, "joining-after").await;
+    assert_eq!(
+        next, 6,
+        "Joining: the joining copies elected the reference; the write took lsn {next}"
+    );
+    wait_for(
+        "Joining: :28734 and :28735 filled from :28730",
+        Duration::from_secs(60),
+        || async {
+            graph_states_of(env, &set).await == vec!["in_sync"; 3]
+                && position_of(env, &set, G4).await.0 >= 6
+                && position_of(env, &set, G5).await.0 >= 6
+        },
+    )
+    .await;
+    assert_eq!(
+        layout_epoch(env, &ws).await,
+        epoch,
+        "Joining: the epoch moved"
+    );
+    let tags = log_tags_of(env, &set, G0).await;
+    assert_eq!(tags[..5], kept[..], "Joining: :28730 lost its history");
+    for node in [G4, G5] {
+        assert_eq!(
+            log_tags_of(env, &set, node).await[..5],
+            kept[..],
+            "Joining: {} was not filled from :28730",
+            node.1
+        );
+    }
+    drop(second);
+    env.cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+}
+
+/// Review C2, case 2 (D15, D8): three graph copies, two wiped, the third
+/// paused at the claim. Two empty copies are not a quorum: after `down` the
+/// claim opens with every copy unseen, and the set runs on the empty majority.
+/// When the survivor answers with its history it is `failed`/`survivor`: its
+/// log stays, `lost` is not called, and the writer says how to export it.
+async fn a_silent_survivor_is_quarantined(env: &Env) {
+    let world = world();
+    let ws = format!("gcs{}", std::process::id());
+    let set = commit_set_id(&ws);
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let first = open_writer_with(
+        &env.cluster,
+        &ws,
+        "graph-writer-survivor-1",
+        Arc::new(GraphOwner::default()),
+    )
+    .await
+    .expect("open")
+    .expect("lease");
+    set_graph_copies(&world.pg, &ws, 3)
+        .await
+        .expect("graph copies");
+    wait_for(
+        "Survivor: three copies in_sync",
+        Duration::from_secs(60),
+        || async { graph_states_of(env, &set).await == vec!["in_sync"; 3] },
+    )
+    .await;
+    let mut written = Vec::new();
+    for n in 0..5 {
+        written.push(write_on(env, &first, &format!("survivor-{n}")).await);
+    }
+    assert_eq!(written, vec![1, 2, 3, 4, 5], "Survivor: the five jobs");
+    // Postgres' positions are what the next claim knows of the copies.
+    first.sweep_now().await.expect("Survivor: sweep");
+    let kept = log_tags_of(env, &set, G5).await;
+    assert_eq!(kept.len(), 5, "Survivor: :28735 holds the five entries");
+    drop(first);
+    env.cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+    wipe_of(env, &set, G0).await;
+    wipe_of(env, &set, G4).await;
+    let owner = Arc::new(GraphOwner::default());
+    let paused = pause(&[G5.2]);
+    let captured = capture_stderr();
+    let layout = open_writer_with(
+        &env.cluster,
+        &ws,
+        "graph-writer-survivor-2",
+        Arc::clone(&owner),
+    )
+    .await
+    .expect("open")
+    .expect("lease");
+    // A copy unseen since the claim is left out after `down`: the empty
+    // majority runs the set from lsn 1 without :28735.
+    tokio::time::sleep(Duration::from_millis(3600)).await;
+    let restarted = write_on(env, &layout, "survivor-on-the-majority").await;
+    drop(paused);
+    wait_port(G5.1);
+    wait_for(
+        "Survivor: :28735 answered",
+        Duration::from_secs(90),
+        || async {
+            matches!(
+                copy_row_of(env, &set, G5.0).await.0.as_str(),
+                "failed" | "in_sync"
+            ) && !layout.is_catching(&set, G5.0).await
+        },
+    )
+    .await;
+    let after = write_on(env, &layout, "survivor-after").await;
+    let stderr = release_stderr(captured);
+    let (state, reason) = copy_row_of(env, &set, G5.0).await;
+    let tags = log_tags_of(env, &set, G5).await;
+    let lost = owner.lost_jobs().len();
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(&set))
+        .collect();
+    let notes: String = notes
+        .iter()
+        .rev()
+        .take(25)
+        .rev()
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        state == "failed" && reason.as_deref() == Some("survivor") && tags == kept && lost == 0,
+        "Survivor: :28735 is {state}/{reason:?}, holds {} log rows (kept {}), lost {lost} jobs; the majority wrote {restarted} then {after}\n{notes}",
+        tags.len(),
+        kept.len()
+    );
+    assert!(
+        stderr.contains(&format!("surrealastic: {set} {} (", G5.0))
+            && stderr.contains("survivor of the restarted history")
+            && stderr.contains(&format!("{}/export -o {ws}-{}.surql", url_of(G5), G5.0)),
+        "Survivor: the writer did not log the export hint: {stderr}"
+    );
+    for node in [G0, G4] {
+        assert!(
+            position_of(env, &set, node).await.0 >= after,
+            "Survivor: {} did not run on without :28735",
+            node.1
+        );
+    }
+    drop(layout);
+    env.cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+}
+
 // ---------------------------------------------------------------------------
 
 fn next_ids(env: &Env) -> Vec<String> {
@@ -595,7 +850,12 @@ async fn log_body(env: &Env, node: (&str, u16, &str), lsn: i64) -> String {
 }
 
 async fn log_tags(env: &Env, node: (&str, u16, &str)) -> Vec<String> {
-    let database = copy_database(env, node.0).await;
+    log_tags_of(env, &commit_set_id(&env.ws), node).await
+}
+
+/// Tags of a graph copy's `_repl_log`, of any wiki's commit set.
+async fn log_tags_of(env: &Env, set: &str, node: (&str, u16, &str)) -> Vec<String> {
+    let database = copy_database_of(env, set, node.0).await;
     let out = sql_quiet(node.1, &format!("USE NS graph DB `{database}`; SELECT VALUE tag FROM _repl_log;"))
         .unwrap_or_default();
     let value: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
@@ -610,28 +870,133 @@ async fn log_tags(env: &Env, node: (&str, u16, &str)) -> Vec<String> {
 
 /// Remove a graph copy's database, as a wiped volume would.
 async fn wipe(env: &Env, node: (&str, u16, &str)) {
-    let database = copy_database(env, node.0).await;
+    wipe_of(env, &commit_set_id(&env.ws), node).await;
+}
+
+async fn wipe_of(env: &Env, set: &str, node: (&str, u16, &str)) {
+    let database = copy_database_of(env, set, node.0).await;
     sql(node.1, &format!("USE NS graph; REMOVE DATABASE IF EXISTS `{database}`;"));
 }
 
 async fn copy_database(env: &Env, node: &str) -> String {
-    sqlx::query_scalar::<_, Option<String>>("SELECT database FROM repl_copy WHERE set_id = $1 AND node_id = $2")
-        .bind(commit_set_id(&env.ws))
-        .bind(node)
-        .fetch_optional(&env.pool)
-        .await
-        .expect("copy database")
-        .flatten()
-        .unwrap_or_else(|| graph_database(&env.ws))
+    copy_database_of(env, &commit_set_id(&env.ws), node).await
+}
+
+async fn copy_database_of(env: &Env, set: &str, node: &str) -> String {
+    let database: Option<String> =
+        sqlx::query_scalar("SELECT database FROM repl_copy WHERE set_id = $1 AND node_id = $2")
+            .bind(set)
+            .bind(node)
+            .fetch_optional(&env.pool)
+            .await
+            .expect("copy database")
+            .flatten();
+    // NULL means the copy still serves the set's own database: the wiki's name.
+    database.unwrap_or_else(|| graph_database(set.trim_start_matches("graph:")))
 }
 
 /// Graph copy states, in node order (0, 4, 5).
 async fn graph_states(env: &Env) -> Vec<String> {
+    graph_states_of(env, &commit_set_id(&env.ws)).await
+}
+
+async fn graph_states_of(env: &Env, set: &str) -> Vec<String> {
     sqlx::query_scalar("SELECT state FROM repl_copy WHERE set_id = $1 ORDER BY node_id")
-        .bind(commit_set_id(&env.ws))
+        .bind(set)
         .fetch_all(&env.pool)
         .await
         .expect("graph states")
+}
+
+/// `(state, reason)` of one graph copy's `repl_copy` row.
+async fn copy_row_of(env: &Env, set: &str, node: &str) -> (String, Option<String>) {
+    sqlx::query_as("SELECT state, reason FROM repl_copy WHERE set_id = $1 AND node_id = $2")
+        .bind(set)
+        .bind(node)
+        .fetch_one(&env.pool)
+        .await
+        .expect("copy row")
+}
+
+/// `(applied_lsn, applied_fence)` on one graph copy of any wiki, or `(0, 0)`.
+async fn position_of(env: &Env, set: &str, node: (&str, u16, &str)) -> (i64, i64) {
+    let database = copy_database_of(env, set, node.0).await;
+    let out = sql_quiet(
+        node.1,
+        &format!(
+            "USE NS graph DB `{database}`; SELECT applied_lsn, applied_fence FROM _repl:state;"
+        ),
+    );
+    let Some(out) = out else { return (0, 0) };
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    let row = value
+        .as_array()
+        .and_then(|results| results.last())
+        .and_then(|last| last.get("result"))
+        .and_then(|rows| rows.as_array())
+        .and_then(|rows| rows.first())
+        .cloned()
+        .unwrap_or_default();
+    (
+        row.get("applied_lsn")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+        row.get("applied_fence")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+    )
+}
+
+/// The epoch a wiki's layout is on: a restarted commit set moves it (H7).
+async fn layout_epoch(env: &Env, ws: &str) -> i32 {
+    sqlx::query_scalar("SELECT epoch FROM layout_db WHERE db_id = $1")
+        .bind(db_id(ws))
+        .fetch_one(&env.pool)
+        .await
+        .expect("layout epoch")
+}
+
+/// One job through a given wiki's writer. Returns its graph lsn.
+async fn write_on(env: &Env, layout: &Layout, tag: &str) -> i64 {
+    let n = env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let docs = docs_for(tag, &next_ids(env));
+    let job = format!("job-{tag}-{n}");
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    project(layout, &job, &docs)
+        .await
+        .unwrap_or_else(|err| panic!("write {tag}: {err:#}"))
+}
+
+fn url_of(node: (&str, u16, &str)) -> String {
+    format!("http://127.0.0.1:{}", node.1)
+}
+
+/// The test process's stderr, redirected to a file from here until
+/// `release_stderr`: the writer's log lines included.
+fn capture_stderr() -> (PathBuf, i32) {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn dup(fd: i32) -> i32;
+        fn dup2(fd: i32, to: i32) -> i32;
+    }
+    let path = std::env::temp_dir().join(format!("graph-copies-stderr-{}", std::process::id()));
+    let file = std::fs::File::create(&path).expect("stderr file");
+    let saved = unsafe { dup(2) };
+    assert!(saved >= 0, "dup stderr");
+    unsafe { dup2(file.as_raw_fd(), 2) };
+    (path, saved)
+}
+
+fn release_stderr(captured: (PathBuf, i32)) -> String {
+    unsafe extern "C" {
+        fn dup2(fd: i32, to: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    unsafe {
+        dup2(captured.1, 2);
+        close(captured.1);
+    }
+    std::fs::read_to_string(&captured.0).unwrap_or_default()
 }
 
 fn leading_number(text: &str) -> i64 {
