@@ -501,24 +501,31 @@ impl Router {
                 };
                 (copy.url.clone(), set.namespace.clone(), database)
             };
-            let previous = map.dialed.lock().await.insert(node.clone(), url.clone());
-            if previous.is_some_and(|open| open != url) {
-                cluster.disconnect(&node).await;
-            }
-            let conn = cluster.conn(&node, &url).await.map_err(|err| QueryErr {
-                kind: fail_kind_error(&err),
-                text: format!("{err:#}"),
-            })?;
-            match crate::link::query_json_last(&conn, &namespace, &database, &script).await {
-                Ok(value) => Ok(value.to_string()),
-                Err(err) => {
-                    let kind = fail_kind_error(&err);
-                    let text = format!("{err:#}");
-                    if kind == FailKind::Link {
-                        map.dialed.lock().await.remove(&node);
-                        cluster.disconnect(&node).await;
+            let _ = map.dialed.lock().await.insert(node.clone(), url.clone());
+            let mut retried = false;
+            loop {
+                let conn = cluster
+                    .maint_conn(&node, &url)
+                    .await
+                    .map_err(|err| QueryErr {
+                        kind: fail_kind_error(&err),
+                        text: format!("{err:#}"),
+                    })?;
+                match crate::link::query_json_last(&conn, &namespace, &database, &script).await {
+                    Ok(value) => return Ok(value.to_string()),
+                    Err(err) => {
+                        let kind = fail_kind_error(&err);
+                        let text = format!("{err:#}");
+                        if kind == FailKind::Link {
+                            map.dialed.lock().await.remove(&node);
+                            cluster.drop_maint_pool(&node).await;
+                            if !retried {
+                                retried = true;
+                                continue;
+                            }
+                        }
+                        return Err(QueryErr { kind, text });
                     }
-                    Err(QueryErr { kind, text })
                 }
             }
         })
@@ -591,8 +598,11 @@ impl Router {
     }
 
     async fn drop_node(&self, node: &str) {
+        // Eject for routing only (H10, D4): never disconnect the live write
+        // socket that writer lanes use. Drop stale maintenance sockets for
+        // this node so a node restart does not leave dead sockets in the pool.
         self.inner.dialed.lock().await.remove(node);
-        self.inner.cluster.disconnect(node).await;
+        self.inner.cluster.drop_maint_pool(node).await;
     }
 
     async fn stop_read(

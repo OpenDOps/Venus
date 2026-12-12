@@ -1670,7 +1670,7 @@ impl Inner {
                 continue;
             }
             let read = async {
-                let conn = self.cluster.conn(node, url).await?;
+                let conn = self.cluster.maint_conn(node, url).await?;
                 let database = self
                     .writer
                     .copy_database(&set_id, node)
@@ -2020,7 +2020,7 @@ impl Inner {
     /// The commit copy this writer's refills and replays read (review H5).
     async fn commit_source(&self, commit: &store::SetRow) -> anyhow::Result<CommitSource> {
         for (node, url, database) in self.writer.copies_at_head(&commit.set_id).await {
-            let Ok(Ok(conn)) = tokio::time::timeout(PROBE_DIAL, self.cluster.conn(&node, &url)).await
+            let Ok(Ok(conn)) = tokio::time::timeout(PROBE_DIAL, self.cluster.maint_conn(&node, &url)).await
             else {
                 continue;
             };
@@ -2104,7 +2104,7 @@ impl Inner {
         // copy is filled: a refill of the next copy locks it without holding
         // this slot (review M8).
         let _slot = self.cluster.build_slot(&target.node_id).await;
-        let conn = self.cluster.conn(&target.node_id, &target.url).await?;
+        let conn = self.cluster.maint_conn(&target.node_id, &target.url).await?;
         let current = self
             .cluster
             .copies(&set.set_id)
@@ -2381,7 +2381,7 @@ impl Inner {
                     continue;
                 }
                 let Ok(Ok(conn)) =
-                    tokio::time::timeout(PROBE_DIAL, self.cluster.conn(&copy.node_id, &copy.url))
+                    tokio::time::timeout(PROBE_DIAL, self.cluster.maint_conn(&copy.node_id, &copy.url))
                         .await
                 else {
                     continue;
@@ -2892,7 +2892,7 @@ async fn ensure_one(
         // Takeover while a copy is paused or stopped still opens. That copy
         // already has this schema, or it receives it when it is refilled.
         let Ok(Ok(conn)) =
-            tokio::time::timeout(PROBE_DIAL, cluster.conn(&copy.node_id, &copy.url)).await
+            tokio::time::timeout(PROBE_DIAL, cluster.maint_conn(&copy.node_id, &copy.url)).await
         else {
             continue;
         };
@@ -2969,7 +2969,7 @@ async fn rebuild_queue(inner: &Inner) -> anyhow::Result<()> {
 async fn refuse_filled(cluster: &Cluster, set_id: &str) -> anyhow::Result<()> {
     let set = store::load_set(cluster.pool(), set_id).await?;
     for copy in cluster.copies(set_id).await? {
-        let conn = cluster.conn(&copy.node_id, &copy.url).await?;
+        let conn = cluster.maint_conn(&copy.node_id, &copy.url).await?;
         let (applied, _) = crate::link::state_of(&conn, &set.namespace, &copy.database)
             .await
             .unwrap_or((0, 0));
@@ -3007,7 +3007,7 @@ async fn read_commits(
         return Ok(out);
     }
     let batch = i64::from(cluster.config().catchup_batch.max(1));
-    let conn = cluster.conn(&source.node, &source.url).await?;
+    let conn = cluster.maint_conn(&source.node, &source.url).await?;
     // A key range per slice: the commit lsn is the record id, so this is a
     // range read in lsn order, never a table scan.
     let mut next = from;
@@ -3060,7 +3060,7 @@ impl CommitSource {
     async fn wait_through(&mut self, cluster: &Cluster, through: i64) -> anyhow::Result<()> {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.applied < through {
-            let conn = cluster.conn(&self.node, &self.url).await?;
+            let conn = cluster.maint_conn(&self.node, &self.url).await?;
             let (applied, fence) =
                 crate::link::state_of(&conn, &self.namespace, &self.database).await?;
             self.applied = applied;
@@ -3167,7 +3167,7 @@ struct ItemPages {
 
 impl ItemPages {
     async fn open(cluster: &Cluster, source: &CommitSource) -> anyhow::Result<Self> {
-        let conn = cluster.conn(&source.node, &source.url).await?;
+        let conn = cluster.maint_conn(&source.node, &source.url).await?;
         Ok(Self {
             conn,
             namespace: source.namespace.clone(),
@@ -3328,7 +3328,7 @@ pub async fn remove_database(
     namespace: &str,
     database: &str,
 ) -> anyhow::Result<()> {
-    let conn = cluster.conn(node_id, url).await?;
+    let conn = cluster.maint_conn(node_id, url).await?;
     crate::link::exec(
         &conn,
         &format!(
@@ -3351,7 +3351,7 @@ pub async fn built_databases(
     namespace: &str,
     set_database: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let conn = cluster.conn(node_id, url).await?;
+    let conn = cluster.maint_conn(node_id, url).await?;
     let mut names: Vec<String> =
         crate::writer::namespace_databases(&conn, namespace, set_database)
             .await?
@@ -3480,7 +3480,7 @@ async fn drop_old_epochs(cluster: &Cluster, row: &LayoutRow) {
         };
         for copy in copies {
             let Ok(Ok(conn)) =
-                tokio::time::timeout(PROBE_DIAL, cluster.conn(&copy.node_id, &copy.url)).await
+                tokio::time::timeout(PROBE_DIAL, cluster.maint_conn(&copy.node_id, &copy.url)).await
             else {
                 continue;
             };

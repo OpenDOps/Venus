@@ -323,8 +323,8 @@ fn send_does_not_lock_per_copy() {
         "send still locks a shared in-flight map"
     );
     assert!(
-        send.contains("apply.abort()"),
-        "a send that times out must abort its apply task, not detach it"
+        send.contains("self.cluster.disconnect(&self.node_id).await"),
+        "a send that times out must disconnect the live socket, not leave it mid-query"
     );
     assert!(
         send.contains("#[cfg(feature = \"fault\")]")

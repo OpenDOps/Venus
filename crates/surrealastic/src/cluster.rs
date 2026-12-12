@@ -33,10 +33,10 @@ struct Inner {
     #[cfg(feature = "fault")]
     node_loads: std::sync::atomic::AtomicU64,
     conns: Mutex<HashMap<String, Arc<Conn>>>,
-    /// One more connection per node, for maintenance reads and writes
-    /// (cursors, oldest log rows, retention): a slow one is cancelled on its
-    /// own socket, never on the one that carries live writes (review L7).
-    maint_conns: Mutex<HashMap<String, Arc<Conn>>>,
+    /// Per-node maintenance pool (`MAINT_POOL_SIZE` sockets) for catch-up
+    /// reads, refill writes, `_layout_commit`/`_layout_item` pages, retention,
+    /// row verify, and router reads. Live entries stay alone on `conns` (H10).
+    maint_conns: Mutex<HashMap<String, Arc<MaintPool>>>,
     maint_dials: std::sync::atomic::AtomicU64,
     /// Test hook: maintenance queries to these nodes wait this long first.
     #[cfg(feature = "fault")]
@@ -139,6 +139,17 @@ pub(crate) struct NodeSnap {
 struct MapWatch {
     notices: tokio::sync::watch::Sender<u64>,
     nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>,
+}
+
+/// Maintenance sockets per node (H10, D4). Per-node throughput bound from one
+/// process: 1 live entry at a time on the gated live socket (`conns`), plus up
+/// to `MAINT_POOL_SIZE` concurrent maintenance/read queries on `maint_conns`.
+pub(crate) const MAINT_POOL_SIZE: usize = 4;
+
+struct MaintPool {
+    url: String,
+    conns: Mutex<Vec<Arc<Conn>>>,
+    next: std::sync::atomic::AtomicUsize,
 }
 
 const LISTEN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
@@ -1122,10 +1133,73 @@ impl Cluster {
         Ok(conn)
     }
 
-    /// A maintenance query (`query_json`) on its own connection to `node_id`,
+    /// A socket from `node_id`'s maintenance pool (at most `MAINT_POOL_SIZE`
+    /// sockets per node). Prefers an idle socket, dials lazily up to the cap,
+    /// and falls back to round-robin when all slots are busy (H10).
+    pub(crate) async fn maint_conn(&self, node_id: &str, url: &str) -> anyhow::Result<Arc<Conn>> {
+        let pool = {
+            let mut map = self.inner.maint_conns.lock().await;
+            let replace = map.get(node_id).is_none_or(|p| p.url != url);
+            if replace {
+                let fresh = Arc::new(MaintPool {
+                    url: url.to_string(),
+                    conns: Mutex::new(Vec::new()),
+                    next: std::sync::atomic::AtomicUsize::new(0),
+                });
+                map.insert(node_id.to_string(), Arc::clone(&fresh));
+                fresh
+            } else {
+                Arc::clone(map.get(node_id).unwrap())
+            }
+        };
+        {
+            let conns = pool.conns.lock().await;
+            if let Some(idle) = conns.iter().find(|c| c.is_idle()) {
+                return Ok(Arc::clone(idle));
+            }
+            if conns.len() >= MAINT_POOL_SIZE {
+                let idx =
+                    pool.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % conns.len();
+                return Ok(Arc::clone(&conns[idx]));
+            }
+        }
+        let fresh =
+            crate::link::dial_conn(url, &self.inner.config, &self.inner.maint_dials).await?;
+        let mut conns = pool.conns.lock().await;
+        if conns.len() < MAINT_POOL_SIZE {
+            conns.push(Arc::clone(&fresh));
+            return Ok(fresh);
+        }
+        if let Some(idle) = conns.iter().find(|c| c.is_idle()) {
+            return Ok(Arc::clone(idle));
+        }
+        let idx = pool.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % conns.len();
+        Ok(Arc::clone(&conns[idx]))
+    }
+
+    /// Remove all maintenance sockets for `node_id` (e.g. after a link error
+    /// or node restart), without touching the live write socket `conns`.
+    pub(crate) async fn drop_maint_pool(&self, node_id: &str) {
+        self.inner.maint_conns.lock().await.remove(node_id);
+    }
+
+    /// Remove one failed or timed-out maintenance socket from `node_id`'s pool.
+    /// Does not touch other maintenance sockets or the live write socket.
+    pub(crate) async fn drop_maint_conn(&self, node_id: &str, conn: &Arc<Conn>) {
+        let pool = {
+            let map = self.inner.maint_conns.lock().await;
+            map.get(node_id).cloned()
+        };
+        if let Some(pool) = pool {
+            let mut conns = pool.conns.lock().await;
+            conns.retain(|c| !Arc::ptr_eq(c, conn));
+        }
+    }
+
+    /// A maintenance query (`query_json`) on the maintenance pool for `node_id`,
     /// bounded to the probe's 400 ms. Any failure or timeout drops that
     /// connection: a cancelled query must not leave a socket mid-query. The
-    /// socket that carries live writes is not touched (review L7).
+    /// socket that carries live writes is not touched (review L7, H10).
     pub(crate) async fn maint_json(
         &self,
         node_id: &str,
@@ -1134,6 +1208,14 @@ impl Cluster {
         database: &str,
         sql: &str,
     ) -> anyhow::Result<serde_json::Value> {
+        let conn =
+            match tokio::time::timeout(crate::layout::PROBE_DIAL, self.maint_conn(node_id, url))
+                .await
+            {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => anyhow::bail!("maintenance read on {node_id} timed out"),
+        };
         let run = async {
             #[cfg(feature = "fault")]
             if sql == "INFO FOR DB;" {
@@ -1148,14 +1230,6 @@ impl Cluster {
                     return Ok(value);
                 }
             }
-            let conn = crate::link::cached(
-                &self.inner.maint_conns,
-                node_id,
-                url,
-                &self.inner.config,
-                &self.inner.maint_dials,
-            )
-            .await?;
             #[cfg(feature = "fault")]
             self.maintenance_delay(node_id).await;
             crate::link::query_json(&conn, namespace, database, sql).await
@@ -1163,18 +1237,18 @@ impl Cluster {
         match tokio::time::timeout(crate::layout::PROBE_DIAL, run).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => {
-                self.inner.maint_conns.lock().await.remove(node_id);
+                self.drop_maint_pool(node_id).await;
                 Err(err)
             }
             Err(_) => {
-                self.inner.maint_conns.lock().await.remove(node_id);
+                self.drop_maint_pool(node_id).await;
                 anyhow::bail!("maintenance read on {node_id} timed out")
             }
         }
     }
 
     /// A maintenance statement (`raw`, checked) on the maintenance
-    /// connection, with the same bound and the same drop on failure.
+    /// pool, with the same bound and the same drop on failure.
     pub(crate) async fn maint_raw(
         &self,
         node_id: &str,
@@ -1183,6 +1257,14 @@ impl Cluster {
         database: &str,
         sql: &str,
     ) -> anyhow::Result<String> {
+        let conn =
+            match tokio::time::timeout(crate::layout::PROBE_DIAL, self.maint_conn(node_id, url))
+                .await
+            {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => anyhow::bail!("maintenance statement on {node_id} timed out"),
+        };
         let run = async {
             #[cfg(feature = "fault")]
             {
@@ -1194,14 +1276,6 @@ impl Cluster {
                     .or_default()
                     .push(sql.to_string());
             }
-            let conn = crate::link::cached(
-                &self.inner.maint_conns,
-                node_id,
-                url,
-                &self.inner.config,
-                &self.inner.maint_dials,
-            )
-            .await?;
             #[cfg(feature = "fault")]
             self.maintenance_delay(node_id).await;
             crate::link::raw(&conn, namespace, database, sql).await
@@ -1209,11 +1283,11 @@ impl Cluster {
         match tokio::time::timeout(crate::layout::PROBE_DIAL, run).await {
             Ok(Ok(text)) => Ok(text),
             Ok(Err(err)) => {
-                self.inner.maint_conns.lock().await.remove(node_id);
+                self.drop_maint_pool(node_id).await;
                 Err(err)
             }
             Err(_) => {
-                self.inner.maint_conns.lock().await.remove(node_id);
+                self.drop_maint_pool(node_id).await;
                 anyhow::bail!("maintenance statement on {node_id} timed out")
             }
         }
@@ -1290,6 +1364,7 @@ impl Cluster {
 
     pub async fn disconnect(&self, node_id: &str) {
         self.inner.conns.lock().await.remove(node_id);
+        self.inner.maint_conns.lock().await.remove(node_id);
     }
 
     pub async fn upsert_node(
