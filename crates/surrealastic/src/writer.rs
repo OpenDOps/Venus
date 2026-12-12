@@ -2494,12 +2494,13 @@ impl Writer {
     }
 
     /// A shard copy is only behind when every lsn it holds carries the same
-    /// Checks the single tip row `_repl_log:{tip}` on both copies (under the
-    /// guard's `prev_fence` chain, matching `(tip, fence)` guarantees matching
-    /// prefixes below `tip`; review H12). A missing row or a different fence is
-    /// divergence (step 8). A reference that cannot be read is not "not a
-    /// prefix": the claim falls back instead of keeping a head it cannot serve
-    /// (recover-5 N4). A shorter copy that cannot be read is not a prefix either.
+    /// fence on the reference. One matching tip is not enough (recover-5 M1).
+    /// Checks the tip row first, then pages downward in `catchup_batch` windows
+    /// until the overlap ends (review H12). A missing row inside the overlap or
+    /// a different fence is divergence (step 8). A reference that cannot be
+    /// read is not "not a prefix": the claim falls back instead of keeping a
+    /// head it cannot serve (recover-5 N4). A shorter copy that cannot be read
+    /// is not a prefix either.
     async fn prefix_of(&self, set: &SetRow, reference: Option<&Seen>, behind: &Seen) -> Prefix {
         let tip = behind.applied;
         if tip == 0 {
@@ -2508,16 +2509,45 @@ impl Writer {
         let Some(reference) = reference else {
             return Prefix::ReferenceGone;
         };
-        let Ok(reference_fences) = self.fences_range(set, reference, tip, tip).await else {
+        let Ok(reference_tip) = self.fences_range(set, reference, tip, tip).await else {
             return Prefix::ReferenceGone;
         };
-        let Ok(shorter_fences) = self.fences_range(set, behind, tip, tip).await else {
+        let Ok(shorter_tip) = self.fences_range(set, behind, tip, tip).await else {
             return Prefix::Divergent;
         };
-        match (reference_fences.get(&tip), shorter_fences.get(&tip)) {
-            (Some(at_ref), Some(at_short)) if at_ref == at_short => Prefix::Yes,
-            _ => Prefix::Divergent,
+        match (reference_tip.get(&tip), shorter_tip.get(&tip)) {
+            (Some(at_ref), Some(at_short)) if at_ref == at_short => {}
+            _ => return Prefix::Divergent,
         }
+        let batch = i64::from(self.cluster.config().catchup_batch.max(1));
+        let mut high = tip - 1;
+        while high >= 1 {
+            let low = (high - batch + 1).max(1);
+            let Ok(reference_page) = self.fences_range(set, reference, low, high).await else {
+                return Prefix::ReferenceGone;
+            };
+            let Ok(shorter_page) = self.fences_range(set, behind, low, high).await else {
+                return Prefix::Divergent;
+            };
+            if reference_page.is_empty() || shorter_page.is_empty() {
+                return Prefix::Yes;
+            }
+            for lsn in (low..=high).rev() {
+                match (reference_page.get(&lsn), shorter_page.get(&lsn)) {
+                    (Some(l), Some(r)) if l == r => {}
+                    (Some(_), Some(_)) => return Prefix::Divergent,
+                    (None, _) if reference_page.range(..lsn).next().is_some() => {
+                        return Prefix::Divergent;
+                    }
+                    (_, None) if shorter_page.range(..lsn).next().is_some() => {
+                        return Prefix::Divergent;
+                    }
+                    _ => return Prefix::Yes,
+                }
+            }
+            high = low - 1;
+        }
+        Prefix::Yes
     }
 
     /// One range read of `_repl_log` from `from` through `to` on this copy.
