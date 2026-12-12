@@ -2,6 +2,7 @@
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::env;
+use std::sync::Once;
 use std::time::Duration;
 
 /// Lease length and renew interval have no scale.md identifier.
@@ -78,42 +79,114 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Self {
+        let cfg = Self::from_lookup(|k| env::var(k).ok());
+        static LOGGED: Once = Once::new();
+        LOGGED.call_once(|| {
+            eprintln!(
+                "surrealastic: config: lease={}ms renew={}ms entry_docs={} entry_bytes={} lag_entries={} lag={}ms catchup_batch={} log_retain={}s log_retain_entries={} log_alert={} log_alert_bytes={} verify={}ms probe={}ms sweep={}ms map_reload={}ms down={}ms reallocate_delay={}ms place={} max_builds_per_node={} hedge_floor={}ms speculative={:?} shard_timeout={}ms hydrate={}ms p95_target={}ms graph_copies={} max_dump_bytes={}",
+                cfg.lease.as_millis(),
+                cfg.renew.as_millis(),
+                cfg.entry_docs,
+                cfg.entry_bytes,
+                cfg.lag_entries,
+                cfg.lag.as_millis(),
+                cfg.catchup_batch,
+                cfg.log_retain.as_secs(),
+                cfg.log_retain_entries,
+                cfg.log_alert,
+                cfg.log_alert_bytes,
+                cfg.verify.as_millis(),
+                cfg.probe.as_millis(),
+                cfg.sweep.as_millis(),
+                cfg.map_reload.as_millis(),
+                cfg.down.as_millis(),
+                cfg.reallocate_delay.as_millis(),
+                cfg.place,
+                cfg.max_builds_per_node,
+                cfg.hedge_floor.as_millis(),
+                cfg.speculative,
+                cfg.shard_timeout.as_millis(),
+                cfg.hydrate.as_millis(),
+                cfg.p95_target.as_millis(),
+                cfg.graph_copies,
+                cfg.max_dump_bytes,
+            );
+        });
+        cfg
+    }
+
+    pub(crate) fn from_lookup<F: FnMut(&str) -> Option<String>>(mut get: F) -> Self {
         Self {
-            lease: Duration::from_millis(env_u64("REPL_LEASE_MS", 10_000)),
-            renew: Duration::from_millis(env_u64("REPL_RENEW_MS", 3_000)),
-            entry_docs: env_u64("REPL_ENTRY_DOCS", 256) as u32,
-            entry_bytes: env_u64("REPL_ENTRY_BYTES", 4 * 1024 * 1024) as u32,
-            lag_entries: env_u64("REPL_LAG_MAX", 64),
-            lag: Duration::from_millis(env_u64("REPL_LAG_MAX_MS", 1_000)),
-            catchup_batch: env_u64("REPL_CATCHUP_BATCH", 500) as u32,
-            log_retain: Duration::from_secs(env_u64("REPL_LOG_RETAIN_SECS", 24 * 60 * 60)),
-            log_retain_entries: env_u64("REPL_LOG_RETAIN", 1_000_000),
-            log_alert: env_u64("REPL_LOG_ALERT", 5_000_000),
-            log_alert_bytes: env_u64("REPL_LOG_ALERT_BYTES", 256 * 1024 * 1024),
-            verify: Duration::from_millis(env_u64("REPL_VERIFY_MS", 30_000)),
+            lease: Duration::from_millis(lookup_u64_min(&mut get, "REPL_LEASE_MS", 10_000, 1)),
+            renew: Duration::from_millis(lookup_u64_min(&mut get, "REPL_RENEW_MS", 3_000, 1)),
+            entry_docs: lookup_u32_min(&mut get, "REPL_ENTRY_DOCS", 256, 1),
+            entry_bytes: lookup_u32_min(&mut get, "REPL_ENTRY_BYTES", 4 * 1024 * 1024, 1),
+            lag_entries: lookup_u64_min(&mut get, "REPL_LAG_MAX", 64, 1),
+            lag: Duration::from_millis(lookup_u64_min(&mut get, "REPL_LAG_MAX_MS", 1_000, 1)),
+            catchup_batch: lookup_u32_min(&mut get, "REPL_CATCHUP_BATCH", 500, 1),
+            log_retain: Duration::from_secs(lookup_u64_min(
+                &mut get,
+                "REPL_LOG_RETAIN_SECS",
+                24 * 60 * 60,
+                1,
+            )),
+            log_retain_entries: lookup_u64_min(&mut get, "REPL_LOG_RETAIN", 1_000_000, 1),
+            log_alert: lookup_u64_min(&mut get, "REPL_LOG_ALERT", 5_000_000, 0),
+            log_alert_bytes: lookup_u64_min(&mut get, "REPL_LOG_ALERT_BYTES", 256 * 1024 * 1024, 0),
+            verify: Duration::from_millis(lookup_u64_min(&mut get, "REPL_VERIFY_MS", 30_000, 0)),
             retain_log: true,
             trim_graph: false,
-            probe: Duration::from_millis(env_u64("REPL_PROBE_MS", 1_000)),
-            sweep: Duration::from_millis(env_u64("REPL_SWEEP_MS", 30_000)),
-            map_reload: Duration::from_millis(env_u64("REPL_MAP_RELOAD_MS", 30_000)),
-            down: Duration::from_millis(env_u64("REPL_DOWN_MS", 10_000)),
-            reallocate_delay: Duration::from_millis(env_u64("REPL_REALLOCATE_DELAY_MS", 60_000)),
-            place: env_u64("REPL_PLACE", 1) != 0,
-            max_builds_per_node: env_u64("REPL_MAX_BUILDS_PER_NODE", 2) as u32,
-            hedge_floor: Duration::from_millis(env_u64("REPL_HEDGE_FLOOR_MS", 20)),
-            speculative: speculative_from(env::var("REPL_SPECULATIVE").ok().as_deref()),
-            shard_timeout: Duration::from_millis(env_u64("SEARCH_SHARD_TIMEOUT_MS", 2_000)),
-            hydrate: Duration::from_millis(env_u64("SEARCH_HYDRATE_MS", 100)),
-            p95_target: Duration::from_millis(env_u64("SEARCH_P95_TARGET_MS", 200)),
-            graph_copies: env_u64("GRAPH_COPIES", 1) as u32,
-            archive_url: env_string("REPL_ARCHIVE_URL", "file://"),
-            backup_at: env_string("REPL_BACKUP_AT", "03:00"),
-            surreal_user: env_string("SURREAL_USER", "venus"),
-            surreal_pass: env_string("SURREAL_PASS", "venus"),
-            import_user: env_string("REPL_IMPORT_USER", "_repl_import"),
-            import_pass: env_string("REPL_IMPORT_PASS", ""),
-            tls_ca: env_string("REPL_TLS_CA", ""),
-            max_dump_bytes: env_u64("REPL_MAX_DUMP_BYTES", 4 * 1024 * 1024 * 1024),
+            probe: Duration::from_millis(lookup_u64_min(&mut get, "REPL_PROBE_MS", 1_000, 1)),
+            sweep: Duration::from_millis(lookup_u64_min(&mut get, "REPL_SWEEP_MS", 30_000, 0)),
+            map_reload: Duration::from_millis(lookup_u64_min(
+                &mut get,
+                "REPL_MAP_RELOAD_MS",
+                30_000,
+                1,
+            )),
+            down: Duration::from_millis(lookup_u64_min(&mut get, "REPL_DOWN_MS", 10_000, 1)),
+            reallocate_delay: Duration::from_millis(lookup_u64_min(
+                &mut get,
+                "REPL_REALLOCATE_DELAY_MS",
+                60_000,
+                1,
+            )),
+            place: lookup_u64_min(&mut get, "REPL_PLACE", 1, 0) != 0,
+            max_builds_per_node: lookup_u32_min(&mut get, "REPL_MAX_BUILDS_PER_NODE", 2, 1),
+            hedge_floor: Duration::from_millis(lookup_u64_min(
+                &mut get,
+                "REPL_HEDGE_FLOOR_MS",
+                20,
+                1,
+            )),
+            speculative: speculative_from(get("REPL_SPECULATIVE").as_deref()),
+            shard_timeout: Duration::from_millis(lookup_u64_min(
+                &mut get,
+                "SEARCH_SHARD_TIMEOUT_MS",
+                2_000,
+                1,
+            )),
+            hydrate: Duration::from_millis(lookup_u64_min(&mut get, "SEARCH_HYDRATE_MS", 100, 1)),
+            p95_target: Duration::from_millis(lookup_u64_min(
+                &mut get,
+                "SEARCH_P95_TARGET_MS",
+                200,
+                1,
+            )),
+            graph_copies: lookup_u32_min(&mut get, "GRAPH_COPIES", 1, 1),
+            archive_url: lookup_string(&mut get, "REPL_ARCHIVE_URL", "file://"),
+            backup_at: lookup_string(&mut get, "REPL_BACKUP_AT", "03:00"),
+            surreal_user: lookup_string(&mut get, "SURREAL_USER", "venus"),
+            surreal_pass: lookup_string(&mut get, "SURREAL_PASS", "venus"),
+            import_user: lookup_string(&mut get, "REPL_IMPORT_USER", "_repl_import"),
+            import_pass: lookup_string(&mut get, "REPL_IMPORT_PASS", ""),
+            tls_ca: lookup_string(&mut get, "REPL_TLS_CA", ""),
+            max_dump_bytes: lookup_u64_min(
+                &mut get,
+                "REPL_MAX_DUMP_BYTES",
+                4 * 1024 * 1024 * 1024,
+                1,
+            ),
         }
     }
 
@@ -142,23 +215,67 @@ pub(crate) fn speculative_from(value: Option<&str>) -> Speculative {
     }
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+fn lookup_u64_min<F: FnMut(&str) -> Option<String>>(
+    get: &mut F,
+    name: &str,
+    default: u64,
+    min: u64,
+) -> u64 {
+    let Some(raw) = get(name) else {
+        return default;
+    };
+    match raw.parse::<u64>() {
+        Ok(v) if v >= min => v,
+        Ok(v) => {
+            eprintln!(
+                "surrealastic: config {name}={v} is below minimum {min}, using default {default}"
+            );
+            default
+        }
+        Err(_) => {
+            eprintln!(
+                "surrealastic: config {name}={raw:?} is not a valid u64, using default {default}"
+            );
+            default
+        }
+    }
 }
 
-fn env_string(name: &str, default: &str) -> String {
-    env::var(name)
-        .ok()
+fn lookup_u32_min<F: FnMut(&str) -> Option<String>>(
+    get: &mut F,
+    name: &str,
+    default: u32,
+    min: u32,
+) -> u32 {
+    let Some(raw) = get(name) else {
+        return default;
+    };
+    match raw.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok()) {
+        Some(v) if v >= min => v,
+        _ => {
+            eprintln!(
+                "surrealastic: config {name}={raw:?} out of range [{min}..={}], using default {default}",
+                u32::MAX
+            );
+            default
+        }
+    }
+}
+
+fn lookup_string<F: FnMut(&str) -> Option<String>>(
+    get: &mut F,
+    name: &str,
+    default: &str,
+) -> String {
+    get(name)
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| default.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{speculative_from, Speculative};
+    use super::{speculative_from, Config, Speculative};
+    use std::time::Duration;
 
     #[test]
     fn speculative_env() {
@@ -168,5 +285,59 @@ mod tests {
         assert_eq!(speculative_from(Some("Hedge")), Speculative::Hedge);
         assert_eq!(speculative_from(Some("failover")), Speculative::Failover);
         assert_eq!(speculative_from(Some("Failover")), Speculative::Failover);
+    }
+
+    #[test]
+    fn config_knobs_reject_zero_and_u32_wrap() {
+        let zero = Config::from_lookup(|_| Some("0".to_string()));
+        assert!(zero.lease > Duration::ZERO);
+        assert!(zero.renew > Duration::ZERO);
+        assert!(zero.entry_docs >= 1);
+        assert!(zero.entry_bytes >= 1);
+        assert!(zero.lag_entries >= 1);
+        assert!(zero.lag > Duration::ZERO);
+        assert!(zero.catchup_batch >= 1);
+        assert!(zero.log_retain > Duration::ZERO);
+        assert!(zero.log_retain_entries >= 1);
+        assert!(zero.probe > Duration::ZERO);
+        assert!(zero.map_reload > Duration::ZERO);
+        assert!(zero.down > Duration::ZERO);
+        assert!(zero.reallocate_delay > Duration::ZERO);
+        assert!(zero.max_builds_per_node >= 1);
+        assert!(zero.hedge_floor > Duration::ZERO);
+        assert!(zero.shard_timeout > Duration::ZERO);
+        assert!(zero.hydrate > Duration::ZERO);
+        assert!(zero.p95_target > Duration::ZERO);
+        assert!(zero.graph_copies >= 1);
+        assert!(zero.max_dump_bytes >= 1);
+        // Knobs explicitly documented as 0 = off / never remain 0.
+        assert_eq!(zero.log_alert, 0);
+        assert_eq!(zero.log_alert_bytes, 0);
+        assert_eq!(zero.verify, Duration::ZERO);
+        assert_eq!(zero.sweep, Duration::ZERO);
+        assert!(!zero.place);
+
+        // u32 overflow values must not wrap silently (4294967296 -> 0, 4294967297 -> 1, u64::MAX -> u32::MAX).
+        let wrap_zero = Config::from_lookup(|_| Some("4294967296".to_string()));
+        assert_eq!(wrap_zero.entry_docs, 256);
+        assert_eq!(wrap_zero.entry_bytes, 4 * 1024 * 1024);
+        assert_eq!(wrap_zero.catchup_batch, 500);
+        assert_eq!(wrap_zero.max_builds_per_node, 2);
+        assert_eq!(wrap_zero.graph_copies, 1);
+
+        let wrap_one = Config::from_lookup(|_| Some("4294967297".to_string()));
+        assert_eq!(wrap_one.entry_docs, 256);
+        assert_eq!(wrap_one.entry_bytes, 4 * 1024 * 1024);
+        assert_eq!(wrap_one.catchup_batch, 500);
+        assert_eq!(wrap_one.max_builds_per_node, 2);
+        assert_eq!(wrap_one.graph_copies, 1);
+
+        let max = Config::from_lookup(|_| Some(u64::MAX.to_string()));
+        assert_eq!(max.entry_docs, 256);
+        assert_eq!(max.entry_bytes, 4 * 1024 * 1024);
+        assert_eq!(max.catchup_batch, 500);
+        assert_eq!(max.max_builds_per_node, 2);
+        assert_eq!(max.graph_copies, 1);
+        assert!(max.lease > Duration::ZERO);
     }
 }
