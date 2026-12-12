@@ -203,6 +203,7 @@ impl Router {
             .lock()
             .await
             .insert(set_id.to_string(), url.to_string());
+        *self.inner.fingerprint.lock().await = None;
         refresh(&self.inner).await;
     }
 
@@ -214,6 +215,7 @@ impl Router {
             .lock()
             .await
             .insert(node_id.to_string(), url.to_string());
+        *self.inner.fingerprint.lock().await = None;
         refresh(&self.inner).await;
     }
 
@@ -221,6 +223,7 @@ impl Router {
     pub async fn reload(&self) {
         self.inner.overrides.lock().await.clear();
         self.inner.node_urls.lock().await.clear();
+        *self.inner.fingerprint.lock().await = None;
         refresh(&self.inner).await;
     }
 
