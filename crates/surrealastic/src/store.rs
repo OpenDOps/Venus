@@ -190,6 +190,31 @@ pub async fn ensure_lease(pool: &PgPool, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Maximum distance a peer-supplied stored fence may raise the lease fence in
+/// one claim (D5, review H6).
+pub const MAX_FENCE_JUMP: i64 = 1 << 20;
+
+/// Highest lease fence allowed, leaving room so `fence + 1` never overflows
+/// `i64::MAX` (D5, review H6).
+pub const MAX_LEASE_FENCE: i64 = i64::MAX - 1;
+
+/// Highest fence a raise from `current` may reach.
+pub fn fence_ceiling(current: i64) -> i64 {
+    current.saturating_add(MAX_FENCE_JUMP).min(MAX_LEASE_FENCE)
+}
+
+/// Checked target fence for raising `current` past `stored`. Fails when the
+/// resulting fence would exceed `current + MAX_FENCE_JUMP` or `MAX_LEASE_FENCE`.
+pub fn checked_fence_raise(current: i64, stored: i64) -> anyhow::Result<i64> {
+    let ceiling = fence_ceiling(current);
+    match current.max(stored).checked_add(1) {
+        Some(next) if next <= ceiling => Ok(next),
+        _ => anyhow::bail!(
+            "refusing to raise lease fence from {current} past stored fence {stored} (ceiling {ceiling})"
+        ),
+    }
+}
+
 /// One statement. No row: someone else holds the lease.
 pub async fn claim_lease(
     pool: &PgPool,
@@ -202,15 +227,29 @@ pub async fn claim_lease(
             SET fence = fence + CASE WHEN holder = $2 THEN 0 ELSE 1 END,
                 holder = $2,
                 lease_until = now() + make_interval(secs => $3)
-          WHERE name = $1 AND (holder = $2 OR lease_until < now())
+          WHERE name = $1
+            AND (holder = $2 OR (lease_until < now() AND fence < $4))
           RETURNING fence, EXTRACT(EPOCH FROM lease_until)::float8",
     )
     .bind(name)
     .bind(holder)
     .bind(lease_secs)
+    .bind(MAX_LEASE_FENCE)
     .fetch_optional(pool)
     .await
     .context("claim lease")?;
+    if row.is_none() {
+        let cur = sqlx::query_scalar::<_, i64>("SELECT fence FROM repl_lease WHERE name = $1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await
+            .context("check lease fence")?;
+        if let Some(fence) = cur.filter(|&f| f >= MAX_LEASE_FENCE) {
+            anyhow::bail!(
+                "refusing to claim lease {name}: fence {fence} is at ceiling {MAX_LEASE_FENCE}"
+            );
+        }
+    }
     Ok(row)
 }
 
@@ -224,15 +263,16 @@ pub async fn raise_fence(
     fence: i64,
     stored: i64,
 ) -> anyhow::Result<Option<(i64, f64)>> {
+    let target = checked_fence_raise(fence, stored)?;
     let row = sqlx::query_as::<_, (i64, f64)>(
-        "UPDATE repl_lease SET fence = GREATEST(fence, $4) + 1
+        "UPDATE repl_lease SET fence = $4
           WHERE name = $1 AND holder = $2 AND fence = $3 AND lease_until > now()
           RETURNING fence, EXTRACT(EPOCH FROM lease_until)::float8",
     )
     .bind(name)
     .bind(holder)
     .bind(fence)
-    .bind(stored)
+    .bind(target)
     .fetch_optional(pool)
     .await
     .context("raise fence")?;
@@ -1260,5 +1300,31 @@ mod health_tests {
             err.contains("d1") && err.contains("shard_count_next 0"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn fence_ceiling_bounds_jumps_and_i64_max() {
+        let cur = 10;
+        let ceil = cur + super::MAX_FENCE_JUMP;
+        assert_eq!(super::fence_ceiling(cur), ceil);
+        // Just below, at, and just above `current + (1 << 20)`.
+        assert_eq!(super::checked_fence_raise(cur, ceil - 2).unwrap(), ceil - 1);
+        assert_eq!(super::checked_fence_raise(cur, ceil - 1).unwrap(), ceil);
+        assert!(super::checked_fence_raise(cur, ceil).is_err());
+
+        // Near `i64::MAX - 1`: just below, at, just above, and `i64::MAX`.
+        let near = i64::MAX - 10;
+        assert_eq!(super::fence_ceiling(near), i64::MAX - 1);
+        assert_eq!(
+            super::checked_fence_raise(near, i64::MAX - 3).unwrap(),
+            i64::MAX - 2
+        );
+        assert_eq!(
+            super::checked_fence_raise(near, i64::MAX - 2).unwrap(),
+            i64::MAX - 1
+        );
+        assert!(super::checked_fence_raise(near, i64::MAX - 1).is_err());
+        assert!(super::checked_fence_raise(near, i64::MAX).is_err());
+        assert!(super::checked_fence_raise(i64::MAX - 1, i64::MAX - 1).is_err());
     }
 }

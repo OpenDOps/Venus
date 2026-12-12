@@ -254,6 +254,10 @@ pub enum Fault {
     /// Every send to this copy waits until the fault is cleared, then proceeds.
     /// The copy is not reached while the fault is set.
     HoldSend,
+    /// `_repl:state` reads on this copy report the given `fence` value.
+    StateFence(i64),
+    /// `_repl:state` re-reads after fencing report a changed `applied_lsn`.
+    StateMovingLsn,
 }
 
 /// Held while one copy is rebuilt. Dropping it lets the next rebuild of that
@@ -1498,6 +1502,15 @@ impl Cluster {
         .await
         .context("expire lease")?;
         Ok(())
+    }
+
+    #[cfg(feature = "fault")]
+    pub async fn lease_fence(&self, name: &str) -> anyhow::Result<Option<i64>> {
+        sqlx::query_scalar::<_, i64>("SELECT fence FROM repl_lease WHERE name = $1")
+            .bind(name)
+            .fetch_optional(self.pool())
+            .await
+            .context("read lease fence")
     }
 }
 

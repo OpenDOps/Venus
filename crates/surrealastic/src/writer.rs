@@ -136,8 +136,8 @@ enum FenceCopy {
     Moved(String),
     /// The fence write or its re-read did not return.
     Miss,
-    /// A fence higher than this writer's is already stored: that fence.
-    Stopped(i64),
+    /// A fence higher than this writer's is already stored: that copy and fence.
+    Stopped { node: String, stored: i64 },
 }
 
 /// A claim met a copy that stores a higher fence than the lease gave it
@@ -168,12 +168,14 @@ pub(crate) const FENCE_CATCH_UP_TRIES: usize = 4;
 
 async fn read_one(
     cluster: &Cluster,
+    set_id: &str,
     namespace: &str,
     database: &str,
     node: &str,
     url: &str,
     pg_state: &str,
 ) -> CopyRead {
+    let _ = set_id;
     let conn = match tokio::time::timeout(crate::layout::PROBE_DIAL, cluster.conn(node, url)).await
     {
         Ok(Ok(conn)) => conn,
@@ -205,10 +207,17 @@ async fn read_one(
         row,
     };
     match read {
-        Ok(Some((applied, applied_fence, fence))) => CopyRead::Row {
-            seen: seen(applied, applied_fence, true),
-            fence,
-        },
+        Ok(Some((applied, applied_fence, fence))) => {
+            #[cfg(feature = "fault")]
+            let fence = match cluster.peek_fault(&copy_slot(set_id, node)) {
+                Some(crate::cluster::Fault::StateFence(forced)) => forced,
+                _ => fence,
+            };
+            CopyRead::Row {
+                seen: seen(applied, applied_fence, true),
+                fence,
+            }
+        }
         Ok(None) => CopyRead::Empty(seen(0, 0, false)),
         Err(err) if missing_target(&err) => CopyRead::Empty(seen(0, 0, false)),
         Err(_) => {
@@ -234,11 +243,19 @@ async fn refused_host(cluster: &Cluster, node: &str, url: &str) -> bool {
 
 async fn fence_one(
     cluster: &Cluster,
+    set_id: &str,
     namespace: &str,
     database: &str,
     writer_fence: i64,
     row: Seen,
 ) -> FenceCopy {
+    let _ = set_id;
+    #[cfg(feature = "fault")]
+    if cluster.peek_fault(&copy_slot(set_id, &row.node))
+        == Some(crate::cluster::Fault::StateMovingLsn)
+    {
+        return FenceCopy::Moved(row.node);
+    }
     let conn =
         match tokio::time::timeout(crate::layout::PROBE_DIAL, cluster.conn(&row.node, &row.url))
             .await
@@ -276,7 +293,10 @@ async fn fence_one(
         return FenceCopy::Miss;
     };
     if fence > writer_fence {
-        return FenceCopy::Stopped(fence);
+        return FenceCopy::Stopped {
+            node: row.node,
+            stored: fence,
+        };
     }
     if applied != row.applied || fence != writer_fence {
         return FenceCopy::Moved(row.node);
@@ -2185,6 +2205,8 @@ impl Writer {
             return Ok((Vec::new(), HashSet::new()));
         }
         let mut misses: HashMap<String, u32> = HashMap::new();
+        let mut moved_since: HashMap<String, Instant> = HashMap::new();
+        let mut moved_out: HashSet<String> = HashSet::new();
         // No copy is left out by the claim on a dial error alone (review M3,
         // D8): a refused connection is a miss like a timeout. A copy that
         // stays silent is unseen, and the write path decides when it is down.
@@ -2211,7 +2233,9 @@ impl Writer {
                 .iter()
                 .copied()
                 .filter(|copy| {
-                    !confirmed.contains_key(&copy.node_id) && !gone.contains(&copy.node_id)
+                    !confirmed.contains_key(&copy.node_id)
+                        && !gone.contains(&copy.node_id)
+                        && !moved_out.contains(&copy.node_id)
                 })
                 .collect();
             // Every live copy answered and it is still not a quorum (two
@@ -2228,15 +2252,25 @@ impl Writer {
                     }
                     CopyRead::Empty(seen) => {
                         misses.remove(&seen.node);
+                        moved_since.remove(&seen.node);
                         confirmed.insert(seen.node.clone(), seen);
                     }
                     CopyRead::Row { seen, fence } => {
                         misses.remove(&seen.node);
                         if fence > self.fence {
                             self.stopped.store(true, Ordering::Relaxed);
+                            if crate::store::checked_fence_raise(self.fence, fence).is_err() {
+                                let ceiling = crate::store::fence_ceiling(self.fence);
+                                anyhow::bail!(
+                                    "fenced: copy {} stores fence {fence}, exceeding ceiling {ceiling} (current {})",
+                                    seen.node,
+                                    self.fence
+                                );
+                            }
                             return Err(StoredFence { stored: fence }.into());
                         }
                         if fence == self.fence {
+                            moved_since.remove(&seen.node);
                             confirmed.insert(seen.node.clone(), seen);
                         } else {
                             to_fence.push(seen);
@@ -2250,18 +2284,31 @@ impl Writer {
                 match outcome {
                     FenceCopy::Confirmed(seen) => {
                         misses.remove(&seen.node);
+                        moved_since.remove(&seen.node);
                         confirmed.insert(seen.node.clone(), seen);
                     }
                     FenceCopy::Moved(node) => {
                         misses.remove(&node);
-                        moved = true;
+                        let first = *moved_since.entry(node.clone()).or_insert_with(Instant::now);
+                        if first.elapsed() >= down {
+                            moved_out.insert(node);
+                        } else {
+                            moved = true;
+                        }
                     }
                     // A fence write that does not return is retried. It is not
                     // two state-read misses, so an `ack` 1 claim does not drop
                     // the copy.
                     FenceCopy::Miss => retry = true,
-                    FenceCopy::Stopped(stored) => {
+                    FenceCopy::Stopped { node, stored } => {
                         self.stopped.store(true, Ordering::Relaxed);
+                        if crate::store::checked_fence_raise(self.fence, stored).is_err() {
+                            let ceiling = crate::store::fence_ceiling(self.fence);
+                            anyhow::bail!(
+                                "fenced: copy {node} stores fence {stored}, exceeding ceiling {ceiling} (current {})",
+                                self.fence
+                            );
+                        }
                         return Err(StoredFence { stored }.into());
                     }
                 }
@@ -2284,6 +2331,7 @@ impl Writer {
                 live.iter()
                     .filter(|copy| {
                         gone.contains(&copy.node_id)
+                            || moved_out.contains(&copy.node_id)
                             || (!confirmed.contains_key(&copy.node_id)
                                 && misses.get(&copy.node_id).copied().unwrap_or(0) >= STATE_MISS)
                     })
@@ -2313,13 +2361,17 @@ impl Writer {
         let mut pending = FuturesUnordered::new();
         for copy in copies {
             let cluster = self.cluster.clone();
+            let set_id = set.set_id.clone();
             let namespace = set.namespace.clone();
             let database = copy.database.clone();
             let node = copy.node_id.clone();
             let url = copy.url.clone();
             let pg_state = copy.state.clone();
             pending.push(async move {
-                read_one(&cluster, &namespace, &database, &node, &url, &pg_state).await
+                read_one(
+                    &cluster, &set_id, &namespace, &database, &node, &url, &pg_state,
+                )
+                .await
             });
         }
         let mut out = Vec::with_capacity(pending.len());
@@ -2334,11 +2386,13 @@ impl Writer {
         let mut pending = FuturesUnordered::new();
         for row in rows {
             let cluster = self.cluster.clone();
+            let set_id = set.set_id.clone();
             let namespace = set.namespace.clone();
             let database = row.database.clone();
             let fence = self.fence;
-            pending
-                .push(async move { fence_one(&cluster, &namespace, &database, fence, row).await });
+            pending.push(async move {
+                fence_one(&cluster, &set_id, &namespace, &database, fence, row).await
+            });
         }
         let mut out = Vec::with_capacity(pending.len());
         while let Some(outcome) = pending.next().await {
@@ -6186,7 +6240,7 @@ impl LaneCopy {
                     "no space left on device (fault)"
                 )));
             }
-            Some(Fault::DropReplyOnce) | None => {}
+            Some(Fault::DropReplyOnce | Fault::StateFence(_) | Fault::StateMovingLsn) | None => {}
             Some(Fault::HoldSend) => {
                 self.cluster.note_hold(&self.slot);
                 while self.cluster.peek_fault(&self.slot) == Some(Fault::HoldSend) {
