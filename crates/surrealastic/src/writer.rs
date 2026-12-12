@@ -6571,9 +6571,13 @@ impl LaneCopy {
         .await;
         let ns = crate::guard::quote_ident(&self.namespace);
         let built_ident = crate::guard::quote_ident(&built);
+        let import_user = crate::guard::quote_ident(&self.cluster.config().import_user);
+        let import_pass = self.cluster.config().import_password().replace('\'', "''");
         crate::link::exec(
             &conn,
-            &format!("USE NS {ns}; REMOVE DATABASE IF EXISTS {built_ident}; DEFINE DATABASE {built_ident};"),
+            &format!(
+                "USE NS {ns}; DEFINE USER IF NOT EXISTS {import_user} ON NAMESPACE PASSWORD '{import_pass}' ROLES OWNER; REMOVE DATABASE IF EXISTS {built_ident}; DEFINE DATABASE {built_ident};"
+            ),
         )
         .await
         .context("snapshot recreate")?;

@@ -250,6 +250,7 @@ impl Body {
 /// Refuse a body that would not give the same result on every copy.
 /// Builder output passes. Nothing is sent when this returns an error.
 pub fn accept_sql(sql: &str) -> anyhow::Result<()> {
+    reject_repl_tables(sql)?;
     let lower = sql.to_ascii_lowercase();
     if lower.contains("rand::") {
         bail!("body refuses rand::");
@@ -272,6 +273,98 @@ pub fn accept_sql(sql: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+const REPL_TABLES: &[&str] = &["_repl", "_repl_log"];
+const RESERVED_TABLES: &[&str] = &[
+    "_repl",
+    "_repl_log",
+    "_layout",
+    "_layout_item",
+    "_layout_commit",
+    "_layout_rids",
+];
+
+/// Refuse a statement whose target names `_repl` or `_repl_log` (review H5).
+pub(crate) fn reject_repl_tables(sql: &str) -> anyhow::Result<()> {
+    reject_tables(sql, REPL_TABLES)
+}
+
+/// Refuse a statement whose target names any replication or layout table
+/// (`_repl`, `_repl_log`, `_layout`, `_layout_item`, `_layout_commit`,
+/// `_layout_rids`) (review H5).
+pub(crate) fn reject_reserved_tables(sql: &str) -> anyhow::Result<()> {
+    reject_tables(sql, RESERVED_TABLES)
+}
+
+/// Apply the `Body::define` head rule to logged DDL and refuse reserved tables
+/// (review H5).
+pub(crate) fn accept_define_sql(sql: &str) -> anyhow::Result<()> {
+    for part in sql.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let head = part.split_whitespace().next().unwrap_or("");
+        if !head.eq_ignore_ascii_case("define") && !head.eq_ignore_ascii_case("remove") {
+            bail!("define refuses a non-DDL statement");
+        }
+    }
+    reject_reserved_tables(sql)
+}
+
+fn reject_tables(sql: &str, tables: &[&str]) -> anyhow::Result<()> {
+    for part in sql.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut tokens = part.split_whitespace();
+        let Some(head) = tokens.next() else {
+            continue;
+        };
+        // `fenced_body` reads `_repl:state` in a `LET $sf = (SELECT ...)`
+        // statement; allow read-only `LET` statements.
+        if head.eq_ignore_ascii_case("let") {
+            continue;
+        }
+        for token in tokens.take(6) {
+            if matches!(
+                token.to_ascii_lowercase().as_str(),
+                "set" | "content" | "where" | "return" | "values" | "merge" | "patch"
+            ) {
+                break;
+            }
+            if let Some(table) = token_table_name(token) {
+                if tables.contains(&table.as_str()) {
+                    bail!("body refuses reserved table {table}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract a candidate table name from a SurrealQL statement token, handling
+/// `table:key`, quoted identifiers, and `type::thing('table', ...)` /
+/// `type::record('table', ...)`.
+fn token_table_name(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("type::thing(")
+        .or_else(|| lower.strip_prefix("type::record("))
+    {
+        let first = rest.split(',').next().unwrap_or(rest);
+        let name =
+            first.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '⟨' | '⟩' | ')' | ';'));
+        let name = name.split(':').next().unwrap_or(name);
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    let trimmed = lower
+        .trim_matches(|c: char| matches!(c, '`' | '⟨' | '⟩' | '\'' | '"' | '(' | ')' | ',' | ';'));
+    let name = trimmed.split(':').next().unwrap_or(trimmed);
+    let name = name.trim_matches(|c: char| matches!(c, '`' | '⟨' | '⟩' | '\'' | '"'));
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// `COMMIT`, `CANCEL`, and `BEGIN` close or open the guarded transaction.
@@ -600,5 +693,43 @@ mod tests {
             "a longer body has the same digest"
         );
         assert_ne!(Body::new().digest(), body.digest(), "the empty body");
+    }
+
+    /// review H5: a statement targeting `_repl` or `_repl_log` is refused.
+    #[test]
+    fn accept_sql_refuses_repl_tables() {
+        for sql in [
+            "DELETE _repl:state;",
+            "UPDATE _repl:state SET applied_lsn = 0;",
+            "UPSERT _repl_log:1 CONTENT { fence: 1 };",
+            "UPSERT type::thing('_repl_log', 1) CONTENT { fence: 1 };",
+            "REMOVE TABLE _repl;",
+            "DEFINE TABLE _repl_log SCHEMALESS;",
+        ] {
+            super::accept_sql(sql).expect_err(sql);
+        }
+        // A value mentioning `_repl:state` after `SET` is not a table target.
+        super::accept_sql("UPSERT row:1 SET note = '_repl:state';").expect("value ok");
+    }
+
+    /// review H5: reserved layout tables and non-DDL `define` bodies are refused.
+    #[test]
+    fn reserved_tables_and_define_head_rule() {
+        for sql in [
+            "DELETE _layout:cursor;",
+            "UPSERT _layout_item:1 CONTENT {};",
+            "DELETE _layout_commit:1;",
+            "UPDATE _layout_rids:1 SET rids = [];",
+            "DEFINE TABLE _layout SCHEMALESS;",
+        ] {
+            super::reject_reserved_tables(sql).expect_err(sql);
+        }
+        super::accept_define_sql("DEFINE TABLE doc SCHEMAFULL; REMOVE FIELD old ON doc;")
+            .expect("valid DDL");
+        super::accept_define_sql("DEFINE TABLE doc SCHEMAFULL; DELETE doc:1;")
+            .expect_err("non-DDL statement in define body");
+        super::accept_define_sql("REMOVE TABLE _repl;").expect_err("reserved table in define");
+        super::accept_define_sql("REMOVE TABLE _layout_item;")
+            .expect_err("reserved layout table in define");
     }
 }

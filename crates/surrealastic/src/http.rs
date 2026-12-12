@@ -7,7 +7,7 @@
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,11 +80,21 @@ pub(crate) async fn import(
     database: &str,
     dump: Dump,
 ) -> anyhow::Result<()> {
+    validate_dump_file(&dump.path)?;
+    let token = signin_namespace(
+        config,
+        url,
+        namespace,
+        &config.import_user,
+        config.import_password(),
+    )
+    .await?;
     let len = std::fs::metadata(&dump.path)
         .with_context(|| format!("dump {}", dump.path.display()))?
         .len();
-    let request = Request::new(
+    let request = Request::new_with_auth_header(
         config,
+        &format!("Bearer {token}"),
         url,
         "POST",
         "/import",
@@ -102,6 +112,77 @@ pub(crate) async fn import(
     let text = lossy(&body);
     if status != 200 || import_failed(&text) {
         anyhow::bail!("import {url}: HTTP {status}: {}", clip(&text));
+    }
+    Ok(())
+}
+
+/// Sign in as a namespace-scoped user via `POST /signin` and return the JWT
+/// bearer token. On SurrealDB 2.7.0, `Authorization: Basic` on `/import`
+/// authenticates root users; a namespace user authenticates via `/signin` and
+/// `Authorization: Bearer <token>` (review H5).
+async fn signin_namespace(
+    config: &Config,
+    url: &str,
+    namespace: &str,
+    user: &str,
+    pass: &str,
+) -> anyhow::Result<String> {
+    let payload = serde_json::json!({
+        "ns": namespace,
+        "user": user,
+        "pass": pass,
+    })
+    .to_string();
+    let request = Request::new_json(config, url, "POST", "/signin", payload)?;
+    let where_ = url.to_string();
+    let (status, body) = tokio::task::spawn_blocking(move || request.send())
+        .await
+        .context("signin task")??;
+    let text = lossy(&body);
+    if status != 200 {
+        anyhow::bail!("signin {where_}: HTTP {status}: {}", clip(&text));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("signin {where_} response"))?;
+    parsed
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .with_context(|| format!("signin {where_} missing token"))
+}
+
+/// Reject dump lines that start with `USE`, `DEFINE USER`, or `REMOVE` before
+/// posting peer data to `/import` (review H5).
+fn validate_dump_file(path: &Path) -> anyhow::Result<()> {
+    let file = File::open(path).with_context(|| format!("open dump {}", path.display()))?;
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.with_context(|| format!("read dump line {}", index + 1))?;
+        validate_dump_line(&line).with_context(|| format!("dump line {} refused", index + 1))?;
+    }
+    Ok(())
+}
+
+fn validate_dump_line(line: &str) -> anyhow::Result<()> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("--") {
+        return Ok(());
+    }
+    let mut tokens = trimmed.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return Ok(());
+    };
+    if first.eq_ignore_ascii_case("use") {
+        anyhow::bail!("dump refuses USE");
+    }
+    if first.eq_ignore_ascii_case("remove") {
+        anyhow::bail!("dump refuses REMOVE");
+    }
+    if first.eq_ignore_ascii_case("define")
+        && tokens
+            .next()
+            .is_some_and(|second| second.eq_ignore_ascii_case("user"))
+    {
+        anyhow::bail!("dump refuses DEFINE USER");
     }
     Ok(())
 }
@@ -137,6 +218,35 @@ fn implied_element_field(message: &str) -> bool {
         .is_some_and(|name| name.ends_with("[*]") || name == "in" || name == "out")
 }
 
+fn parse_endpoint(
+    config: &Config,
+    url: &str,
+) -> anyhow::Result<(String, u16, String, Option<Arc<rustls::ClientConfig>>)> {
+    let (secure, rest) = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("wss://"))
+    {
+        (true, rest)
+    } else {
+        let rest = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("ws://"))
+            .unwrap_or(url);
+        (false, rest)
+    };
+    let authority = rest.trim_end_matches('/');
+    let (host, port) = authority
+        .rsplit_once(':')
+        .with_context(|| format!("node url without a port: {url}"))?;
+    let port: u16 = port.parse().with_context(|| format!("port in {url}"))?;
+    let tls = if secure {
+        Some(Arc::new(crate::link::tls_config(&config.tls_ca)?))
+    } else {
+        None
+    };
+    Ok((host.to_string(), port, authority.to_string(), tls))
+}
+
 struct Request {
     host: String,
     port: u16,
@@ -155,36 +265,60 @@ impl Request {
         database: &str,
         send: Option<(PathBuf, u64)>,
     ) -> anyhow::Result<Self> {
-        let (secure, rest) = if let Some(rest) = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("wss://"))
-        {
-            (true, rest)
-        } else {
-            let rest = url
-                .strip_prefix("http://")
-                .or_else(|| url.strip_prefix("ws://"))
-                .unwrap_or(url);
-            (false, rest)
-        };
-        let authority = rest.trim_end_matches('/');
-        let (host, port) = authority
-            .rsplit_once(':')
-            .with_context(|| format!("node url without a port: {url}"))?;
-        let port: u16 = port.parse().with_context(|| format!("port in {url}"))?;
-        let tls = if secure {
-            Some(Arc::new(crate::link::tls_config(&config.tls_ca)?))
-        } else {
-            None
-        };
         let auth = base64(format!("{}:{}", config.surreal_user, config.surreal_pass).as_bytes());
+        Self::new_with_auth_header(
+            config,
+            &format!("Basic {auth}"),
+            url,
+            method,
+            path,
+            namespace,
+            database,
+            send,
+        )
+    }
+
+    fn new_json(
+        config: &Config,
+        url: &str,
+        method: &str,
+        path: &str,
+        body: String,
+    ) -> anyhow::Result<Self> {
+        let (host, port, authority, tls) = parse_endpoint(config, url)?;
+        let len = body.len();
+        let head = format!(
+            "{method} {path} HTTP/1.0\r\nHost: {authority}\r\nAccept: application/json\r\n\
+             Content-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+        );
+        Ok(Self {
+            host,
+            port,
+            tls,
+            head,
+            send: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_auth_header(
+        config: &Config,
+        authorization: &str,
+        url: &str,
+        method: &str,
+        path: &str,
+        namespace: &str,
+        database: &str,
+        send: Option<(PathBuf, u64)>,
+    ) -> anyhow::Result<Self> {
+        let (host, port, authority, tls) = parse_endpoint(config, url)?;
         let accept = if path == "/export" {
             "application/octet-stream"
         } else {
             "application/json"
         };
         let mut head = format!(
-            "{method} {path} HTTP/1.0\r\nHost: {authority}\r\nAuthorization: Basic {auth}\r\n\
+            "{method} {path} HTTP/1.0\r\nHost: {authority}\r\nAuthorization: {authorization}\r\n\
              surreal-ns: {namespace}\r\nsurreal-db: {database}\r\nAccept: {accept}\r\n\
              Connection: close\r\n"
         );
@@ -195,7 +329,7 @@ impl Request {
         }
         head.push_str("\r\n");
         Ok(Self {
-            host: host.to_string(),
+            host,
             port,
             tls,
             head,
@@ -389,6 +523,32 @@ mod tests {
     use crate::config::Config;
 
     #[test]
+    fn dump_lines_refuse_use_define_user_and_remove() {
+        for bad in [
+            "USE NS other DB main;",
+            "  use db evil;",
+            "DEFINE USER evil ON ROOT PASSWORD 'x' ROLES OWNER;",
+            "define   user  evil on namespace password 'x';",
+            "REMOVE DATABASE main;",
+            "  remove table _repl;",
+        ] {
+            super::validate_dump_line(bad).expect_err(bad);
+        }
+        for ok in [
+            "",
+            "   ",
+            "-- USE NS other;",
+            "OPTION IMPORT;",
+            "DEFINE TABLE doc SCHEMAFULL;",
+            "INSERT INTO doc { id: doc:1, note: 'USE NS other' };",
+            "BEGIN TRANSACTION;",
+            "COMMIT TRANSACTION;",
+        ] {
+            super::validate_dump_line(ok).expect(ok);
+        }
+    }
+
+    #[test]
     fn basic_auth_encodes() {
         assert_eq!(base64(b"venus:venus"), "dmVudXM6dmVudXM=");
         assert_eq!(base64(b"a"), "YQ==");
@@ -454,6 +614,18 @@ mod tests {
             drop(stream);
 
             let (mut stream, _) = listener.accept().unwrap();
+            let (signin_head, _) = read_request(&mut stream);
+            assert!(
+                String::from_utf8_lossy(&signin_head).contains("POST /signin"),
+                "{}",
+                String::from_utf8_lossy(&signin_head)
+            );
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"code\":200,\"token\":\"ns-tok\"}")
+                .unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
             let (head, got) = read_request(&mut stream);
             tx.send((head, got)).unwrap();
             stream
@@ -476,6 +648,7 @@ mod tests {
         let (head, got) = posted.1.recv().expect("import request");
         let head = String::from_utf8_lossy(&head);
         assert!(head.contains("POST /import"), "{head}");
+        assert!(head.contains("Authorization: Bearer ns-tok"), "{head}");
         assert!(
             head.contains(&format!("Content-Length: {}", sql.len())),
             "{head}"

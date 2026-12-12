@@ -2637,11 +2637,25 @@ pub(crate) fn entry_from_log(row: &Value, prev_fence: i64) -> anyhow::Result<Opt
     let body = if tag == crate::writer::BASE_TAG {
         Body::new()
     } else {
-        Body::from_logged(row.get("body").unwrap_or(&Value::Null)).map_err(|err| {
+        let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null)).map_err(|err| {
             let err = anyhow::anyhow!("logged body at lsn {lsn} does not parse: {err}");
             eprintln!("surrealastic: {err}");
             err
-        })?
+        })?;
+        if let Some(digest) = row
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .filter(|d| !d.is_empty())
+        {
+            if digest != body.digest() {
+                anyhow::bail!("logged body digest mismatch at lsn {lsn}");
+            }
+        }
+        if tag == "define" {
+            crate::body::accept_define_sql(&body.sql())
+                .with_context(|| format!("logged define body at lsn {lsn}"))?;
+        }
+        body
     };
     let at = match row.get("at") {
         Some(Value::String(text)) => text.clone(),
@@ -3031,6 +3045,8 @@ fn item_from(row: &Value) -> anyhow::Result<Item> {
     let key = json_i64(row, "key").context("key")?;
     let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null))
         .with_context(|| format!("logged body of item {key} does not parse"))?;
+    crate::body::reject_reserved_tables(&body.sql())
+        .with_context(|| format!("logged body of item {key}"))?;
     let rids = row
         .get("rids")
         .and_then(|v| v.as_array())
@@ -3120,6 +3136,8 @@ impl ItemPages {
             // row: the shard is not rebuilt without the document (review H3).
             let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null))
                 .with_context(|| format!("logged body of _layout_item:{key} does not parse"))?;
+            crate::body::reject_reserved_tables(&body.sql())
+                .with_context(|| format!("logged body of _layout_item:{key}"))?;
             let rids = row
                 .get("rids")
                 .and_then(|v| v.as_array())

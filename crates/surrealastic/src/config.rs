@@ -58,6 +58,12 @@ pub struct Config {
     pub backup_at: String,
     pub surreal_user: String,
     pub surreal_pass: String,
+    /// Namespace-scoped user for `POST /import` during snapshot rebuilds
+    /// (review H5). Defined `ON NAMESPACE` with `ROLES OWNER` before import.
+    pub import_user: String,
+    /// Password for `import_user` (`REPL_IMPORT_PASS`). Empty falls back to
+    /// `surreal_pass` so dev and test nodes need no extra env var.
+    pub import_pass: String,
     /// PEM file for `wss://` nodes. Empty uses the default web PKI roots.
     pub tls_ca: String,
 }
@@ -95,7 +101,17 @@ impl Config {
             backup_at: env_string("REPL_BACKUP_AT", "03:00"),
             surreal_user: env_string("SURREAL_USER", "venus"),
             surreal_pass: env_string("SURREAL_PASS", "venus"),
+            import_user: env_string("REPL_IMPORT_USER", "_repl_import"),
+            import_pass: env_string("REPL_IMPORT_PASS", ""),
             tls_ca: env_string("REPL_TLS_CA", ""),
+        }
+    }
+
+    pub(crate) fn import_password(&self) -> &str {
+        if self.import_pass.is_empty() {
+            &self.surreal_pass
+        } else {
+            &self.import_pass
         }
     }
 }

@@ -399,6 +399,9 @@ pub(crate) async fn apply_past_the_gate(
     sent: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ApplyReply, SendError> {
     accept_sql(&entry.body.sql()).map_err(SendError::Body)?;
+    if entry.tag == "define" {
+        crate::body::accept_define_sql(&entry.body.sql()).map_err(SendError::Body)?;
+    }
     let sql = script(namespace, database, entry);
     let _gate = conn.gate.lock().await;
     let mut query = conn
