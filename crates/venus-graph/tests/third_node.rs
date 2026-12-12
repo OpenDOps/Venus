@@ -347,7 +347,7 @@ async fn no_rehash(env: &Env) {
     let layout = wiki_layout(&pg(env), &env.ws).await.expect("layout");
     assert_eq!(layout.shard_count, 2, "No rehash: shard_count");
     for doc_id in docs.iter().take(4) {
-        let shard = shard_for(hkey(doc_id) as i64, 2);
+        let shard = shard_for(hkey(doc_id) as i64, 2).expect("shard_for");
         assert!(shard == 0 || shard == 1);
         let out = search(&env.router, Some(&env.layout), &env.ws, SHARED, 10, 0, Some(doc_id), None, None)
             .await
@@ -920,4 +920,31 @@ async fn serve_reconcile_reclaims_expired_lease_and_projects() {
     .expect("project on b layout");
     assert!(lsn > 0);
     b.monitor.shutdown().await;
+    drop(b.layouts);
+    // Clean up this workspace's map rows so `third_node_live`'s `pool_health`
+    // check does not see orphaned `search:reconcile*` sets with no writer.
+    let prefix = format!("search:{ws}:%");
+    let commit = format!("graph:{ws}");
+    sqlx::query("DELETE FROM repl_copy WHERE set_id LIKE $1 OR set_id = $2")
+        .bind(&prefix)
+        .bind(&commit)
+        .execute(&pool)
+        .await
+        .expect("cleanup repl_copy");
+    sqlx::query("DELETE FROM repl_set WHERE set_id LIKE $1 OR set_id = $2")
+        .bind(&prefix)
+        .bind(&commit)
+        .execute(&pool)
+        .await
+        .expect("cleanup repl_set");
+    sqlx::query("DELETE FROM layout_db WHERE db_id = $1")
+        .bind(format!("search:{ws}"))
+        .execute(&pool)
+        .await
+        .expect("cleanup layout_db");
+    sqlx::query("DELETE FROM repl_lease WHERE name = $1")
+        .bind(&lease)
+        .execute(&pool)
+        .await
+        .expect("cleanup repl_lease");
 }
