@@ -96,6 +96,6 @@ pub async fn raw(
     database: &str,
     sql: &str,
 ) -> anyhow::Result<String> {
-    let conn = cluster.conn(node_id, url).await?;
+    let conn = cluster.maint_conn(node_id, url).await?;
     link::raw(&conn, namespace, database, sql).await
 }

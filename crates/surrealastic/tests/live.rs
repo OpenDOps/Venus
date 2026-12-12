@@ -997,6 +997,122 @@ impl Drop for RemoveContainer {
     }
 }
 
+/// E12 regression (H10): eight concurrent `SLEEP 500ms` on one node through
+/// `raw` (the maintenance pool) finish under 1.5 s instead of serialising to
+/// ~4 s on a single gated socket.
+#[tokio::test]
+async fn maint_pool_concurrent_sleeps_finish_under_1500ms() {
+    let _guard = lock();
+    wait_port(28731);
+    let cluster = cluster_with(config_long()).await;
+    let (_set_id, database) = scratch(&cluster, 1, 1).await;
+    // Warm one query so the database exists and initial dial is not counted.
+    surrealastic::raw(
+        &cluster,
+        "n28731",
+        "http://127.0.0.1:28731",
+        "search",
+        &database,
+        "RETURN 1;",
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let mut tasks = JoinSet::new();
+    for _ in 0..8 {
+        let cluster = cluster.clone();
+        let database = database.clone();
+        tasks.spawn(async move {
+            surrealastic::raw(
+                &cluster,
+                "n28731",
+                "http://127.0.0.1:28731",
+                "search",
+                &database,
+                "SLEEP 500ms; RETURN 1;",
+            )
+            .await
+            .unwrap()
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res.unwrap();
+    }
+    let took = started.elapsed();
+    eprintln!("E12: eight concurrent SLEEP 500ms took {took:?}");
+    assert!(
+        took < Duration::from_millis(1500),
+        "eight concurrent SLEEP 500ms took {took:?}, expected < 1.5s"
+    );
+}
+
+/// H10 regression: hold node 1's maintenance socket with a 2 s query for one
+/// set while `router.read_set` runs on another set with a 300 ms timeout. The
+/// read completes, and `cluster.dials()` for the live socket does not change.
+#[tokio::test]
+async fn router_read_completes_while_maint_socket_is_held() {
+    let _guard = lock();
+    wait_port(28731);
+    let cluster = cluster_with(config_long()).await;
+    let (set_a, db_a) = scratch(&cluster, 1, 1).await;
+    let (set_b, _db_b) = scratch(&cluster, 1, 1).await;
+    let writer_a = cluster.claim(&set_a, "a").await.unwrap().unwrap();
+    let writer_b = cluster.claim(&set_b, "b").await.unwrap().unwrap();
+    writer_a.write(&set_a, doc(1), "t").await.unwrap();
+    writer_b.write(&set_b, doc(2), "t").await.unwrap();
+    let router = surrealastic::Router::start(cluster.clone()).await.unwrap();
+    // Warm one router read so any maintenance socket is open, and record live dials.
+    router
+        .read_set(
+            &set_b,
+            "SELECT * FROM doc;",
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let live_dials_before = cluster.dials();
+    let hold = {
+        let cluster = cluster.clone();
+        let db_a = db_a.clone();
+        tokio::spawn(async move {
+            surrealastic::raw(
+                &cluster,
+                "n28731",
+                "http://127.0.0.1:28731",
+                "search",
+                &db_a,
+                "SLEEP 2s; RETURN 1;",
+            )
+            .await
+            .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let read = router
+        .read_set(
+            &set_b,
+            "SELECT * FROM doc;",
+            None,
+            None,
+            Duration::from_millis(300),
+        )
+        .await;
+    assert!(
+        read.is_ok(),
+        "router.read_set must complete while another set holds a maintenance socket: {read:?}"
+    );
+    hold.await.unwrap();
+    // Live socket was never disconnected or redialed.
+    writer_b.write(&set_b, doc(3), "t").await.unwrap();
+    assert_eq!(
+        cluster.dials(),
+        live_dials_before,
+        "live socket dials must not change"
+    );
+}
+
 fn scopeguard_stop(name: String) -> RemoveContainer {
     RemoveContainer(name)
 }

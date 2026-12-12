@@ -39,6 +39,13 @@ pub struct Conn {
     block_hits: std::sync::atomic::AtomicU64,
 }
 
+impl Conn {
+    /// True when no query currently holds this socket's gate.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.gate.try_lock().is_ok()
+    }
+}
+
 /// Why a send to a copy failed. Classified from the `surrealdb::Error` variant
 /// while the type is still known, not from the error text.
 #[derive(Debug)]
@@ -246,6 +253,27 @@ pub async fn dial_wss(
     Ok(())
 }
 
+pub(crate) async fn dial_conn(
+    url: &str,
+    config: &Config,
+    dials: &std::sync::atomic::AtomicU64,
+) -> anyhow::Result<Arc<Conn>> {
+    dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Arc::new(Conn {
+        db: dial(url, config).await?,
+        gate: Mutex::new(()),
+        url: url.to_string(),
+        #[cfg(feature = "fault")]
+        fail_state: AtomicBool::new(false),
+        #[cfg(feature = "fault")]
+        hold_state: AtomicBool::new(false),
+        #[cfg(feature = "fault")]
+        block_state: AtomicBool::new(false),
+        #[cfg(feature = "fault")]
+        block_hits: std::sync::atomic::AtomicU64::new(0),
+    }))
+}
+
 pub async fn cached(
     map: &Mutex<HashMap<String, Arc<Conn>>>,
     node_id: &str,
@@ -261,20 +289,7 @@ pub async fn cached(
             }
         }
     }
-    dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let conn = Arc::new(Conn {
-        db: dial(url, config).await?,
-        gate: Mutex::new(()),
-        url: url.to_string(),
-        #[cfg(feature = "fault")]
-        fail_state: AtomicBool::new(false),
-        #[cfg(feature = "fault")]
-        hold_state: AtomicBool::new(false),
-        #[cfg(feature = "fault")]
-        block_state: AtomicBool::new(false),
-        #[cfg(feature = "fault")]
-        block_hits: std::sync::atomic::AtomicU64::new(0),
-    });
+    let conn = dial_conn(url, config, dials).await?;
     let mut guard = map.lock().await;
     if let Some(existing) = guard.get(node_id) {
         if existing.url == url {
@@ -384,12 +399,14 @@ pub async fn apply(
     entry: &Entry,
     writer_fence: i64,
 ) -> Result<ApplyReply, SendError> {
-    apply_past_the_gate(conn, namespace, database, entry, writer_fence, None).await
+    apply_past_the_gate(conn, namespace, database, entry, writer_fence, None, None).await
 }
 
 /// `apply`, raising `sent` once the request is handed to the socket. A send
 /// that fails or is abandoned before that wrote nothing to the copy; one
-/// that fails after it has an unknown outcome.
+/// that fails after it has an unknown outcome. When `timeout` is `Some`, it
+/// starts after `conn.gate` is acquired so queuing behind another entry on the
+/// same node does not consume the send budget (H10).
 pub(crate) async fn apply_past_the_gate(
     conn: &Conn,
     namespace: &str,
@@ -397,6 +414,7 @@ pub(crate) async fn apply_past_the_gate(
     entry: &Entry,
     writer_fence: i64,
     sent: Option<&std::sync::atomic::AtomicBool>,
+    timeout: Option<Duration>,
 ) -> Result<ApplyReply, SendError> {
     accept_sql(&entry.body.sql()).map_err(SendError::Body)?;
     if entry.tag == "define" {
@@ -422,7 +440,14 @@ pub(crate) async fn apply_past_the_gate(
     if let Some(sent) = sent {
         sent.store(true, std::sync::atomic::Ordering::Release);
     }
-    match query.await {
+    let response = match timeout {
+        Some(limit) => match tokio::time::timeout(limit, query).await {
+            Ok(res) => res,
+            Err(_) => return Err(SendError::Transport(anyhow::anyhow!("timed out"))),
+        },
+        None => query.await,
+    };
+    match response {
         Ok(mut response) => parse_reply(&mut response),
         Err(err) => Err(SendError::from(err)),
     }
@@ -639,6 +664,73 @@ pub async fn repl_state_row(
     }
 }
 
+/// Like [`repl_state_row`], but bounds the query itself to `budget` after
+/// `conn.gate` is acquired, so waiting on the gate does not consume the claim
+/// read's 400 ms budget (H10). Returns `None` on timeout.
+pub(crate) async fn repl_state_row_bounded(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    budget: Duration,
+) -> Option<anyhow::Result<Option<(i64, i64, i64)>>> {
+    #[cfg(feature = "fault")]
+    note_db(database);
+    let sql = format!(
+        "USE NS {} DB {}; SELECT applied_lsn, applied_fence, fence FROM ONLY _repl:state;",
+        quoted(namespace),
+        quoted(database)
+    );
+    #[cfg(feature = "fault")]
+    {
+        let waited = tokio::time::timeout(budget, async {
+            while conn.block_state.load(Ordering::Relaxed) {
+                conn.block_hits.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        if waited.is_err() {
+            return None;
+        }
+    }
+    #[cfg(feature = "fault")]
+    let sql = if conn.hold_state.load(Ordering::Relaxed)
+        || conn.fail_state.swap(false, Ordering::Relaxed)
+    {
+        format!("{sql} THROW \"state-fail\";")
+    } else {
+        sql
+    };
+    let _gate = conn.gate.lock().await;
+    let response = match tokio::time::timeout(budget, conn.db.query(sql)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => return Some(Err(anyhow::Error::from(err).context("read state"))),
+        Err(_) => return None,
+    };
+    Some(match response.check() {
+        Ok(mut response) => {
+            let text = response_text(&mut response);
+            if text.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((
+                    field_i64(&text, "applied_lsn").unwrap_or(0),
+                    field_i64(&text, "applied_fence").unwrap_or(0),
+                    field_i64_word(&text, "fence").unwrap_or(0),
+                )))
+            }
+        }
+        Err(err) => {
+            let err = anyhow::Error::from(err).context("read state failed");
+            if missing_ns_or_db(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    })
+}
+
 /// A missing namespace or database is not a failed copy; it has no row yet.
 fn missing_ns_or_db(err: &anyhow::Error) -> bool {
     format!("{err:#}").contains("does not exist")
@@ -670,26 +762,32 @@ pub fn block_state_hits(conn: &Conn) -> u64 {
 
 /// Store `fence` on `_repl:state` without moving `applied_lsn`. A copy whose
 /// position changed does not match the `WHERE`, so the caller re-reads it.
-pub async fn advance_fence(
+/// Bounds the query itself to `budget` after `conn.gate` is acquired (H10).
+pub(crate) async fn advance_fence_bounded(
     conn: &Conn,
     namespace: &str,
     database: &str,
     fence: i64,
     seen: i64,
-) -> anyhow::Result<()> {
+    budget: Duration,
+) -> Option<anyhow::Result<()>> {
     let sql = format!(
         "USE NS {} DB {}; UPDATE _repl:state SET fence = {fence} WHERE applied_lsn = {seen} AND fence < {fence};",
         quoted(namespace),
         quoted(database)
     );
     let _gate = conn.gate.lock().await;
-    conn.db
-        .query(sql)
-        .await
-        .context("store fence")?
-        .check()
-        .context("store fence failed")?;
-    Ok(())
+    let response = match tokio::time::timeout(budget, conn.db.query(sql)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => return Some(Err(anyhow::Error::from(err).context("store fence"))),
+        Err(_) => return None,
+    };
+    Some(
+        response
+            .check()
+            .context("store fence failed")
+            .map(|_| ()),
+    )
 }
 
 /// `(lsn, fence)` of `_repl_log` from `from` through `to`, one range read.

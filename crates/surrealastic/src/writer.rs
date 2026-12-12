@@ -182,14 +182,16 @@ async fn read_one(
         Ok(Err(_)) => return CopyRead::Gone(node.to_string()),
         Err(_) => return CopyRead::Miss(node.to_string()),
     };
-    let read = match tokio::time::timeout(
+    let read = match crate::link::repl_state_row_bounded(
+        &conn,
+        namespace,
+        database,
         crate::layout::PROBE_DIAL,
-        crate::link::repl_state_row(&conn, namespace, database),
     )
     .await
     {
-        Ok(result) => result,
-        Err(_) => {
+        Some(result) => result,
+        None => {
             return if refused_host(cluster, node, url).await {
                 CopyRead::Gone(node.to_string())
             } else {
@@ -263,13 +265,17 @@ async fn fence_one(
             Ok(Ok(conn)) => conn,
             _ => return FenceCopy::Miss,
         };
-    let wrote = tokio::time::timeout(
+    let wrote = crate::link::advance_fence_bounded(
+        &conn,
+        namespace,
+        database,
+        writer_fence,
+        row.applied,
         crate::layout::PROBE_DIAL,
-        crate::link::advance_fence(&conn, namespace, database, writer_fence, row.applied),
     )
     .await;
     match wrote {
-        Ok(Err(err)) if missing_target(&err) => {
+        Some(Err(err)) if missing_target(&err) => {
             return FenceCopy::Confirmed(Seen {
                 row: false,
                 applied: 0,
@@ -277,16 +283,18 @@ async fn fence_one(
                 ..row
             });
         }
-        Ok(Ok(())) => {}
+        Some(Ok(())) => {}
         _ => return FenceCopy::Miss,
     }
-    let read = match tokio::time::timeout(
+    let read = match crate::link::repl_state_row_bounded(
+        &conn,
+        namespace,
+        database,
         crate::layout::PROBE_DIAL,
-        crate::link::repl_state_row(&conn, namespace, database),
     )
     .await
     {
-        Ok(Ok(read)) => read,
+        Some(Ok(read)) => read,
         _ => return FenceCopy::Miss,
     };
     let Some((applied, applied_fence, fence)) = read else {
@@ -2411,22 +2419,21 @@ impl Writer {
     }
 
     /// One `_repl:state` read. `None` when it does not return within the
-    /// probe's connect timeout: the copy is not an answer for this pass.
+    /// probe's connect timeout (counted after the gate, H10): the copy is not
+    /// an answer for this pass.
     async fn state_row(
         &self,
         conn: &crate::link::Conn,
         namespace: &str,
         database: &str,
     ) -> Option<anyhow::Result<Option<(i64, i64, i64)>>> {
-        match tokio::time::timeout(
+        crate::link::repl_state_row_bounded(
+            conn,
+            namespace,
+            database,
             crate::layout::PROBE_DIAL,
-            crate::link::repl_state_row(conn, namespace, database),
         )
         .await
-        {
-            Ok(result) => Some(result),
-            Err(_) => None,
-        }
     }
 
     /// A shard copy is only behind when every lsn it holds carries the same
@@ -2462,19 +2469,50 @@ impl Writer {
         copy: &Seen,
         tip: i64,
     ) -> anyhow::Result<BTreeMap<i64, i64>> {
-        let conn = self.cluster.conn(&copy.node, &copy.url).await?;
-        crate::link::log_fences(&conn, &set.namespace, &copy.database, 1, tip).await
+        let bound = Duration::from_secs(2);
+        let conn = tokio::time::timeout(bound, self.cluster.maint_conn(&copy.node, &copy.url))
+            .await
+            .map_err(|_| anyhow::anyhow!("fences_through dial {} timed out", copy.node))??;
+        match tokio::time::timeout(
+            bound,
+            crate::link::log_fences(&conn, &set.namespace, &copy.database, 1, tip),
+        )
+        .await
+        {
+            Ok(Ok(map)) => Ok(map),
+            Ok(Err(err)) => {
+                self.cluster.drop_maint_conn(&copy.node, &conn).await;
+                Err(err)
+            }
+            Err(_) => {
+                self.cluster.drop_maint_conn(&copy.node, &conn).await;
+                anyhow::bail!("fences_through on {} timed out", copy.node)
+            }
+        }
     }
 
     /// One state read on the reference after a failed shard fill. The
     /// reference going quiet is what abandons its tip; when it still answers,
     /// the copy being filled was the problem and the head stays (recover-5 N1).
     async fn answers(&self, set: &SetRow, row: &Seen) -> bool {
-        let Ok(conn) = self.cluster.conn(&row.node, &row.url).await else {
+        let bound = Duration::from_secs(2);
+        let Ok(Ok(conn)) =
+            tokio::time::timeout(bound, self.cluster.maint_conn(&row.node, &row.url)).await
+        else {
             return false;
         };
-        state_answer(crate::link::repl_state_row(&conn, &set.namespace, &row.database).await)
-            .is_some()
+        match tokio::time::timeout(
+            bound,
+            crate::link::repl_state_row(&conn, &set.namespace, &row.database),
+        )
+        .await
+        {
+            Ok(res) => state_answer(res).is_some(),
+            Err(_) => {
+                self.cluster.drop_maint_conn(&row.node, &conn).await;
+                false
+            }
+        }
     }
 
     pub(crate) async fn head(&self, set_id: &str) -> i64 {
@@ -3871,24 +3909,66 @@ impl Mover {
                 ),
             )
         };
-        let copy = self.cluster.conn(node, &copy_url).await.ok()?;
-        let source = self.cluster.conn(&reference.0, &reference.1).await.ok()?;
-        let (copy_at, _) = crate::link::state_of(&copy, &namespace, &copy_db)
+        let bound = Duration::from_secs(2);
+        let copy = tokio::time::timeout(bound, self.cluster.maint_conn(node, &copy_url))
             .await
+            .ok()?
             .ok()?;
-        let (source_at, _) = crate::link::state_of(&source, &namespace, &reference.2)
-            .await
-            .ok()?;
+        let source =
+            tokio::time::timeout(bound, self.cluster.maint_conn(&reference.0, &reference.1))
+                .await
+                .ok()?
+                .ok()?;
+        let (copy_at, _) =
+            match tokio::time::timeout(bound, crate::link::state_of(&copy, &namespace, &copy_db))
+                .await
+            {
+                Ok(Ok(val)) => val,
+                _ => {
+                    self.cluster.drop_maint_conn(node, &copy).await;
+                    return None;
+                }
+            };
+        let (source_at, _) = match tokio::time::timeout(
+            bound,
+            crate::link::state_of(&source, &namespace, &reference.2),
+        )
+        .await
+        {
+            Ok(Ok(val)) => val,
+            _ => {
+                self.cluster.drop_maint_conn(&reference.0, &source).await;
+                return None;
+            }
+        };
         let tip = copy_at.min(source_at);
         if tip == 0 {
             return Some(0);
         }
-        let left = crate::link::log_fences(&source, &namespace, &reference.2, 1, tip)
-            .await
-            .ok()?;
-        let right = crate::link::log_fences(&copy, &namespace, &copy_db, 1, tip)
-            .await
-            .ok()?;
+        let left = match tokio::time::timeout(
+            bound,
+            crate::link::log_fences(&source, &namespace, &reference.2, 1, tip),
+        )
+        .await
+        {
+            Ok(Ok(val)) => val,
+            _ => {
+                self.cluster.drop_maint_conn(&reference.0, &source).await;
+                return None;
+            }
+        };
+        let right = match tokio::time::timeout(
+            bound,
+            crate::link::log_fences(&copy, &namespace, &copy_db, 1, tip),
+        )
+        .await
+        {
+            Ok(Ok(val)) => val,
+            _ => {
+                self.cluster.drop_maint_conn(node, &copy).await;
+                return None;
+            }
+        };
         // No shared row (both logs trimmed past each other): `lost` gets only
         // what this copy holds above the reference's tip (review M1).
         Some(common_point(&left, &right, tip).unwrap_or(source_at))
@@ -3991,16 +4071,21 @@ impl Mover {
                     .collect::<Vec<_>>(),
             )
         };
+        let bound = Duration::from_secs(2);
         let mut reached = Vec::new();
         let mut silent = Vec::new();
         for (node, url, database) in copies {
-            let Ok(conn) = self.cluster.conn(&node, &url).await else {
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(bound, self.cluster.maint_conn(&node, &url)).await
+            else {
                 silent.push(node);
                 continue;
             };
-            let Ok((applied, applied_fence)) =
-                crate::link::state_of(&conn, &namespace, &database).await
+            let Ok(Ok((applied, applied_fence))) =
+                tokio::time::timeout(bound, crate::link::state_of(&conn, &namespace, &database))
+                    .await
             else {
+                self.cluster.drop_maint_conn(&node, &conn).await;
                 silent.push(node);
                 continue;
             };
@@ -4290,7 +4375,7 @@ impl Mover {
                 .map(|(id, copy)| (id.clone(), copy.url.clone(), copy.db()));
             (set.row.namespace.clone(), set.head, set.shard, target, source)
         };
-        let conn = self.cluster.conn(node, &target.0).await?;
+        let conn = self.cluster.maint_conn(node, &target.0).await?;
         let (applied, applied_fence) = crate::link::state_of(&conn, &namespace, &target.1)
             .await
             .context("refused copy state")?;
@@ -4322,7 +4407,7 @@ impl Mover {
             anyhow::bail!("no in-sync copy at the head to repair {node} from");
         };
         let want = applied + 1;
-        let source_conn = self.cluster.conn(&source, &source_url).await?;
+        let source_conn = self.cluster.maint_conn(&source, &source_url).await?;
         let value = crate::link::query_logged(
             &source_conn,
             &namespace,
@@ -4716,14 +4801,19 @@ impl Mover {
                     .collect::<Vec<_>>(),
             )
         };
+        let bound = Duration::from_secs(2);
         let mut reached = Vec::new();
         for (node, url, database) in copies {
-            let Ok(conn) = self.cluster.conn(&node, &url).await else {
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(bound, self.cluster.maint_conn(&node, &url)).await
+            else {
                 continue;
             };
-            let Ok((applied, applied_fence)) =
-                crate::link::state_of(&conn, &namespace, &database).await
+            let Ok(Ok((applied, applied_fence))) =
+                tokio::time::timeout(bound, crate::link::state_of(&conn, &namespace, &database))
+                    .await
             else {
+                self.cluster.drop_maint_conn(&node, &conn).await;
                 continue;
             };
             reached.push((node, applied, applied_fence));
@@ -6282,17 +6372,25 @@ impl LaneCopy {
         // Raised once the request is handed to the socket: a send that stops
         // before that wrote nothing to the copy.
         let sent = Arc::new(AtomicBool::new(false));
-        let mut apply = tokio::spawn({
+        let apply = tokio::spawn({
             let lane = self.clone();
             let entry = Arc::clone(&entry);
             let sent = Arc::clone(&sent);
             async move {
                 // The dial and the sign-in: a failure here wrote nothing.
-                let conn = match lane.cluster.conn(&lane.node_id, &lane.url).await {
-                    Ok(conn) => conn,
-                    Err(err) => return Err(unreached(err)),
+                let conn = match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    lane.cluster.conn(&lane.node_id, &lane.url),
+                )
+                .await
+                {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(err)) => return Err(unreached(err)),
+                    Err(_) => return Err(unreached("timed out")),
                 };
                 let database = lane.db();
+                // The 8 s send timeout starts after `conn.gate` is acquired,
+                // not when the job is dequeued (H10, D4).
                 crate::link::apply_past_the_gate(
                     &conn,
                     &lane.namespace,
@@ -6300,24 +6398,25 @@ impl LaneCopy {
                     &entry,
                     writer_fence,
                     Some(&sent),
+                    Some(Duration::from_secs(8)),
                 )
                 .await
             }
         });
-        let result = match tokio::time::timeout(Duration::from_secs(8), &mut apply).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(err)) => Err(SendError::Transport(anyhow::anyhow!(err))),
-            Err(_) => {
-                // The task must not commit after the lane has moved on. Past
-                // the gate the entry may have left the socket, so its outcome
-                // is unknown: the resend meets `already` or applies it. Before
-                // it nothing was written.
-                apply.abort();
+        let result = match apply.await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(err)) => {
+                if err.is_transport() && sent.load(Ordering::Acquire) {
+                    self.cluster.disconnect(&self.node_id).await;
+                }
+                Err(err)
+            }
+            Err(err) => {
                 self.cluster.disconnect(&self.node_id).await;
                 Err(if sent.load(Ordering::Acquire) {
-                    SendError::Transport(anyhow::anyhow!("timed out"))
+                    SendError::Transport(anyhow::anyhow!(err))
                 } else {
-                    unreached("timed out")
+                    unreached(err)
                 })
             }
         };
@@ -6346,7 +6445,7 @@ impl LaneCopy {
             .lock()
             .await
             .insert(job.set_id.clone(), Vec::new());
-        let conn = self.cluster.conn(&self.node_id, &self.url).await?;
+        let conn = self.cluster.maint_conn(&self.node_id, &self.url).await?;
         let target = self.db();
         let (mut applied, mut fence) =
             crate::link::state_of(&conn, &self.namespace, &target).await?;
@@ -6375,7 +6474,7 @@ impl LaneCopy {
         // would join two histories (step 13).
         if !job.rebuild && applied > 0 {
             if let Some((source_node, source_url, _, source_db)) = job.source.clone() {
-                if let Ok(source) = self.cluster.conn(&source_node, &source_url).await {
+                if let Ok(source) = self.cluster.maint_conn(&source_node, &source_url).await {
                     if let Some(common) = divergence_point(
                         &conn,
                         &target,
@@ -6415,7 +6514,7 @@ impl LaneCopy {
             None if job.shard => anyhow::bail!("no catch-up source"),
             None => anyhow::bail!("no other copy to catch up from"),
         };
-        let source = match self.cluster.conn(&source_node, &source_url).await {
+        let source = match self.cluster.maint_conn(&source_node, &source_url).await {
             Ok(conn) => conn,
             Err(err) if job.shard => {
                 let _ = err;
@@ -6644,7 +6743,7 @@ impl LaneCopy {
             .map(|copy| copy.database)
             .context("snapshot copy")?;
         let built = built_database(&job.set_database, &self.node_id, &current, job.writer_fence);
-        let conn = self.cluster.conn(&self.node_id, &self.url).await?;
+        let conn = self.cluster.maint_conn(&self.node_id, &self.url).await?;
         sweep_built(
             &conn,
             &self.namespace,
@@ -6804,7 +6903,7 @@ async fn report_lost(lane: &LaneCopy, job: &CatchUp) -> anyhow::Result<()> {
     let (Some(common), Some(owner)) = (job.common, job.owner.clone()) else {
         return Ok(());
     };
-    let conn = lane.cluster.conn(&lane.node_id, &lane.url).await?;
+    let conn = lane.cluster.maint_conn(&lane.node_id, &lane.url).await?;
     let database = lane.db();
     // No body is selected: a tag is read whatever its row's body holds, so a
     // corrupt body can neither shorten this list nor stop `lost` (review H3).
@@ -7536,24 +7635,36 @@ mod tests {
         );
     }
 
-    /// A timeout in `send` aborts the apply task: the entry may have left the
-    /// socket (the outcome is unknown and the resend meets `already`), but the
-    /// task must not commit after the lane moved on.
+    /// A timeout in `send` bounds the query after `conn.gate` is acquired
+    /// (H10, D4), dropping the query future on timeout and disconnecting the
+    /// live socket so the entry cannot commit after the lane moved on (C1).
     #[test]
     fn a_timed_out_apply_is_aborted() {
-        let source = include_str!("writer.rs");
-        let send = source
+        let link = include_str!("link.rs");
+        let apply = link
+            .split("pub(crate) async fn apply_past_the_gate(")
+            .nth(1)
+            .expect("apply_past_the_gate")
+            .split("\nfn ")
+            .next()
+            .unwrap();
+        let gate = apply.find("conn.gate.lock().await").expect("gate lock");
+        let timeout = apply
+            .find("tokio::time::timeout(limit, query)")
+            .expect("post-gate query timeout");
+        assert!(gate < timeout, "timeout must start after gate: {apply}");
+        let writer = include_str!("writer.rs");
+        let send = writer
             .split("async fn send(")
             .nth(1)
             .expect("send")
             .split("\n    async fn ")
             .next()
             .unwrap();
-        let timeout = send.find("Err(_) => {").expect("timeout arm");
-        let abort = send
-            .find("apply.abort();")
-            .expect("the apply task is aborted");
-        assert!(timeout < abort, "{send}");
+        assert!(
+            send.contains("self.cluster.disconnect(&self.node_id).await"),
+            "send must disconnect on post-send transport timeout: {send}"
+        );
     }
 
     /// scale.md "when a write does not reach ack". A miss whose send left a
