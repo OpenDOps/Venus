@@ -128,24 +128,72 @@ $$;
 
 const TRIGGERS: &str = r#"
 DROP TRIGGER IF EXISTS repl_node_notify ON repl_node;
+DROP TRIGGER IF EXISTS repl_node_notify_upd ON repl_node;
 CREATE TRIGGER repl_node_notify
-    AFTER INSERT OR UPDATE OR DELETE ON repl_node
-    FOR EACH STATEMENT EXECUTE FUNCTION repl_map_notify();
+    AFTER INSERT OR DELETE ON repl_node
+    FOR EACH ROW EXECUTE FUNCTION repl_map_notify();
+CREATE TRIGGER repl_node_notify_upd
+    AFTER UPDATE ON repl_node
+    FOR EACH ROW
+    WHEN (
+        OLD.pool IS DISTINCT FROM NEW.pool
+        OR OLD.url IS DISTINCT FROM NEW.url
+        OR OLD.zone IS DISTINCT FROM NEW.zone
+        OR OLD.weight IS DISTINCT FROM NEW.weight
+        OR OLD.state IS DISTINCT FROM NEW.state
+    )
+    EXECUTE FUNCTION repl_map_notify();
 
 DROP TRIGGER IF EXISTS repl_set_notify ON repl_set;
+DROP TRIGGER IF EXISTS repl_set_notify_upd ON repl_set;
 CREATE TRIGGER repl_set_notify
-    AFTER INSERT OR UPDATE OR DELETE ON repl_set
-    FOR EACH STATEMENT EXECUTE FUNCTION repl_map_notify();
+    AFTER INSERT OR DELETE ON repl_set
+    FOR EACH ROW EXECUTE FUNCTION repl_map_notify();
+CREATE TRIGGER repl_set_notify_upd
+    AFTER UPDATE ON repl_set
+    FOR EACH ROW
+    WHEN (
+        OLD.pool IS DISTINCT FROM NEW.pool
+        OR OLD.namespace IS DISTINCT FROM NEW.namespace
+        OR OLD.database IS DISTINCT FROM NEW.database
+        OR OLD.copies IS DISTINCT FROM NEW.copies
+        OR OLD.ack IS DISTINCT FROM NEW.ack
+        OR OLD.lease IS DISTINCT FROM NEW.lease
+    )
+    EXECUTE FUNCTION repl_map_notify();
 
 DROP TRIGGER IF EXISTS repl_copy_notify ON repl_copy;
+DROP TRIGGER IF EXISTS repl_copy_notify_upd ON repl_copy;
 CREATE TRIGGER repl_copy_notify
-    AFTER INSERT OR UPDATE OR DELETE ON repl_copy
-    FOR EACH STATEMENT EXECUTE FUNCTION repl_map_notify();
+    AFTER INSERT OR DELETE ON repl_copy
+    FOR EACH ROW EXECUTE FUNCTION repl_map_notify();
+CREATE TRIGGER repl_copy_notify_upd
+    AFTER UPDATE ON repl_copy
+    FOR EACH ROW
+    WHEN (
+        OLD.state IS DISTINCT FROM NEW.state
+        OR OLD.database IS DISTINCT FROM NEW.database
+        OR OLD.reason IS DISTINCT FROM NEW.reason
+    )
+    EXECUTE FUNCTION repl_map_notify();
 
 DROP TRIGGER IF EXISTS layout_db_notify ON layout_db;
+DROP TRIGGER IF EXISTS layout_db_notify_upd ON layout_db;
 CREATE TRIGGER layout_db_notify
-    AFTER INSERT OR UPDATE OR DELETE ON layout_db
-    FOR EACH STATEMENT EXECUTE FUNCTION repl_map_notify();
+    AFTER INSERT OR DELETE ON layout_db
+    FOR EACH ROW EXECUTE FUNCTION repl_map_notify();
+CREATE TRIGGER layout_db_notify_upd
+    AFTER UPDATE ON layout_db
+    FOR EACH ROW
+    WHEN (
+        OLD.commit_set IS DISTINCT FROM NEW.commit_set
+        OR OLD.epoch IS DISTINCT FROM NEW.epoch
+        OR OLD.shard_count IS DISTINCT FROM NEW.shard_count
+        OR OLD.shard_count_next IS DISTINCT FROM NEW.shard_count_next
+        OR OLD.replica_count IS DISTINCT FROM NEW.replica_count
+        OR OLD.shard_ack IS DISTINCT FROM NEW.shard_ack
+    )
+    EXECUTE FUNCTION repl_map_notify();
 "#;
 
 /// Create the layer tables. Idempotent. Does not touch Venus `search_*` tables.
@@ -645,6 +693,7 @@ pub async fn set_node_state(
 
 /// Store a copy's position from the position sweep, only while `holder` still
 /// holds the set's lease at `fence`. `false` when nothing changed.
+#[allow(dead_code)]
 pub async fn set_copy_position(
     pool: &PgPool,
     set_id: &str,
@@ -672,6 +721,46 @@ pub async fn set_copy_position(
     .rows_affected();
     tx.commit().await.context("set copy position commit")?;
     Ok(changed > 0)
+}
+
+/// Store multiple copies' positions for one set in a single batched UPDATE,
+/// only while `holder` still holds the set's lease at `fence`.
+/// Returns the number of rows updated.
+pub async fn set_copy_positions(
+    pool: &PgPool,
+    set_id: &str,
+    updates: &[(String, i64)],
+    lease: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<usize> {
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await.context("set copy positions begin")?;
+    if !lock_lease(&mut tx, lease, holder, fence).await? {
+        tx.rollback().await.ok();
+        return Ok(0);
+    }
+    let node_ids: Vec<&str> = updates.iter().map(|(n, _)| n.as_str()).collect();
+    let applied: Vec<i64> = updates.iter().map(|(_, a)| *a).collect();
+    let changed = sqlx::query(
+        "UPDATE repl_copy c
+            SET applied_lsn = u.applied_lsn
+           FROM unnest($2::text[], $3::bigint[]) AS u(node_id, applied_lsn)
+          WHERE c.set_id = $1
+            AND c.node_id = u.node_id
+            AND c.applied_lsn <> u.applied_lsn",
+    )
+    .bind(set_id)
+    .bind(&node_ids)
+    .bind(&applied)
+    .execute(&mut *tx)
+    .await
+    .context("set copy positions")?
+    .rows_affected();
+    tx.commit().await.context("set copy positions commit")?;
+    Ok(changed as usize)
 }
 
 /// Worst health over every set of `pool_name` (`graph` or `search`), in one
@@ -1037,6 +1126,22 @@ pub async fn copy_fingerprint(pool: &PgPool, set_id: &str) -> anyhow::Result<Vec
         .into_iter()
         .map(|(n, s, l, x)| format!("{n}:{s}:{l}:{x}"))
         .collect())
+}
+
+/// Compact fingerprint of the routing map (`repl_set`, `repl_copy`, `repl_node`,
+/// `layout_db`) excluding `applied_lsn` and `state_at`, so `Router::refresh`
+/// can skip a full 3-query map reload when nothing routing-relevant changed.
+pub async fn map_fingerprint(pool: &PgPool) -> anyhow::Result<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT
+            COALESCE((SELECT string_agg(set_id || ':' || copies || ':' || ack || ':' || database, ',' ORDER BY set_id) FROM repl_set), '') || '|' ||
+            COALESCE((SELECT string_agg(set_id || ':' || node_id || ':' || state || ':' || COALESCE(database, '') || ':' || COALESCE(reason, ''), ',' ORDER BY set_id, node_id) FROM repl_copy), '') || '|' ||
+            COALESCE((SELECT string_agg(node_id || ':' || url || ':' || state, ',' ORDER BY node_id) FROM repl_node), '') || '|' ||
+            COALESCE((SELECT string_agg(db_id || ':' || epoch || ':' || shard_count || ':' || COALESCE(shard_count_next::text, '') || ':' || replica_count || ':' || shard_ack, ',' ORDER BY db_id) FROM layout_db), '')",
+    )
+    .fetch_one(pool)
+    .await
+    .context("map fingerprint")
 }
 
 #[derive(Debug, Clone)]
