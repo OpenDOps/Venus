@@ -102,18 +102,6 @@ CREATE TABLE IF NOT EXISTS layout_db (
 -- A claim asks whether a set is a commit set by this column.
 CREATE INDEX IF NOT EXISTS layout_db_commit_set ON layout_db (commit_set);
 
-ALTER TABLE repl_node DROP CONSTRAINT IF EXISTS repl_node_weight_check;
-ALTER TABLE repl_node ADD CONSTRAINT repl_node_weight_check
-    CHECK (weight >= 0);
-
-ALTER TABLE repl_set DROP CONSTRAINT IF EXISTS repl_set_copies_ack_check;
-ALTER TABLE repl_set ADD CONSTRAINT repl_set_copies_ack_check
-    CHECK (copies >= 1 AND ack >= 1 AND ack <= copies);
-
-ALTER TABLE layout_db DROP CONSTRAINT IF EXISTS layout_db_shard_count_check;
-ALTER TABLE layout_db ADD CONSTRAINT layout_db_shard_count_check
-    CHECK (shard_count >= 1 AND (shard_count_next IS NULL OR shard_count_next >= 1));
-
 "#;
 
 const FUNCTION: &str = r#"
@@ -694,28 +682,8 @@ pub struct SetRow {
     pub lease: String,
 }
 
-pub(crate) fn validate_set(row: &SetRow) -> anyhow::Result<()> {
-    if row.copies < 1 {
-        anyhow::bail!(
-            "set {} has invalid copies {} (must be >= 1)",
-            row.set_id,
-            row.copies
-        );
-    }
-    if row.ack < 1 || row.ack > row.copies.max(1) {
-        anyhow::bail!(
-            "set {} has invalid ack {} for copies {} (must be in 1..={})",
-            row.set_id,
-            row.ack,
-            row.copies,
-            row.copies.max(1)
-        );
-    }
-    Ok(())
-}
-
 pub async fn load_set(pool: &PgPool, set_id: &str) -> anyhow::Result<SetRow> {
-    let row = sqlx::query_as::<_, (String, String, String, String, i32, i32, String)>(
+    sqlx::query_as::<_, (String, String, String, String, i32, i32, String)>(
         "SELECT set_id, pool, namespace, database, copies, ack, lease
          FROM repl_set WHERE set_id = $1",
     )
@@ -734,9 +702,7 @@ pub async fn load_set(pool: &PgPool, set_id: &str) -> anyhow::Result<SetRow> {
             lease,
         },
     )
-    .context("unknown set")?;
-    validate_set(&row)?;
-    Ok(row)
+    .context("unknown set")
 }
 
 #[derive(Debug, Clone)]
@@ -1027,28 +993,7 @@ pub struct LayoutRow {
     pub shard_ack: i32,
 }
 
-pub(crate) fn validate_layout(row: &LayoutRow) -> anyhow::Result<()> {
-    if row.shard_count < 1 {
-        anyhow::bail!(
-            "layout {} has invalid shard_count {} (must be >= 1)",
-            row.db_id,
-            row.shard_count
-        );
-    }
-    if let Some(next) = row.shard_count_next {
-        if next < 1 {
-            anyhow::bail!(
-                "layout {} has invalid shard_count_next {} (must be >= 1)",
-                row.db_id,
-                next
-            );
-        }
-    }
-    Ok(())
-}
-
 pub async fn upsert_layout(pool: &PgPool, row: &LayoutRow) -> anyhow::Result<()> {
-    validate_layout(row)?;
     sqlx::query(
         "INSERT INTO layout_db
             (db_id, commit_set, epoch, shard_count, shard_count_next, replica_count, shard_ack)
@@ -1123,7 +1068,7 @@ pub async fn drop_copy_row(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow
 }
 
 pub async fn load_layout(pool: &PgPool, db_id: &str) -> anyhow::Result<LayoutRow> {
-    let row = sqlx::query_as::<_, (String, String, i32, i32, Option<i32>, i32, i32)>(
+    sqlx::query_as::<_, (String, String, i32, i32, Option<i32>, i32, i32)>(
         "SELECT db_id, commit_set, epoch, shard_count, shard_count_next, replica_count, shard_ack
          FROM layout_db WHERE db_id = $1",
     )
@@ -1144,9 +1089,7 @@ pub async fn load_layout(pool: &PgPool, db_id: &str) -> anyhow::Result<LayoutRow
             }
         },
     )
-    .context("unknown layout")?;
-    validate_layout(&row)?;
-    Ok(row)
+    .context("unknown layout")
 }
 
 pub fn health_of(set: &SetRow, copies: &[CopyRow]) -> Health {
@@ -1159,7 +1102,7 @@ pub fn health_of(set: &SetRow, copies: &[CopyRow]) -> Health {
 
 #[cfg(test)]
 mod health_tests {
-    use super::{validate_layout, validate_set, worst_health, LayoutRow, SetRow};
+    use super::worst_health;
     use crate::place::Health;
 
     #[test]
@@ -1169,66 +1112,5 @@ mod health_tests {
         assert_eq!(worst_health([Health::Green, Health::Yellow]), Health::Yellow);
         assert_eq!(worst_health([Health::Red, Health::Yellow, Health::Green]), Health::Red);
         assert_eq!(worst_health([Health::Yellow, Health::Red]), Health::Red);
-    }
-
-    #[test]
-    fn validate_set_rejects_degenerate_rows() {
-        let base = SetRow {
-            set_id: "s1".into(),
-            pool: "graph".into(),
-            namespace: "ns".into(),
-            database: "db".into(),
-            copies: 3,
-            ack: 2,
-            lease: "l1".into(),
-        };
-        assert!(validate_set(&base).is_ok());
-
-        let mut bad = base.clone();
-        bad.ack = 0;
-        let err = validate_set(&bad).unwrap_err().to_string();
-        assert!(err.contains("s1") && err.contains("ack 0"), "{err}");
-
-        bad.ack = -1;
-        assert!(validate_set(&bad).is_err());
-
-        bad.ack = 4;
-        let err = validate_set(&bad).unwrap_err().to_string();
-        assert!(err.contains("s1") && err.contains("ack 4"), "{err}");
-
-        bad.copies = 0;
-        bad.ack = 1;
-        let err = validate_set(&bad).unwrap_err().to_string();
-        assert!(err.contains("s1") && err.contains("copies 0"), "{err}");
-    }
-
-    #[test]
-    fn validate_layout_rejects_degenerate_rows() {
-        let base = LayoutRow {
-            db_id: "d1".into(),
-            commit_set: "c1".into(),
-            epoch: 1,
-            shard_count: 2,
-            shard_count_next: Some(4),
-            replica_count: 1,
-            shard_ack: 1,
-        };
-        assert!(validate_layout(&base).is_ok());
-
-        let mut bad = base.clone();
-        bad.shard_count = 0;
-        let err = validate_layout(&bad).unwrap_err().to_string();
-        assert!(err.contains("d1") && err.contains("shard_count 0"), "{err}");
-
-        bad.shard_count = -1;
-        assert!(validate_layout(&bad).is_err());
-
-        bad.shard_count = 2;
-        bad.shard_count_next = Some(0);
-        let err = validate_layout(&bad).unwrap_err().to_string();
-        assert!(
-            err.contains("d1") && err.contains("shard_count_next 0"),
-            "{err}"
-        );
     }
 }

@@ -54,12 +54,6 @@ fn node_live(state: &str) -> bool {
     matches!(state, "up" | "suspect" | "draining")
 }
 
-/// Clamp `ack` into `1..=copies.max(1)` so a degenerate row can never ack with
-/// zero copies committed or wait for more copies than exist.
-fn effective_ack(ack: i32, copies: i32) -> i32 {
-    ack.clamp(1, copies.max(1))
-}
-
 /// Copies that must answer before a new writer chooses a reference.
 /// `ack` 1 reads every copy (a live write may have committed on only one).
 /// `ack` > 1 reads `copies − ack + 1`, so the read overlaps any acked entry.
@@ -2656,10 +2650,6 @@ impl Writer {
     /// calls this each pass: a graph set raised from 1 copy to 3 must ack on 2
     /// from the next write, not keep the `ack` it had at claim (step 13).
     pub(crate) async fn refresh_policy(&self, row: &SetRow) {
-        if let Err(err) = store::validate_set(row) {
-            eprintln!("surrealastic: ignoring invalid policy update: {err:#}");
-            return;
-        }
         let mut sets = self.sets.lock().await;
         if let Some(set) = sets.get_mut(&row.set_id) {
             if set.row.copies != row.copies || set.row.ack != row.ack {
@@ -3208,7 +3198,7 @@ impl Writer {
                 anyhow::bail!("set lease does not match this writer");
             }
             let mut entry = pending.take().expect("issued once");
-            let ack = effective_ack(set.row.ack, set.row.copies);
+            let ack = set.row.ack;
             let lsn = set.head + 1;
             let prev = set.head;
             let prev_fence = set.head_fence;
@@ -7557,14 +7547,5 @@ mod tests {
             .expect("the gate returns at once for the occupied body");
         let waits = write.find("wait.await;").expect("the gate waits");
         assert!(gate < waits);
-    }
-
-    #[test]
-    fn effective_ack_clamps_degenerate_values() {
-        assert_eq!(effective_ack(0, 1), 1);
-        assert_eq!(effective_ack(-5, 3), 1);
-        assert_eq!(effective_ack(5, 3), 3);
-        assert_eq!(effective_ack(0, 0), 1);
-        assert_eq!(effective_ack(2, 3), 2);
     }
 }

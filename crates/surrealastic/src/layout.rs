@@ -147,27 +147,20 @@ impl Drop for Layout {
 }
 
 /// `key % shard_count`, using a non-negative remainder.
-pub fn shard_for(key: i64, shard_count: i32) -> anyhow::Result<i32> {
-    if shard_count < 1 {
-        anyhow::bail!("invalid shard_count {shard_count} (must be >= 1)");
-    }
-    Ok(key.rem_euclid(shard_count as i64) as i32)
+pub fn shard_for(key: i64, shard_count: i32) -> i32 {
+    key.rem_euclid(shard_count as i64) as i32
 }
 
 /// Current shard, and the next layout's shard when that modulus differs.
-pub fn shards_for(
-    key: i64,
-    shard_count: i32,
-    shard_count_next: Option<i32>,
-) -> anyhow::Result<Vec<i32>> {
-    let mut out = vec![shard_for(key, shard_count)?];
+pub fn shards_for(key: i64, shard_count: i32, shard_count_next: Option<i32>) -> Vec<i32> {
+    let mut out = vec![shard_for(key, shard_count)];
     if let Some(next) = shard_count_next {
-        let extra = shard_for(key, next)?;
+        let extra = shard_for(key, next);
         if extra != out[0] {
             out.push(extra);
         }
     }
-    Ok(out)
+    out
 }
 
 pub fn shard_set_id(db_id: &str, epoch: i32, shard: i32) -> String {
@@ -899,13 +892,7 @@ impl Inner {
 
     async fn fan_out(self: &Arc<Self>, commit: i64, fence: i64, items: &[Item]) {
         let db = self.db.lock().await.clone();
-        let grouped = match group_items(items, db.shard_count, db.shard_count_next) {
-            Ok(grouped) => grouped,
-            Err(err) => {
-                eprintln!("surrealastic: fan_out {}: {err:#}", db.db_id);
-                return;
-            }
-        };
+        let grouped = group_items(items, db.shard_count, db.shard_count_next);
         let mut jobs = Vec::new();
         for shard in 0..span(&db) {
             let set_id = shard_set_id(&db.db_id, db.epoch, shard);
@@ -1975,6 +1962,7 @@ impl Inner {
         mut source: CommitSource,
         shard: i32,
     ) -> anyhow::Result<Fill> {
+        let mine = |key: i64| shards_for(key, db.shard_count, db.shard_count_next).contains(&shard);
         let (l0, l0_fence) = (source.applied, source.fence);
         let head = self.writer.head(&db.commit_set).await;
         // The tail comes from the same copy as `L0` and the items (H5).
@@ -1983,12 +1971,10 @@ impl Inner {
         if head > l0 {
             let later = read_commits(&self.cluster, &source, log_tail_start(l0), head).await?;
             for (commit_lsn, (fence, committed)) in later {
-                let mut group = Vec::new();
-                for item in committed {
-                    if shards_for(item.key, db.shard_count, db.shard_count_next)?.contains(&shard) {
-                        group.push(item);
-                    }
-                }
+                let group: Vec<Item> = committed
+                    .into_iter()
+                    .filter(|item| mine(item.key))
+                    .collect();
                 tail.push(shard_body(&group, commit_lsn, fence, true)?);
             }
         }
@@ -2071,12 +2057,11 @@ impl Inner {
             let bytes = self.cluster.config().entry_bytes;
             let mut pages = ItemPages::open(&self.cluster, &fill.source).await?;
             while let Some(page) = pages.next().await? {
-                let mut items = Vec::new();
-                for row in page {
-                    if fill.holds(row.key)? {
-                        items.push(row.into_item());
-                    }
-                }
+                let items: Vec<Item> = page
+                    .into_iter()
+                    .filter(|row| fill.holds(row.key))
+                    .map(StoredItem::into_item)
+                    .collect();
                 #[cfg(feature = "fault")]
                 self.cluster.note_refill_page(items.len());
                 for pack in pack_items(&items, docs, bytes) {
@@ -2272,12 +2257,12 @@ impl Inner {
         let set = store::load_set(self.cluster.pool(), set_id).await?;
         let copies = self.cluster.copies(set_id).await?;
         for (commit_lsn, (commit_fence, items)) in commits {
-            let mut mine = Vec::new();
-            for item in items {
-                if shards_for(item.key, db.shard_count, db.shard_count_next)?.contains(&shard) {
-                    mine.push(item);
-                }
-            }
+            let mine: Vec<Item> = items
+                .into_iter()
+                .filter(|item| {
+                    shards_for(item.key, db.shard_count, db.shard_count_next).contains(&shard)
+                })
+                .collect();
             // Straight onto the copies that answer. This runs from a catch-up
             // lane, so it cannot queue a guarded write back onto that lane,
             // and it does not invent a `_repl_log` row or move `applied_lsn`.
@@ -2396,8 +2381,8 @@ impl Fill {
     }
 
     /// The item with this key lands on the shard being filled.
-    fn holds(&self, key: i64) -> anyhow::Result<bool> {
-        Ok(shards_for(key, self.shard_count, self.shard_count_next)?.contains(&self.shard))
+    fn holds(&self, key: i64) -> bool {
+        shards_for(key, self.shard_count, self.shard_count_next).contains(&self.shard)
     }
 }
 
@@ -2435,18 +2420,14 @@ impl StoredItem {
     }
 }
 
-fn group_items(
-    items: &[Item],
-    count: i32,
-    next: Option<i32>,
-) -> anyhow::Result<BTreeMap<i32, Vec<Item>>> {
+fn group_items(items: &[Item], count: i32, next: Option<i32>) -> BTreeMap<i32, Vec<Item>> {
     let mut map: BTreeMap<i32, Vec<Item>> = BTreeMap::new();
     for item in items {
-        for shard in shards_for(item.key, count, next)? {
+        for shard in shards_for(item.key, count, next) {
             map.entry(shard).or_default().push(item.clone());
         }
     }
-    Ok(map)
+    map
 }
 
 fn push_manifest(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
@@ -2849,12 +2830,12 @@ async fn rebuild_queue(inner: &Inner) -> anyhow::Result<()> {
         let commits = read_commits(&inner.cluster, &source, cursor + 1, head).await?;
         let mut queue = inner.queue.lock().await;
         for (commit_lsn, (fence, items)) in commits {
-            let mut mine = Vec::new();
-            for item in items {
-                if shards_for(item.key, db.shard_count, db.shard_count_next)?.contains(&shard) {
-                    mine.push(item);
-                }
-            }
+            let mine: Vec<Item> = items
+                .into_iter()
+                .filter(|item| {
+                    shards_for(item.key, db.shard_count, db.shard_count_next).contains(&shard)
+                })
+                .collect();
             queue.entry(shard).or_default().push(Pending {
                 commit: commit_lsn,
                 fence,
