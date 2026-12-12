@@ -221,6 +221,39 @@ pub struct Served {
     pub layouts: Vec<Option<Layout>>,
     pub router: Router,
     pub monitor: Monitor,
+    cluster: Cluster,
+    jobs: sqlx::PgPool,
+    workspaces: Vec<String>,
+    holder: String,
+    last_attempt: Vec<Option<std::time::Instant>>,
+}
+
+impl Served {
+    /// Drop any layout whose writer stopped and attempt to re-claim unheld
+    /// workspaces, at most once per `renew` interval per workspace (D10, C3).
+    pub async fn reconcile_layouts(&mut self) {
+        let backoff = self.cluster.config().renew;
+        for (i, slot) in self.layouts.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(Layout::is_stopped) {
+                *slot = None;
+                self.last_attempt[i] = Some(std::time::Instant::now());
+            }
+            if slot.is_some() {
+                continue;
+            }
+            if self.last_attempt[i].is_some_and(|at| at.elapsed() < backoff) {
+                continue;
+            }
+            self.last_attempt[i] = Some(std::time::Instant::now());
+            let ws = &self.workspaces[i];
+            let owner = Arc::new(GraphOwner::with_jobs(self.jobs.clone()));
+            match open_writer_with(&self.cluster, ws, &self.holder, owner).await {
+                Ok(Some(layout)) => *slot = Some(layout),
+                Ok(None) => {}
+                Err(err) => eprintln!("venus-graph serve: reclaim {ws}: {err:#}"),
+            }
+        }
+    }
 }
 
 /// Migrate, then hold the layout for each workspace. A workspace with no row
@@ -253,18 +286,30 @@ pub async fn serve(
     // The table the claim loop reads, once here: not on every claim (review M6).
     crate::jobs::ensure_graph_jobs(&jobs).await?;
     let mut held = Vec::new();
+    let mut last_attempt = Vec::with_capacity(workspaces.len());
     for ws in workspaces {
         let owner = Arc::new(GraphOwner::with_jobs(jobs.clone()));
-        held.push(open_writer_with(&cluster, ws, holder, owner).await?);
+        let layout = open_writer_with(&cluster, ws, holder, owner).await?;
+        last_attempt.push(if layout.is_none() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        });
+        held.push(layout);
     }
     let monitor = Monitor::start(cluster.clone(), holder)
         .await
         .context("monitor")?;
-    let router = Router::start(cluster).await.context("search router")?;
+    let router = Router::start(cluster.clone()).await.context("search router")?;
     Ok(Served {
         layouts: held,
         router,
         monitor,
+        cluster,
+        jobs,
+        workspaces: workspaces.to_vec(),
+        holder: holder.to_string(),
+        last_attempt,
     })
 }
 

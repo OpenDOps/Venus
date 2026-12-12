@@ -723,7 +723,7 @@ impl Cluster {
             "refused_again" => store::FailReason::RefusedAgain,
             other => anyhow::bail!("unknown fail reason {other}"),
         };
-        store::fail_copy(self.pool(), set_id, node_id, reason).await?;
+        store::fail_copy_unfenced(self.pool(), set_id, node_id, reason).await?;
         Ok(())
     }
 

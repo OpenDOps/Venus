@@ -26,10 +26,7 @@ async fn main() -> anyhow::Result<()> {
         env::var("VENUS_GRAPH_HOLDER").ok().as_deref(),
         env::var("HOSTNAME").ok().as_deref(),
     );
-    let served = venus_graph::serve(&database_url, &list, &holder, Config::from_env()).await?;
-    let held = served.layouts;
-    let _router = served.router;
-    let _monitor = served.monitor;
+    let mut served = venus_graph::serve(&database_url, &list, &holder, Config::from_env()).await?;
     // A process that holds no writer lease still routes reads and can take
     // the monitor lease over (step 11), so it keeps running.
     let pool = sqlx::PgPool::connect(&database_url)
@@ -39,7 +36,8 @@ async fn main() -> anyhow::Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
-                for (ws, layout) in list.iter().zip(held.iter()) {
+                served.reconcile_layouts().await;
+                for (ws, layout) in list.iter().zip(served.layouts.iter()) {
                     if layout.is_none() {
                         continue;
                     }

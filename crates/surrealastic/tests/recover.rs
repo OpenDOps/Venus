@@ -5515,3 +5515,30 @@ async fn stopped_copy_during_inflight_write_is_lagging_not_hole() {
     assert_ne!(tag_b, "hole", "B must not have a hole at lsn 4");
     drop_set(&cluster, &database).await;
 }
+
+/// C3 / E14: after the lease moves to a new writer, `force_lagging` from the
+/// old writer leaves `repl_copy.state` at `in_sync`.
+#[tokio::test]
+async fn fenced_writer_force_lagging_leaves_copy_in_sync() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let old = cluster.claim(&set_id, "old").await.unwrap().unwrap();
+    write_n(&old, &set_id, 1, 1).await;
+    old.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    let next = cluster.claim(&set_id, "next").await.unwrap().unwrap();
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    let _ = old.force_lagging(&set_id, B.0).await;
+    assert_eq!(
+        state(&cluster, &set_id, B.0).await,
+        "in_sync",
+        "old writer overwrote in_sync with lagging after lease moved"
+    );
+    drop(old);
+    drop(next);
+    drop_set(&cluster, &database).await;
+}

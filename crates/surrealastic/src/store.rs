@@ -467,8 +467,44 @@ pub async fn drained_nodes(pool: &PgPool) -> anyhow::Result<Vec<String>> {
     .context("drained nodes")
 }
 
-/// Add a `joining` copy row. Nothing when the copy already has a row.
-pub async fn add_joining_copy(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Result<bool> {
+/// Lock `repl_lease` for share while `holder` still holds `lease` at `fence`
+/// and the lease has not expired. A concurrent `claim_lease` either waits for
+/// this transaction or commits first so this check returns `false`.
+async fn lock_lease(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    lease: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<bool> {
+    let held = sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM repl_lease AS l
+          WHERE l.name = $1 AND l.holder = $2 AND l.fence = $3 AND l.lease_until > now()
+         FOR SHARE OF l",
+    )
+    .bind(lease)
+    .bind(holder)
+    .bind(fence)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("lock lease")?;
+    Ok(held.is_some())
+}
+
+/// Add a `joining` copy row while `holder` holds `lease` at `fence`.
+/// Nothing when the lease moved or the copy already has a row.
+pub async fn add_joining_copy(
+    pool: &PgPool,
+    set_id: &str,
+    node_id: &str,
+    lease: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await.context("add joining copy begin")?;
+    if !lock_lease(&mut tx, lease, holder, fence).await? {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
     let inserted = sqlx::query(
         "INSERT INTO repl_copy (set_id, node_id, state, applied_lsn)
          VALUES ($1, $2, 'joining', 0)
@@ -476,15 +512,28 @@ pub async fn add_joining_copy(pool: &PgPool, set_id: &str, node_id: &str) -> any
     )
     .bind(set_id)
     .bind(node_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("add joining copy")?
     .rows_affected();
+    tx.commit().await.context("add joining copy commit")?;
     Ok(inserted > 0)
 }
 
-/// Remove one copy row, never the set's last one.
-pub async fn remove_copy_row(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Result<bool> {
+/// Remove one copy row while `holder` holds `lease` at `fence`, never the set's last one.
+pub async fn remove_copy_row(
+    pool: &PgPool,
+    set_id: &str,
+    node_id: &str,
+    lease: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await.context("remove copy row begin")?;
+    if !lock_lease(&mut tx, lease, holder, fence).await? {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
     let removed = sqlx::query(
         "DELETE FROM repl_copy
           WHERE set_id = $1 AND node_id = $2
@@ -492,10 +541,11 @@ pub async fn remove_copy_row(pool: &PgPool, set_id: &str, node_id: &str) -> anyh
     )
     .bind(set_id)
     .bind(node_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("remove copy row")?
     .rows_affected();
+    tx.commit().await.context("remove copy row commit")?;
     Ok(removed > 0)
 }
 
@@ -570,22 +620,23 @@ pub async fn set_copy_position(
     holder: &str,
     fence: i64,
 ) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await.context("set copy position begin")?;
+    if !lock_lease(&mut tx, lease, holder, fence).await? {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
     let changed = sqlx::query(
         "UPDATE repl_copy SET applied_lsn = $3
-          WHERE set_id = $1 AND node_id = $2 AND applied_lsn <> $3
-            AND EXISTS (SELECT 1 FROM repl_lease
-                         WHERE name = $4 AND holder = $5 AND fence = $6)",
+          WHERE set_id = $1 AND node_id = $2 AND applied_lsn <> $3",
     )
     .bind(set_id)
     .bind(node_id)
     .bind(applied)
-    .bind(lease)
-    .bind(holder)
-    .bind(fence)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("set copy position")?
     .rows_affected();
+    tx.commit().await.context("set copy position commit")?;
     Ok(changed > 0)
 }
 
@@ -726,15 +777,47 @@ impl FailReason {
     }
 }
 
-/// `failed`, with the reason. Writes only when the state or the reason changes.
+/// `failed`, with the reason, only while `holder` holds `lease` at `fence`.
+/// Writes only when the state or the reason changes.
 pub async fn fail_copy(
     pool: &PgPool,
     set_id: &str,
     node_id: &str,
     reason: FailReason,
+    lease: &str,
+    holder: &str,
+    fence: i64,
 ) -> anyhow::Result<bool> {
     #[cfg(feature = "fault")]
     COPY_STATE_WRITES.fetch_add(1, Ordering::Relaxed);
+    let mut tx = pool.begin().await.context("fail copy begin")?;
+    if !lock_lease(&mut tx, lease, holder, fence).await? {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
+    let changed = sqlx::query(
+        "UPDATE repl_copy SET state = 'failed', reason = $3
+          WHERE set_id = $1 AND node_id = $2
+            AND (state <> 'failed' OR reason IS DISTINCT FROM $3)",
+    )
+    .bind(set_id)
+    .bind(node_id)
+    .bind(reason.as_str())
+    .execute(&mut *tx)
+    .await
+    .context("fail copy")?
+    .rows_affected();
+    tx.commit().await.context("fail copy commit")?;
+    Ok(changed > 0)
+}
+
+#[cfg(feature = "fault")]
+pub async fn fail_copy_unfenced(
+    pool: &PgPool,
+    set_id: &str,
+    node_id: &str,
+    reason: FailReason,
+) -> anyhow::Result<bool> {
     let changed = sqlx::query(
         "UPDATE repl_copy SET state = 'failed', reason = $3
           WHERE set_id = $1 AND node_id = $2
@@ -745,21 +828,29 @@ pub async fn fail_copy(
     .bind(reason.as_str())
     .execute(pool)
     .await
-    .context("fail copy")?
+    .context("fail copy unfenced")?
     .rows_affected();
     Ok(changed > 0)
 }
 
-/// Writes `repl_copy` only when `state` changes. Positions stay on the copy.
-/// A copy that leaves `failed` loses its reason.
+/// Writes `repl_copy` only when `state` changes and `holder` holds `lease` at
+/// `fence`. Positions stay on the copy. A copy that leaves `failed` loses its reason.
 pub async fn set_copy_state(
     pool: &PgPool,
     set_id: &str,
     node_id: &str,
     state: &str,
+    lease: &str,
+    holder: &str,
+    fence: i64,
 ) -> anyhow::Result<bool> {
     #[cfg(feature = "fault")]
     COPY_STATE_WRITES.fetch_add(1, Ordering::Relaxed);
+    let mut tx = pool.begin().await.context("set copy state begin")?;
+    if !lock_lease(&mut tx, lease, holder, fence).await? {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
     let changed = sqlx::query(
         "UPDATE repl_copy SET state = $3, reason = NULL
           WHERE set_id = $1 AND node_id = $2 AND state <> $3",
@@ -767,10 +858,11 @@ pub async fn set_copy_state(
     .bind(set_id)
     .bind(node_id)
     .bind(state)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("set copy state")?
     .rows_affected();
+    tx.commit().await.context("set copy state commit")?;
     Ok(changed > 0)
 }
 

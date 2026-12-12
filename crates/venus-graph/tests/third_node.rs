@@ -37,9 +37,12 @@ struct Env {
     docs: Mutex<Vec<String>>,
 }
 
+static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// One test: the scenarios stop and start shared containers, so they run in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn third_node_live() {
+    let _gate = GATE.lock().await;
     let env = build_env().await;
     let monitor = Monitor::start(env.cluster.clone(), "third-monitor")
         .await
@@ -854,4 +857,67 @@ extern "C" fn remove_pg() {
             .args(["rm", "-f", name.as_str()])
             .output();
     }
+}
+
+/// C3 / D10: `serve(a)` then `serve(b)` for one workspace; drop `a` and expire
+/// the lease; `b.reconcile_layouts()` claims the lease within 15 s and
+/// `project` on `b`'s layout commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_reconcile_reclaims_expired_lease_and_projects() {
+    let _gate = GATE.lock().await;
+    let world = world();
+    let ws = format!("reconcile{}", std::process::id());
+    wait_sql(&world.pg).await;
+    migrate_allocation(&world.pg).await.expect("migrate");
+    set_node_url(&world.pg, "0", "http://127.0.0.1:28730")
+        .await
+        .expect("graph url");
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let mut cfg = config();
+    cfg.renew = Duration::from_millis(500);
+    let workspaces = vec![ws.clone()];
+    let a = venus_graph::serve(&world.pg, &workspaces, "serve-a", cfg.clone())
+        .await
+        .expect("serve a");
+    assert!(a.layouts[0].is_some(), "serve-a should hold the lease");
+    let mut b = venus_graph::serve(&world.pg, &workspaces, "serve-b", cfg)
+        .await
+        .expect("serve b");
+    assert!(b.layouts[0].is_none(), "serve-b should start without the lease");
+    drop(a);
+    let pool = sqlx::PgPool::connect(&world.pg).await.expect("pool");
+    let lease = format!("writer:{ws}");
+    sqlx::query("UPDATE repl_lease SET lease_until = now() - interval '1 second' WHERE name = $1")
+        .bind(&lease)
+        .execute(&pool)
+        .await
+        .expect("expire lease");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while b.layouts[0].is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "serve-b did not reclaim lease within 15s"
+        );
+        b.reconcile_layouts().await;
+        if b.layouts[0].is_none() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    let holder: String =
+        sqlx::query_scalar("SELECT holder FROM repl_lease WHERE name = $1")
+            .bind(&lease)
+            .fetch_one(&pool)
+            .await
+            .expect("lease holder");
+    assert_eq!(holder, "serve-b");
+    let layout = b.layouts[0].as_ref().expect("b layout");
+    let lsn = project(
+        layout,
+        "reconcile-job-1",
+        &[doc("docreconcile", "reconciled heading")],
+    )
+    .await
+    .expect("project on b layout");
+    assert!(lsn > 0);
+    b.monitor.shutdown().await;
 }
