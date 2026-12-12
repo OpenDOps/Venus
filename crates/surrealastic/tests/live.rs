@@ -1038,3 +1038,60 @@ async fn thrown_link_words_do_not_eject_node() {
         .expect("node must remain eligible after statement error");
     assert!(ok.contains('1'), "expected row 1, got: {ok}");
 }
+
+/// review M5 (E3a/b/c): a type error echoing `fenced` and a body `THROW "fenced"`
+/// are body errors, never guard replies. The writer stays running and a later
+/// write succeeds.
+#[tokio::test]
+async fn body_error_with_guard_word_does_not_fence_writer() {
+    let _guard = lock();
+    wait_port(28731);
+    wait_port(28732);
+    let cluster = cluster_with(config_long()).await;
+    let (set_id, database) = scratch(&cluster, 1, 1).await;
+    let writer = cluster.claim(&set_id, "a").await.unwrap().unwrap();
+
+    // Define a schemafull table with an int field so SurrealDB echoes the bad value.
+    let schema = Body::new()
+        .define("DEFINE TABLE typed SCHEMAFULL; DEFINE FIELD level ON typed TYPE int;")
+        .unwrap();
+    writer.write(&set_id, schema, "schema").await.unwrap();
+
+    // E3a: a type error on the value `fenced` must return Err, not ApplyStatus::Fenced.
+    let copies = cluster.copies(&set_id).await.unwrap();
+    let copy = &copies[0];
+    let bad_type = Entry {
+        lsn: 2,
+        prev: 1,
+        prev_fence: writer.fence(),
+        fence: writer.fence(),
+        tag: "e3a".into(),
+        at: "2026-12-12T00:00:00Z".into(),
+        body: Body::new().upsert("typed:1", serde_json::json!({ "level": "fenced" })),
+    };
+    let res = apply(&cluster, &copy.node_id, &copy.url, "search", &database, &bad_type).await;
+    assert!(
+        res.is_err(),
+        "E3a: type error echoing `fenced` must return Err, got: {res:?}"
+    );
+
+    // E3b: writer.write(THROW "fenced") must leave the writer running (not stopped).
+    let err = writer
+        .write(
+            &set_id,
+            Body::new().statement(r#"THROW "fenced""#).unwrap(),
+            "e3b",
+        )
+        .await
+        .expect_err("body THROW must fail");
+    assert!(
+        !writer.is_stopped(),
+        "E3b: body THROW \"fenced\" must not stop the writer (err: {err:#})"
+    );
+
+    // E3c: a later valid write still succeeds (not "writer stopped").
+    writer
+        .write(&set_id, doc(2), "e3c")
+        .await
+        .expect("E3c: writer must still accept writes after body THROW");
+}
