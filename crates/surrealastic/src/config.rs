@@ -71,6 +71,9 @@ pub struct Config {
     /// PEM CA bundle for TLS (`wss://`) nodes (`REPL_TLS_CA`). Required for TLS
     /// nodes; empty is refused when dialing or probing TLS.
     pub tls_ca: String,
+    /// `REPL_MAX_DUMP_BYTES`: maximum size of an exported snapshot dump file
+    /// (review M19). Default 4 GiB.
+    pub max_dump_bytes: u64,
 }
 
 impl Config {
@@ -110,6 +113,7 @@ impl Config {
             import_user: env_string("REPL_IMPORT_USER", "_repl_import"),
             import_pass: env_string("REPL_IMPORT_PASS", ""),
             tls_ca: env_string("REPL_TLS_CA", ""),
+            max_dump_bytes: env_u64("REPL_MAX_DUMP_BYTES", 4 * 1024 * 1024 * 1024),
         }
     }
 
