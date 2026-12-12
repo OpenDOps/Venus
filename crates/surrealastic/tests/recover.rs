@@ -5718,3 +5718,88 @@ async fn planted_delete_repl_state_is_refused_by_catch_up() {
     drop(writer);
     drop_set(&cluster, &database).await;
 }
+
+/// A copy reporting a hostile fence near `i64::MAX` fails the claim without
+/// raising `repl_lease.fence`, so a later holder can still claim after expiry.
+#[tokio::test]
+async fn hostile_stored_fence_does_not_brick_lease() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let lease = format!("writer:{set_id}");
+
+    let w1 = cluster.claim(&set_id, "w1").await.unwrap().unwrap();
+    w1.write(&set_id, doc(1), "t").await.unwrap();
+    let initial_fence = w1.fence();
+    w1.stop_renew();
+    drop(w1);
+    cluster.expire_lease(&lease).await.unwrap();
+
+    cluster.set_fault(
+        &set_id,
+        B.0,
+        Some(Fault::StateFence(9_223_372_036_854_775_806)),
+    );
+    let err = cluster
+        .claim(&set_id, "w2")
+        .await
+        .err()
+        .expect("claim must fail on hostile stored fence");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(B.0) && msg.contains("9223372036854775806"),
+        "expected error naming copy and stored fence, got: {msg}"
+    );
+
+    let lease_fence = cluster.lease_fence(&lease).await.unwrap().unwrap();
+    assert!(
+        lease_fence < initial_fence + 100,
+        "repl_lease.fence jumped to {lease_fence} (initial {initial_fence})"
+    );
+
+    cluster.set_fault(&set_id, B.0, None);
+    cluster.expire_lease(&lease).await.unwrap();
+    let w3 = cluster
+        .claim(&set_id, "w3")
+        .await
+        .expect("second holder should claim after expire_lease")
+        .expect("lease should be claimable");
+    assert!(w3.fence() < i64::MAX / 2);
+    drop(w3);
+    drop_set(&cluster, &database).await;
+}
+
+/// A copy whose `applied_lsn` keeps changing on every fence re-read is treated
+/// as unseen after `REPL_DOWN_MS` so the claim returns within `REPL_DOWN_MS + 1 s`.
+#[tokio::test]
+async fn moving_applied_lsn_does_not_hold_claim_forever() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let lease = format!("writer:{set_id}");
+
+    let w1 = cluster.claim(&set_id, "w1").await.unwrap().unwrap();
+    w1.write(&set_id, doc(1), "t").await.unwrap();
+    w1.stop_renew();
+    drop(w1);
+    cluster.expire_lease(&lease).await.unwrap();
+
+    cluster.set_fault(&set_id, B.0, Some(Fault::StateMovingLsn));
+    let bound = cluster.config().down + Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let w2 = tokio::time::timeout(bound, cluster.claim(&set_id, "w2"))
+        .await
+        .expect("claim must return within REPL_DOWN_MS + 1s")
+        .expect("claim must succeed with remaining copy")
+        .expect("lease should be claimed");
+    assert!(
+        started.elapsed() <= bound,
+        "claim took {:?}, exceeding {:?}",
+        started.elapsed(),
+        bound
+    );
+
+    cluster.set_fault(&set_id, B.0, None);
+    drop(w2);
+    drop_set(&cluster, &database).await;
+}
