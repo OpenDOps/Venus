@@ -38,63 +38,9 @@ struct Env {
     jobs: std::sync::atomic::AtomicU32,
 }
 
-/// Serialize tests in this file because they share Postgres DDL and containers.
-fn serial() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-/// H16 regression: position sweeps must not storm `NOTIFY repl_map` / `node_loads`.
-#[cfg(feature = "fault")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sweep_does_not_storm_node_loads() {
-    let _guard = serial().lock().await;
-    let world = world();
-    let ws = format!("h16{}", std::process::id());
-    wait_sql(&world.pg).await;
-    migrate_allocation(&world.pg).await.expect("migrate");
-    set_node_url(&world.pg, "0", "http://127.0.0.1:28730")
-        .await
-        .expect("graph url");
-    ensure_wiki(&world.pg, &ws, 2, 1).await.expect("wiki");
-    let mut cfg = layout_config();
-    cfg.sweep = Duration::from_secs(1);
-    let cluster = Cluster::connect(&world.pg, cfg).await.expect("cluster");
-    let layout = open_writer(&cluster, &ws, "venus-graph-h16")
-        .await
-        .expect("open")
-        .expect("lease");
-    let router = Router::start(cluster.clone()).await.expect("router");
-    let pool = sqlx::PgPool::connect(&world.pg).await.expect("pool");
-    let env = Env {
-        pool,
-        cluster: cluster.clone(),
-        watch: cluster.clone(),
-        layout,
-        router,
-        ws,
-        jobs: std::sync::atomic::AtomicU32::new(0),
-    };
-    write(&env, "seed").await;
-    settle(&env).await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let before = cluster.node_loads();
-    for i in 0..20 {
-        write(&env, &format!("burst-{i}")).await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let delta = cluster.node_loads().saturating_sub(before);
-    assert!(
-        delta < 10,
-        "H16: position sweeps caused {delta} node_loads (want < 10)"
-    );
-}
-
 /// One test: the scenarios stop and pause shared containers, so they run in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn monitor_live() {
-    let _guard = serial().lock().await;
     let env = build_env().await;
     let monitor = Monitor::start(env.watch.clone(), "monitor-a")
         .await

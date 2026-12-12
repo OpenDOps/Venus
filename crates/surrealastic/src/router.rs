@@ -55,9 +55,6 @@ pub struct Router {
 struct Inner {
     cluster: Cluster,
     map: Mutex<MapSnap>,
-    /// Last `store::map_fingerprint` loaded into `map`, so `refresh` skips
-    /// `load_map` when nothing routing-relevant changed (H16).
-    fingerprint: Mutex<Option<String>>,
     /// Per-node in-flight count and cached p95. Locked in node-id order.
     nodes: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<NodeLoad>>>>,
     ejected: Mutex<HashMap<String, Instant>>,
@@ -111,7 +108,6 @@ impl Router {
         let inner = Arc::new(Inner {
             cluster,
             map: Mutex::new(snap),
-            fingerprint: Mutex::new(None),
             nodes: std::sync::Mutex::new(HashMap::new()),
             ejected: Mutex::new(HashMap::new()),
             hits: Mutex::new(HashMap::new()),
@@ -1041,14 +1037,6 @@ async fn refresh(inner: &Inner) {
     if inner.frozen.load(Ordering::Relaxed) {
         return;
     }
-    let fp = crate::store::map_fingerprint(inner.cluster.pool())
-        .await
-        .ok();
-    if let Some(ref fp) = fp {
-        if inner.fingerprint.lock().await.as_deref() == Some(fp.as_str()) {
-            return;
-        }
-    }
     if let Ok(mut snap) = load_map(inner.cluster.pool()).await {
         let overrides = inner.overrides.lock().await;
         for (set_id, url) in overrides.iter() {
@@ -1069,9 +1057,6 @@ async fn refresh(inner: &Inner) {
         }
         drop(node_urls);
         *inner.map.lock().await = snap;
-        if let Some(fp) = fp {
-            *inner.fingerprint.lock().await = Some(fp);
-        }
     }
 }
 

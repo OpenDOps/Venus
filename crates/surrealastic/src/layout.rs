@@ -111,12 +111,8 @@ struct Inner {
     /// round can run a whole refill, and the watch must stay free to see the
     /// next `down` (monitor review M3).
     kick: tokio::sync::Notify,
-    /// Wakes the placement task (step 12): on node state/membership changes or
-    /// `repl_set`/`repl_copy` notices.
+    /// Wakes the placement task (step 12): on every node snapshot.
     place_kick: tokio::sync::Notify,
-    /// Per-set steady-state placement cache `(copies, ack, pool_nodes_digest)`
-    /// so unchanged sets skip `ranking` and `load_copies` (H16).
-    place_cache: std::sync::Mutex<HashMap<String, (i32, i32, u64)>>,
     /// Test hooks: a probe round waits at its start while `probe_held` is
     /// set, standing in for a long refill, and raises `probe_waiting`.
     #[cfg(feature = "fault")]
@@ -426,7 +422,6 @@ impl Layout {
             reach_since: std::sync::Mutex::new(HashMap::new()),
             kick: tokio::sync::Notify::new(),
             place_kick: tokio::sync::Notify::new(),
-            place_cache: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "fault")]
             probe_held: AtomicBool::new(false),
             #[cfg(feature = "fault")]
@@ -1241,10 +1236,8 @@ impl Inner {
 
     /// Placement for every set of this layout (step 12).
     async fn place_all(&self) {
-        let mut pool_cache: HashMap<String, (Vec<store::NodeRow>, Vec<crate::place::Member>, u64)> =
-            HashMap::new();
         for set_id in self.all_sets().await {
-            if let Err(err) = self.place_set(&set_id, &mut pool_cache).await {
+            if let Err(err) = self.place_set(&set_id).await {
                 eprintln!("surrealastic: placement {set_id}: {err:#}");
             }
         }
@@ -1258,56 +1251,27 @@ impl Inner {
     /// a `joining` one, filled by catch-up from an in-sync copy (snapshot when
     /// the log is trimmed). A copy that is not wanted is removed only when
     /// every wanted node that is not a replaced home holds an `in_sync` copy.
-    async fn place_set(
-        &self,
-        set_id: &str,
-        pool_cache: &mut HashMap<String, (Vec<store::NodeRow>, Vec<crate::place::Member>, u64)>,
-    ) -> anyhow::Result<()> {
+    async fn place_set(&self, set_id: &str) -> anyhow::Result<()> {
         if self.writer.is_stopped() {
             return Ok(());
         }
         let pool = self.cluster.pool();
         let set = store::load_set(pool, set_id).await?;
         self.writer.refresh_policy(&set).await;
-        let delay = self.cluster.config().reallocate_delay.as_secs_f64();
-        if !pool_cache.contains_key(&set.pool) {
-            let nodes = store::pool_nodes(pool, &set.pool).await?;
-            let members: Vec<crate::place::Member> = nodes
-                .iter()
-                .map(|node| crate::place::Member {
-                    node_id: node.node_id.clone(),
-                    zone: node.zone.clone(),
-                    weight: node.weight,
-                    state: crate::place::NodeState::parse(&node.state),
-                })
-                .collect();
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            for node in &nodes {
-                node.node_id.hash(&mut hasher);
-                node.zone.hash(&mut hasher);
-                node.weight.hash(&mut hasher);
-                node.state.hash(&mut hasher);
-                (node.state == "down" && node.age >= delay).hash(&mut hasher);
-            }
-            let digest = hasher.finish();
-            pool_cache.insert(set.pool.clone(), (nodes, members, digest));
-        }
-        let (nodes, members, digest) = &pool_cache[&set.pool];
-        let cache_key = (set.copies, set.ack, *digest);
-        if self
-            .place_cache
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(set_id)
-            == Some(&cache_key)
-        {
-            return Ok(());
-        }
+        let nodes = store::pool_nodes(pool, &set.pool).await?;
+        let members: Vec<crate::place::Member> = nodes
+            .iter()
+            .map(|node| crate::place::Member {
+                node_id: node.node_id.clone(),
+                zone: node.zone.clone(),
+                weight: node.weight,
+                state: crate::place::NodeState::parse(&node.state),
+            })
+            .collect();
         let row = |id: &str| nodes.iter().find(|node| node.node_id == id);
+        let delay = self.cluster.config().reallocate_delay.as_secs_f64();
         let replaced = |id: &str| row(id).is_some_and(|node| node.state == "down" && node.age >= delay);
-        let ranked = crate::place::ranking(set_id, members);
-        let homes = crate::place::homes_from_ranking(set.copies.max(0) as u32, &ranked);
+        let homes = crate::place::homes(set_id, set.copies.max(0) as u32, &members);
         let mut wanted = homes.clone();
         let mut zones: Vec<String> = homes
             .iter()
@@ -1317,7 +1281,7 @@ impl Inner {
             if !replaced(home) {
                 continue;
             }
-            let next = ranked.iter().copied().find(|member| {
+            let next = crate::place::ranking(set_id, &members).into_iter().find(|member| {
                 !wanted.contains(&member.node_id)
                     && member.state != crate::place::NodeState::Down
                     && !zones.contains(&member.zone)
@@ -1328,7 +1292,6 @@ impl Inner {
             }
         }
         let copies = store::load_copies(pool, set_id).await?;
-        let mut changed = false;
         for node in &wanted {
             if copies.iter().any(|copy| &copy.node_id == node) {
                 continue;
@@ -1348,17 +1311,12 @@ impl Inner {
             {
                 return Ok(());
             }
-            changed = true;
             self.writer.add_copy(set_id, node, &url).await?;
             eprintln!("surrealastic: placement {set_id}: joining copy on {node}");
             let _ = self.writer.start_catch_up(set_id, node).await;
         }
         // A joining copy whose fill stopped (an error, a restart) is started again.
-        let mut any_joining = false;
         for copy in &copies {
-            if copy.state == "joining" {
-                any_joining = true;
-            }
             if copy.state == "joining"
                 && wanted.contains(&copy.node_id)
                 && !self.writer.is_catching(set_id, &copy.node_id).await
@@ -1373,18 +1331,12 @@ impl Inner {
                 .any(|copy| &copy.node_id == node && copy.state == "in_sync")
         });
         if !ready {
-            self.place_cache
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(set_id);
             return Ok(());
         }
-        let mut any_unwanted = false;
         for copy in &copies {
             if wanted.contains(&copy.node_id) {
                 continue;
             }
-            any_unwanted = true;
             if !store::remove_copy_row(
                 pool,
                 set_id,
@@ -1397,7 +1349,6 @@ impl Inner {
             {
                 return Ok(());
             }
-            changed = true;
             self.writer.remove_copy(set_id, &copy.node_id).await;
             eprintln!("surrealastic: placement {set_id}: removed copy on {}", copy.node_id);
             // Drop databases off the placement loop, holding copy_build and
@@ -1455,15 +1406,6 @@ impl Inner {
                     }
                 }
             });
-        }
-        let mut cache = self
-            .place_cache
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if !changed && !any_joining && !any_unwanted {
-            cache.insert(set_id.to_string(), cache_key);
-        } else {
-            cache.remove(set_id);
         }
         Ok(())
     }
@@ -1542,24 +1484,16 @@ impl Inner {
         let Ok(nodes) = store::load_node_ages(self.cluster.pool()).await else {
             return;
         };
-        self.apply_nodes(&nodes, std::time::Instant::now(), true)
-            .await;
+        self.apply_nodes(&nodes, std::time::Instant::now()).await;
     }
 
     /// React to `repl_node` rows read at `read_at` (see `reload_nodes`).
-    async fn apply_nodes(
-        &self,
-        nodes: &[(String, String, f64)],
-        read_at: std::time::Instant,
-        map_changed: bool,
-    ) {
+    async fn apply_nodes(&self, nodes: &[(String, String, f64)], read_at: std::time::Instant) {
         let mut went_down = Vec::new();
         let mut came_back = false;
-        let mut nodes_changed = false;
         {
             let mut states = self.node_states.lock().await;
             let mut since = self.down_since.lock().unwrap_or_else(|err| err.into_inner());
-            let prev_len = states.len();
             for (node, state, age) in nodes {
                 let (node, state) = (node.clone(), state.clone());
                 if state == "down" {
@@ -1573,27 +1507,15 @@ impl Inner {
                 if before.as_deref() == Some(state.as_str()) {
                     continue;
                 }
-                nodes_changed = true;
                 if state == "down" {
                     went_down.push(node);
                 } else if state == "up" && before.is_some() {
                     came_back = true;
                 }
             }
-            if states.len() != prev_len || nodes.len() != states.len() {
-                nodes_changed = true;
-            }
         }
         self.publish_down().await;
-        if map_changed {
-            self.place_cache
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clear();
-        }
-        if nodes_changed || map_changed {
-            self.place_kick.notify_one();
-        }
+        self.place_kick.notify_one();
         if !went_down.is_empty() {
             for set_id in self.all_sets().await {
                 let homes = self.writer.copy_nodes(&set_id).await;
@@ -3520,7 +3442,7 @@ async fn watch_nodes(inner: Arc<Inner>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
         let snap = snaps.borrow_and_update().clone();
         if !snap.rows.is_empty() {
-            inner.apply_nodes(&snap.rows, snap.at, snap.map_changed).await;
+            inner.apply_nodes(&snap.rows, snap.at).await;
         }
         if snaps.changed().await.is_err() {
             break;

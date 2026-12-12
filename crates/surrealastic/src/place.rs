@@ -51,15 +51,9 @@ pub enum Health {
 /// Homes for `set_id`. At most `copies`, one per zone, highest score first.
 /// Fewer zones than `copies` returns fewer homes.
 pub fn homes(set_id: &str, copies: u32, members: &[Member]) -> Vec<String> {
-    let ranked = ranking(set_id, members);
-    homes_from_ranking(copies, &ranked)
-}
-
-/// Derive at most `copies` homes (one per zone) from a pre-computed `ranking`.
-pub fn homes_from_ranking(copies: u32, ranked: &[&Member]) -> Vec<String> {
     let mut chosen: Vec<String> = Vec::new();
     let mut zones: Vec<&str> = Vec::new();
-    for member in ranked {
+    for member in ranking(set_id, members) {
         if zones.iter().any(|z| *z == member.zone) {
             continue;
         }
