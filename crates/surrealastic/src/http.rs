@@ -20,6 +20,7 @@ use crate::config::Config;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 const HEAD_MAX: usize = 64 * 1024;
+const RESPONSE_MAX: u64 = 8 * 1024 * 1024;
 
 static DUMP_N: AtomicU64 = AtomicU64::new(1);
 
@@ -102,16 +103,15 @@ pub(crate) async fn import(
         database,
         Some((dump.path.clone(), len)),
     )?;
-    let (status, body) = tokio::task::spawn_blocking(move || {
-        let result = request.send();
+    let (status, failed, preview) = tokio::task::spawn_blocking(move || {
+        let result = request.send_import();
         drop(dump);
         result
     })
     .await
     .context("import task")??;
-    let text = lossy(&body);
-    if status != 200 || import_failed(&text) {
-        anyhow::bail!("import {url}: HTTP {status}: {}", clip(&text));
+    if status != 200 || failed {
+        anyhow::bail!("import {url}: HTTP {status}: {}", clip(&preview));
     }
     Ok(())
 }
@@ -187,24 +187,141 @@ fn validate_dump_line(line: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether an import response holds a statement that failed. One error is
-/// SurrealDB's own: an export declares a field `f` of an array type, which
-/// also declares `f[*]`, and then declares `f[*]` again, so importing that
-/// export into an empty database fails on "The field 'f[*]' already exists".
-/// That one is not a failure. Any other error is. An answer that is not the
-/// usual JSON list fails on any `ERR`.
-fn import_failed(text: &str) -> bool {
-    let Ok(serde_json::Value::Array(results)) = serde_json::from_str::<serde_json::Value>(text)
-    else {
-        return text.contains("\"status\":\"ERR\"");
-    };
-    results.iter().any(|result| {
-        if result.get("status").and_then(|s| s.as_str()) != Some("ERR") {
-            return false;
+#[derive(serde::Deserialize)]
+struct ImportItem {
+    status: Option<String>,
+    result: Option<serde_json::Value>,
+}
+
+struct PreviewReader<R> {
+    inner: R,
+    preview: Vec<u8>,
+}
+
+impl<R> PreviewReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            preview: Vec::with_capacity(400),
         }
-        let message = result.get("result").and_then(|r| r.as_str()).unwrap_or("");
-        !implied_element_field(message)
-    })
+    }
+}
+
+impl<R: Read> Read for PreviewReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.preview.len() < 400 {
+            let take = n.min(400 - self.preview.len());
+            self.preview.extend_from_slice(&buf[..take]);
+        }
+        Ok(n)
+    }
+}
+
+fn skip_ws(reader: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let non_ws = buf.iter().position(|b| !b.is_ascii_whitespace());
+        match non_ws {
+            Some(0) => return Ok(()),
+            Some(n) => {
+                reader.consume(n);
+                return Ok(());
+            }
+            None => {
+                let len = buf.len();
+                reader.consume(len);
+            }
+        }
+    }
+}
+
+fn peek_byte(reader: &mut impl BufRead) -> std::io::Result<Option<u8>> {
+    let buf = reader.fill_buf()?;
+    Ok(buf.first().copied())
+}
+
+/// Stream an import response incrementally, checking each status object without
+/// buffering the whole response in memory. One error is SurrealDB's own: an
+/// export declares a field `f` of an array type, which also declares `f[*]`,
+/// and then declares `f[*]` again, so importing that export into an empty
+/// database fails on "The field 'f[*]' already exists". That one is not a
+/// failure. Any other error is. An answer that is not the usual JSON list fails
+/// on any `ERR`.
+fn read_import_response(reader: &mut (impl Read + ?Sized)) -> anyhow::Result<(bool, String)> {
+    let mut buf = BufReader::new(PreviewReader::new(reader));
+    skip_ws(&mut buf).context("read import response")?;
+    let failed = if peek_byte(&mut buf).context("read import response")? == Some(b'[') {
+        buf.consume(1);
+        let mut failed = false;
+        loop {
+            skip_ws(&mut buf).context("read import response")?;
+            match peek_byte(&mut buf).context("read import response")? {
+                None | Some(b']') => break,
+                Some(b',') => {
+                    buf.consume(1);
+                    skip_ws(&mut buf).context("read import response")?;
+                }
+                _ => {}
+            }
+            let mut de = serde_json::Deserializer::from_reader(&mut buf);
+            match <ImportItem as serde::Deserialize>::deserialize(&mut de) {
+                Ok(item) => {
+                    if item.status.as_deref() == Some("ERR") {
+                        let message = item.result.as_ref().and_then(|r| r.as_str()).unwrap_or("");
+                        if !implied_element_field(message) {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        failed
+    } else {
+        const NEEDLE: &[u8] = b"\"status\":\"ERR\"";
+        let mut window = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut total = 0u64;
+        let mut failed = false;
+        loop {
+            let n = buf.read(&mut chunk).context("read import response")?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > RESPONSE_MAX {
+                anyhow::bail!("response body exceeds limit ({RESPONSE_MAX} bytes)");
+            }
+            window.extend_from_slice(&chunk[..n]);
+            if window.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+                failed = true;
+                break;
+            }
+            if window.len() >= NEEDLE.len() {
+                let keep = NEEDLE.len() - 1;
+                let drain = window.len() - keep;
+                window.drain(..drain);
+            }
+        }
+        failed
+    };
+    let preview = lossy(&buf.into_inner().preview);
+    Ok((failed, preview))
+}
+
+#[cfg(test)]
+fn import_failed(text: &str) -> bool {
+    read_import_response(&mut text.as_bytes())
+        .map(|(failed, _)| failed)
+        .unwrap_or(true)
 }
 
 /// "The field '<name>' already exists" for a field SurrealDB defines by itself,
@@ -235,16 +352,24 @@ fn parse_endpoint(
         (false, rest)
     };
     let authority = rest.trim_end_matches('/');
-    let (host, port) = authority
-        .rsplit_once(':')
-        .with_context(|| format!("node url without a port: {url}"))?;
-    let port: u16 = port.parse().with_context(|| format!("port in {url}"))?;
+    let (host, port) = if authority.starts_with('[') {
+        let addr: std::net::SocketAddr = authority
+            .parse()
+            .with_context(|| format!("invalid IPv6 authority in {url}"))?;
+        (addr.ip().to_string(), addr.port())
+    } else {
+        let (host, port) = authority
+            .rsplit_once(':')
+            .with_context(|| format!("node url without a port: {url}"))?;
+        let port: u16 = port.parse().with_context(|| format!("port in {url}"))?;
+        (host.to_string(), port)
+    };
     let tls = if secure {
         Some(Arc::new(crate::link::tls_config(&config.tls_ca)?))
     } else {
         None
     };
-    Ok((host.to_string(), port, authority.to_string(), tls))
+    Ok((host, port, authority.to_string(), tls))
 }
 
 struct Request {
@@ -253,6 +378,7 @@ struct Request {
     tls: Option<Arc<rustls::ClientConfig>>,
     head: String,
     send: Option<PathBuf>,
+    max_dump_bytes: u64,
 }
 
 impl Request {
@@ -297,6 +423,7 @@ impl Request {
             tls,
             head,
             send: None,
+            max_dump_bytes: config.max_dump_bytes,
         })
     }
 
@@ -334,21 +461,30 @@ impl Request {
             tls,
             head,
             send: send.map(|(path, _)| path),
+            max_dump_bytes: config.max_dump_bytes,
         })
     }
 
     fn send(self) -> anyhow::Result<(u16, Vec<u8>)> {
         let mut body = Vec::new();
-        let status = self.exchange_to(&mut body)?;
+        let status = self.exchange_to(&mut body, RESPONSE_MAX)?;
         Ok((status, body))
+    }
+
+    fn send_import(self) -> anyhow::Result<(u16, bool, String)> {
+        self.exchange_stream(|status, body| {
+            let (failed, preview) = read_import_response(body)?;
+            Ok((status, failed, preview))
+        })
     }
 
     fn recv_dump(self) -> anyhow::Result<Dump> {
         let where_ = format!("{}:{}", self.host, self.port);
+        let max_bytes = self.max_dump_bytes;
         let dump = Dump { path: dump_path() };
         let status = {
             let mut file = File::create(&dump.path).context("create dump")?;
-            self.exchange_to(&mut file)?
+            self.exchange_to(&mut file, max_bytes)?
         };
         if status != 200 {
             let preview = lossy(&read_prefix(&dump.path)?);
@@ -357,7 +493,17 @@ impl Request {
         Ok(dump)
     }
 
-    fn exchange_to(self, dest: &mut impl Write) -> anyhow::Result<u16> {
+    fn exchange_to(self, dest: &mut impl Write, max_bytes: u64) -> anyhow::Result<u16> {
+        self.exchange_stream(|status, body| {
+            copy_capped(body, dest, max_bytes)?;
+            Ok(status)
+        })
+    }
+
+    fn exchange_stream<T>(
+        self,
+        read_body: impl FnOnce(u16, &mut dyn Read) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .with_context(|| format!("connect {}:{}", self.host, self.port))?;
         tcp.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -368,16 +514,20 @@ impl Request {
                     .context("tls server name")?;
                 let conn = rustls::ClientConnection::new(tls, name).context("tls")?;
                 let mut stream = rustls::StreamOwned::new(conn, tcp);
-                self.exchange(&mut stream, dest)
+                self.exchange(&mut stream, read_body)
             }
             None => {
                 let mut stream = tcp;
-                self.exchange(&mut stream, dest)
+                self.exchange(&mut stream, read_body)
             }
         }
     }
 
-    fn exchange(&self, stream: &mut impl ReadWrite, dest: &mut impl Write) -> anyhow::Result<u16> {
+    fn exchange<T>(
+        &self,
+        stream: &mut impl ReadWrite,
+        read_body: impl FnOnce(u16, &mut dyn Read) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         stream
             .write_all(self.head.as_bytes())
             .context("send request")?;
@@ -387,13 +537,40 @@ impl Request {
         }
         stream.flush().context("flush request")?;
         let (status, leftover) = read_head(stream)?;
-        dest.write_all(&leftover).context("write body")?;
-        match std::io::copy(stream, dest) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {}
-            Err(err) => return Err(err).context("read body"),
+        let mut body = std::io::Cursor::new(leftover).chain(TolerantEof(stream));
+        read_body(status, &mut body)
+    }
+}
+
+struct TolerantEof<'a, R>(&'a mut R);
+
+impl<R: Read> Read for TolerantEof<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+            Err(err) => Err(err),
         }
-        Ok(status)
+    }
+}
+
+fn copy_capped(
+    src: &mut (impl Read + ?Sized),
+    dest: &mut impl Write,
+    max_bytes: u64,
+) -> anyhow::Result<()> {
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf).context("read body")?;
+        if n == 0 {
+            return Ok(());
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            anyhow::bail!("response body exceeds limit ({max_bytes} bytes)");
+        }
+        dest.write_all(&buf[..n]).context("write body")?;
     }
 }
 
@@ -519,8 +696,52 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use super::{base64, export, header_end, import, parse, Dump};
+    use super::{base64, export, header_end, import, parse, version, Dump, Request};
     use crate::config::Config;
+
+    #[tokio::test]
+    async fn version_refuses_body_past_response_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            if stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").is_err() {
+                return;
+            }
+            let chunk = vec![b'a'; 64 * 1024];
+            // Send 12 MiB, exceeding the 8 MiB response cap.
+            for _ in 0..192 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let url = format!("http://{addr}");
+        let err = version(&Config::from_env(), &url)
+            .await
+            .expect_err("body past response cap must be refused");
+        let _ = server.join();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("exceeds limit") || text.contains("too large"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn request_parses_bracketed_ipv6_authority() {
+        let config = Config::from_env();
+        let req = Request::new(&config, "http://[::1]:8000", "GET", "/version", "search", "main", None)
+            .expect("bracketed IPv6 URL");
+        assert_eq!(req.host, "::1");
+        assert_eq!(req.port, 8000);
+        assert!(
+            rustls::pki_types::ServerName::try_from(req.host.clone()).is_ok(),
+            "host must be a valid TLS ServerName: {}",
+            req.host
+        );
+    }
 
     #[test]
     fn dump_lines_refuse_use_define_user_and_remove() {
