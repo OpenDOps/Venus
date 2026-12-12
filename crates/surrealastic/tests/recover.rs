@@ -5667,3 +5667,54 @@ async fn node_ids_sort_numerically() {
     assert_eq!(all_nodes, vec!["2", "10", "n_alpha"]);
 }
 
+/// review H5: a `_repl_log` row on the source whose body is `DELETE _repl:state;`
+/// is refused by catch-up before it reaches the target; the target keeps its
+/// `_repl:state` row and the job ends as a refusal.
+#[tokio::test]
+async fn planted_delete_repl_state_is_refused_by_catch_up() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 1).await;
+    until_applied(&cluster, A, &database, 1).await;
+    until_applied(&cluster, B, &database, 1).await;
+    let fence = writer.fence();
+
+    // Lag B so lsn 2 lands only on A.
+    writer.force_lagging(&set_id, B.0).await.unwrap();
+    write_n(&writer, &set_id, 2, 2).await;
+    until_applied(&cluster, A, &database, 2).await;
+
+    // Replace `_repl_log:2` on source A with a poisoned `DELETE _repl:state;` body.
+    let db_a = live(&cluster, A.0, &database).await;
+    raw(
+        &cluster,
+        A.0,
+        A.1,
+        NS,
+        &db_a,
+        &format!(
+            "UPSERT _repl_log:2 CONTENT {{ fence: {fence}, tag: 't', body: {{ statements: ['DELETE _repl:state;'], params: {{}} }}, digest: '', at: time::now() }};"
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Run catch-up for lagging B from source A.
+    let err = writer
+        .catch_up(&set_id)
+        .await
+        .expect_err("catch-up of a poisoned _repl_log row must end as a refusal");
+    assert!(
+        format!("{err:#}").contains("_repl"),
+        "expected reserved-table refusal, got: {err:#}"
+    );
+
+    let b_lsn = applied(&cluster, B, &database).await;
+    let b_fence = fence_of(&cluster, B, &database).await;
+    assert_eq!(b_lsn, 1, "target must keep its _repl:state row");
+    assert!(b_fence >= fence, "target must keep its _repl:state fence");
+    drop(writer);
+    drop_set(&cluster, &database).await;
+}
