@@ -4154,13 +4154,17 @@ impl Mover {
             .cluster
             .maint_json(&ref_node, &ref_url, &namespace, &ref_db, "INFO FOR DB;")
             .await?;
-        let mut tables: Vec<String> = info
-            .get("tables")
-            .and_then(|tables| tables.as_object())
-            .map(|tables| tables.keys().cloned().collect())
-            .unwrap_or_default();
-        tables.retain(|table| !table.starts_with("_repl") && table != "_layout_commit");
-        tables.sort();
+        let (tables, skipped, truncated) = filter_info_tables(&info, true, MAX_INFO_TABLES);
+        if skipped > 0 {
+            eprintln!(
+                "surrealastic: {set_id} {ref_node}: skipping {skipped} non-bare table name(s) from INFO FOR DB"
+            );
+        }
+        if truncated > 0 {
+            eprintln!(
+                "surrealastic: {set_id} {ref_node}: capping INFO FOR DB table list to {MAX_INFO_TABLES} ({truncated} omitted)"
+            );
+        }
         let mut differ = Vec::new();
         for (node, url, database) in copies {
             let before_ref = self.cluster.maint_json(&ref_node, &ref_url, &namespace, &ref_db, state_sql).await?;
@@ -4522,12 +4526,17 @@ impl Mover {
         let db = crate::link::query_json(&conn, namespace, database, "INFO FOR DB;")
             .await
             .context("info for db")?;
-        let mut tables = db
-            .get("tables")
-            .and_then(|value| value.as_object())
-            .map(|map| map.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        tables.sort();
+        let (tables, skipped, truncated) = filter_info_tables(&db, false, MAX_INFO_TABLES);
+        if skipped > 0 {
+            eprintln!(
+                "surrealastic: {node} {namespace}/{database}: skipping {skipped} non-bare table name(s) from INFO FOR DB"
+            );
+        }
+        if truncated > 0 {
+            eprintln!(
+                "surrealastic: {node} {namespace}/{database}: capping INFO FOR DB table list to {MAX_INFO_TABLES} ({truncated} omitted)"
+            );
+        }
         let mut text = normalize_info(&db);
         for table in tables {
             let quoted = crate::guard::quote_ident(&table);
@@ -6945,6 +6954,48 @@ fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m as u32, d as u32, ss / 3600, (ss / 60) % 60, ss % 60)
 }
 
+/// Maximum number of tables `verify_rows` or `schema_info` will inspect from a
+/// single peer `INFO FOR DB;` response (review H4).
+const MAX_INFO_TABLES: usize = 256;
+
+/// Bare SurrealQL identifier (`^[A-Za-z_][A-Za-z0-9_]*$`). Peer-returned table
+/// names from `INFO FOR DB` must match this allowlist before being spliced
+/// into maintenance SQL (review H4).
+fn is_bare_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Extract, allowlist, sort, and cap table names from an `INFO FOR DB;` JSON
+/// object. Returns `(tables, skipped_non_bare, truncated)`.
+fn filter_info_tables(
+    info: &serde_json::Value,
+    exclude_internal: bool,
+    cap: usize,
+) -> (Vec<String>, usize, usize) {
+    let mut tables = Vec::new();
+    let mut skipped = 0usize;
+    if let Some(map) = info.get("tables").and_then(|value| value.as_object()) {
+        for table in map.keys() {
+            if exclude_internal && (table.starts_with("_repl") || table == "_layout_commit") {
+                continue;
+            }
+            if !is_bare_ident(table) {
+                skipped += 1;
+                continue;
+            }
+            tables.push(table.clone());
+        }
+    }
+    tables.sort();
+    let truncated = tables.len().saturating_sub(cap);
+    tables.truncate(cap);
+    (tables, skipped, truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7632,5 +7683,51 @@ mod tests {
         assert_eq!(effective_ack(5, 3), 3);
         assert_eq!(effective_ack(0, 0), 1);
         assert_eq!(effective_ack(2, 3), 2);
+    }
+
+    #[test]
+    fn info_tables_allowlist_and_cap() {
+        assert!(is_bare_ident("item"));
+        assert!(is_bare_ident("_layout_rids"));
+        assert!(is_bare_ident("A1_b2"));
+        assert!(!is_bare_ident(""));
+        assert!(!is_bare_ident("1item"));
+        assert!(!is_bare_ident("item; DELETE _repl:state"));
+        assert!(!is_bare_ident(
+            "_layout_rids⟩ GROUP ALL; DELETE _repl:state; SELECT * FROM ⟨_layout_rids"
+        ));
+        assert!(!is_bare_ident("a-b"));
+        assert!(!is_bare_ident("a b"));
+
+        let info = serde_json::json!({
+            "tables": {
+                "item": "DEFINE TABLE item",
+                "zeta": "DEFINE TABLE zeta",
+                "alpha": "DEFINE TABLE alpha",
+                "_repl_log": "DEFINE TABLE _repl_log",
+                "_layout_commit": "DEFINE TABLE _layout_commit",
+                "_layout_rids⟩ GROUP ALL; DELETE _repl:state; SELECT * FROM ⟨_layout_rids": "DEFINE TABLE x",
+                "bad name": "DEFINE TABLE y",
+            }
+        });
+        let (tables, skipped, truncated) = filter_info_tables(&info, true, 2);
+        assert_eq!(tables, vec!["alpha".to_string(), "item".to_string()]);
+        assert_eq!(skipped, 2);
+        assert_eq!(truncated, 1);
+
+        let (schema_tables, schema_skipped, schema_truncated) =
+            filter_info_tables(&info, false, 10);
+        assert_eq!(
+            schema_tables,
+            vec![
+                "_layout_commit".to_string(),
+                "_repl_log".to_string(),
+                "alpha".to_string(),
+                "item".to_string(),
+                "zeta".to_string(),
+            ]
+        );
+        assert_eq!(schema_skipped, 2);
+        assert_eq!(schema_truncated, 0);
     }
 }
