@@ -547,6 +547,16 @@ impl Layout {
         self.inner.writer.is_stopped()
     }
 
+    /// Maximum byte size of a single search item (`REPL_ENTRY_BYTES / 4`).
+    pub fn max_item_bytes(&self) -> u32 {
+        max_item_bytes(self.inner.cluster.config().entry_bytes)
+    }
+
+    /// Byte size of an item's body as measured against `max_item_bytes`.
+    pub fn item_byte_len(body: &Body) -> u32 {
+        body.byte_len()
+    }
+
     /// Commit, then apply. The number returned is the last commit lsn.
     /// A job that fits in one entry stays one entry. A larger job is several
     /// entries, each within the entry limits, and the shards apply once.
@@ -2455,8 +2465,17 @@ fn push_item(body: Body, item: &Item) -> anyhow::Result<Body> {
     ))
 }
 
+/// Fraction of `REPL_ENTRY_BYTES` a single item may occupy.
+pub const ITEM_BYTES_FRACTION: u32 = 4;
+
+/// Maximum byte size of a single item for a given `REPL_ENTRY_BYTES` cap.
+pub fn max_item_bytes(entry_bytes: u32) -> u32 {
+    (entry_bytes / ITEM_BYTES_FRACTION).max(1)
+}
+
 /// One chunk when the job fits. Otherwise each piece stays within the entry limits.
-/// A single statement or item that is already over the byte cap is emitted alone.
+/// An item whose body exceeds `max_item_bytes(max_bytes)` is rejected before any
+/// lsn is issued (review H2).
 fn commit_chunks(
     commit_body: Body,
     items: &[Item],
@@ -2465,6 +2484,17 @@ fn commit_chunks(
 ) -> anyhow::Result<Vec<(Body, Vec<Item>)>> {
     let max_docs = max_docs.max(1);
     let max_bytes = max_bytes.max(1);
+    let item_cap = max_item_bytes(max_bytes);
+    for item in items {
+        if !item.delete {
+            let size = item.body.byte_len();
+            if size > item_cap {
+                anyhow::bail!(
+                    "item too large: {size} bytes exceeds per-item cap of {item_cap} bytes"
+                );
+            }
+        }
+    }
     if (items.len() as u32) <= max_docs {
         let whole = finish_chunk(commit_body.clone(), items)?;
         if whole.byte_len() <= max_bytes {
@@ -3491,11 +3521,14 @@ mod tests {
     }
 
     #[test]
-    fn one_oversized_item_is_still_emitted() {
+    fn one_oversized_item_is_rejected() {
         let item = sample_item(7);
-        let chunks = super::commit_chunks(super::Body::new(), &[item], 256, 1).unwrap();
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].1.len(), 1);
+        let err = super::commit_chunks(super::Body::new(), &[item], 256, 40)
+            .expect_err("item over the per-item cap must be rejected");
+        assert!(
+            err.to_string().contains("item too large"),
+            "expected 'item too large', got: {err:#}"
+        );
     }
 
     #[test]
