@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::body::accept_sql;
 use crate::config::Config;
-use crate::guard::{classify, script, ApplyReply, ApplyStatus, Entry};
+use crate::guard::{classify, script, ApplyReply, ApplyStatus, Entry, FIRST_BODY_STATEMENT};
 
 pub struct Conn {
     db: Surreal<Client>,
@@ -421,14 +421,7 @@ pub(crate) async fn apply_past_the_gate(
     }
     match query.await {
         Ok(mut response) => parse_reply(&mut response),
-        Err(err) => match classify(&error_text(&err)) {
-            Some(status) => Ok(ApplyReply {
-                applied_lsn: gap_at(&status),
-                applied_fence: 0,
-                status,
-            }),
-            None => Err(SendError::from(err)),
-        },
+        Err(err) => Err(SendError::from(err)),
     }
 }
 
@@ -436,6 +429,16 @@ fn gap_at(status: &ApplyStatus) -> i64 {
     match status {
         ApplyStatus::Gap { at } => *at,
         _ => 0,
+    }
+}
+
+/// Only errors raised before the first body statement can be guard replies;
+/// anything at or after [`FIRST_BODY_STATEMENT`] is a body error (review M5).
+fn classify_statement_error(index: usize, text: &str) -> Option<ApplyStatus> {
+    if index < FIRST_BODY_STATEMENT {
+        classify(text)
+    } else {
+        None
     }
 }
 
@@ -463,7 +466,7 @@ fn parse_reply(response: &mut surrealdb::Response) -> Result<ApplyReply, SendErr
                 if text.contains("not executed") {
                     continue;
                 }
-                if let Some(status) = classify(&text) {
+                if let Some(status) = classify_statement_error(index, &err.to_string()) {
                     return Ok(ApplyReply {
                         applied_lsn: gap_at(&status),
                         applied_fence: 0,
@@ -1349,6 +1352,28 @@ mod tests {
         assert!(
             matches!(SendError::from(thrown), SendError::Body(_)),
             "Db::Thrown with 'timed out' must stay Body"
+        );
+    }
+
+    #[test]
+    fn guard_reply_classified_only_before_first_body_statement() {
+        use super::classify_statement_error;
+        use crate::guard::{ApplyStatus, FIRST_BODY_STATEMENT};
+        assert_eq!(
+            classify_statement_error(FIRST_BODY_STATEMENT - 1, "__repl_fenced__"),
+            Some(ApplyStatus::Fenced)
+        );
+        assert_eq!(
+            classify_statement_error(FIRST_BODY_STATEMENT, "__repl_fenced__"),
+            None
+        );
+        assert_eq!(
+            classify_statement_error(FIRST_BODY_STATEMENT, "fenced"),
+            None
+        );
+        assert_eq!(
+            classify_statement_error(FIRST_BODY_STATEMENT + 1, "__repl_divergent__"),
+            None
         );
     }
 

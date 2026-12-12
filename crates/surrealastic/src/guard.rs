@@ -44,6 +44,12 @@ pub enum ApplyStatus {
 /// mismatch. A body's digest is never empty. The first resend after this
 /// release must not fail a healthy copy for a row an earlier release wrote;
 /// every row this release writes is compared.
+/// Statement index of the first body statement in [`script`]'s response:
+/// `USE` (0), 4 `LET`s (1..=4), 4 `IF`s (5..=8). Only errors raised at an
+/// index strictly below this came from the guard itself; anything at or after
+/// it is a body error (review M5).
+pub(crate) const FIRST_BODY_STATEMENT: usize = 9;
+
 pub fn script(namespace: &str, database: &str, entry: &Entry) -> String {
     let ns = quote_ident(namespace);
     let db = quote_ident(database);
@@ -57,21 +63,21 @@ LET $sf = $row.fence ?? 0;
 LET $sl = $row.applied_lsn ?? 0;
 LET $saf = $row.applied_fence ?? 0;
 IF $sf > $wfence {{
-    THROW "fenced";
+    THROW "__repl_fenced__";
 }};
 IF $sl = $lsn AND $saf = $fence {{
     LET $logged = (SELECT VALUE digest FROM ONLY type::thing("_repl_log", $lsn));
     IF $logged != NONE AND $logged != "" AND $logged != $digest {{
-        THROW "divergent";
+        THROW "__repl_divergent__";
     }};
     UPDATE _repl:state SET fence = $wfence;
     RETURN {{ status: "already", applied_lsn: $sl, applied_fence: $saf }};
 }};
 IF $sl < $prev {{
-    THROW string::concat("gap at ", <string> $sl);
+    THROW string::concat("__repl_gap__ ", <string> $sl);
 }};
 IF $sl > $prev OR $saf != $prev_fence {{
-    THROW "divergent";
+    THROW "__repl_divergent__";
 }};
 {body}
 UPSERT type::thing("_repl_log", $lsn) CONTENT {{
@@ -88,21 +94,29 @@ COMMIT TRANSACTION;
     )
 }
 
+/// Classify a guard `THROW` message. Matches the whole message (after
+/// stripping SurrealDB's `"An error occurred:"` prefix). Accepts the
+/// `__repl_*__` markers and, for one release during rolling upgrades, the
+/// legacy exact words (`fenced`, `divergent`, `gap at N`).
 pub fn classify(err: &str) -> Option<ApplyStatus> {
-    if err.contains("fenced") {
+    let msg = err.trim();
+    let msg = msg
+        .strip_prefix("An error occurred:")
+        .map(str::trim)
+        .unwrap_or(msg);
+    if msg == "__repl_fenced__" || msg == "fenced" {
         return Some(ApplyStatus::Fenced);
     }
-    if let Some(rest) = err.split("gap at ").nth(1) {
-        let num: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        if let Ok(at) = num.parse() {
+    if msg == "__repl_divergent__" || msg == "divergent" {
+        return Some(ApplyStatus::Divergent);
+    }
+    if let Some(rest) = msg
+        .strip_prefix("__repl_gap__ ")
+        .or_else(|| msg.strip_prefix("gap at "))
+    {
+        if let Ok(at) = rest.parse::<i64>() {
             return Some(ApplyStatus::Gap { at });
         }
-    }
-    if err.contains("divergent") {
-        return Some(ApplyStatus::Divergent);
     }
     None
 }
@@ -163,7 +177,7 @@ mod tests {
             .find("IF $logged != NONE AND $logged != \"\" AND $logged != $digest {")
             .expect("the stored digest is compared, unless the row has none");
         let refuse = already
-            .find(r#"THROW "divergent";"#)
+            .find(r#"THROW "__repl_divergent__";"#)
             .expect("a mismatch is divergent");
         let raise = already
             .find("UPDATE _repl:state SET fence = $wfence;")
@@ -174,6 +188,63 @@ mod tests {
         assert!(
             lookup < compare && compare < refuse && refuse < raise && raise < reply,
             "{already}"
+        );
+    }
+
+    #[test]
+    fn classify_rejects_substrings_in_arbitrary_errors() {
+        use super::classify;
+        assert_eq!(
+            classify("Found 'fenced' for field `level`, with record `doc:1`, but expected a int"),
+            None
+        );
+        assert_eq!(
+            classify("Found 'divergent' for field `level`, with record `doc:1`, but expected a int"),
+            None
+        );
+        assert_eq!(
+            classify("Found 'gap at 5' for field `level`, with record `doc:1`, but expected a int"),
+            None
+        );
+        assert_eq!(
+            classify("Found '__repl_fenced__' for field `level`, with record `doc:1`, but expected a int"),
+            None
+        );
+        assert_eq!(classify("An error occurred: __repl_gap__ 5 trailing"), None);
+    }
+
+    #[test]
+    fn classify_matches_whole_markers_and_legacy_fallback() {
+        use super::{classify, ApplyStatus};
+        assert_eq!(classify("__repl_fenced__"), Some(ApplyStatus::Fenced));
+        assert_eq!(
+            classify("An error occurred: __repl_fenced__"),
+            Some(ApplyStatus::Fenced)
+        );
+        assert_eq!(classify("__repl_divergent__"), Some(ApplyStatus::Divergent));
+        assert_eq!(
+            classify("An error occurred: __repl_divergent__"),
+            Some(ApplyStatus::Divergent)
+        );
+        assert_eq!(
+            classify("__repl_gap__ 5"),
+            Some(ApplyStatus::Gap { at: 5 })
+        );
+        assert_eq!(
+            classify("An error occurred: __repl_gap__ 0"),
+            Some(ApplyStatus::Gap { at: 0 })
+        );
+        // Rolling-upgrade fallback: old words matched whole only.
+        assert_eq!(classify("fenced"), Some(ApplyStatus::Fenced));
+        assert_eq!(
+            classify("An error occurred: fenced"),
+            Some(ApplyStatus::Fenced)
+        );
+        assert_eq!(classify("divergent"), Some(ApplyStatus::Divergent));
+        assert_eq!(classify("gap at 5"), Some(ApplyStatus::Gap { at: 5 }));
+        assert_eq!(
+            classify("An error occurred: gap at 5"),
+            Some(ApplyStatus::Gap { at: 5 })
         );
     }
 }
