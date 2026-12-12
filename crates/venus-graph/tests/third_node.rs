@@ -347,7 +347,7 @@ async fn no_rehash(env: &Env) {
     let layout = wiki_layout(&pg(env), &env.ws).await.expect("layout");
     assert_eq!(layout.shard_count, 2, "No rehash: shard_count");
     for doc_id in docs.iter().take(4) {
-        let shard = shard_for(hkey(doc_id) as i64, 2);
+        let shard = shard_for(hkey(doc_id) as i64, 2).expect("shard_for");
         assert!(shard == 0 || shard == 1);
         let out = search(&env.router, Some(&env.layout), &env.ws, SHARED, 10, 0, Some(doc_id), None, None)
             .await

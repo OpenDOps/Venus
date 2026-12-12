@@ -245,7 +245,7 @@ impl Router {
     pub async fn set_for_key(&self, db_id: &str, key: i64) -> anyhow::Result<String> {
         let snap = self.inner.map.lock().await;
         let layout = snap.layouts.get(db_id).context("unknown layout")?.clone();
-        let shard = shard_for(key, layout.shard_count);
+        let shard = shard_for(key, layout.shard_count)?;
         Ok(shard_set_id(&layout.db_id, layout.epoch, shard))
     }
 
@@ -420,8 +420,17 @@ impl Router {
             snap.layouts.get(db_id).context("unknown layout")?.clone()
         };
         let shards = match key {
-            Some(key) => vec![shard_for(key, layout.shard_count)],
-            None => (0..layout.shard_count).collect(),
+            Some(key) => vec![shard_for(key, layout.shard_count)?],
+            None => {
+                if layout.shard_count < 1 {
+                    anyhow::bail!(
+                        "layout {} has invalid shard_count {} (must be >= 1)",
+                        layout.db_id,
+                        layout.shard_count
+                    );
+                }
+                (0..layout.shard_count).collect()
+            }
         };
         let mut pending = tokio::task::JoinSet::new();
         for shard in shards {
