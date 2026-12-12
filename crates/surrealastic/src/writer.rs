@@ -334,8 +334,12 @@ enum Prefix {
 enum Tail {
     /// Shared fences match. A shorter copy is only behind.
     Agree,
-    /// The logs could not be read. The claim does not invent a tail.
-    Unreadable,
+    /// Both logs were read but share no row (trimmed past each other).
+    /// Neither tail is called extra; the copy behind is caught up or
+    /// snapshotted past the log (review M1).
+    Disjoint,
+    /// A log read failed. Never treated as agreement (review H12).
+    Unreadable { candidate_failed: bool },
     /// Fences differ at a shared lsn. `on_candidate` means the candidate is
     /// the longer copy and is not the reference.
     Extra { on_candidate: bool, common: i64 },
@@ -347,6 +351,7 @@ enum Tail {
 /// and runs through `tip`. The reference has to hold `tip`: without that row
 /// the copy is past the log. Applied 0 has no row to disagree. A hole or a
 /// fence mismatch inside the overlap is not a prefix.
+#[cfg(test)]
 fn same_log_prefix(reference: &BTreeMap<i64, i64>, shorter: &BTreeMap<i64, i64>, tip: i64) -> bool {
     if tip == 0 {
         return true;
@@ -372,6 +377,7 @@ fn same_log_prefix(reference: &BTreeMap<i64, i64>, shorter: &BTreeMap<i64, i64>,
 }
 
 /// Lowest lsn still in `log` at or below `tip`.
+#[cfg(test)]
 fn oldest_upto(log: &BTreeMap<i64, i64>, tip: i64) -> Option<i64> {
     log.keys().copied().find(|lsn| *lsn <= tip)
 }
@@ -383,6 +389,7 @@ fn oldest_upto(log: &BTreeMap<i64, i64>, tip: i64) -> Option<i64> {
 /// trimmed log met 0. When they share rows but agree on none, one below the
 /// lowest shared lsn: every row either still holds disagrees. `Some(0)` for a
 /// `tip` of 0. `None` when the logs share no row at all: nothing is known.
+#[cfg(test)]
 fn common_point(left: &BTreeMap<i64, i64>, right: &BTreeMap<i64, i64>, tip: i64) -> Option<i64> {
     if tip <= 0 {
         return Some(0);
@@ -1549,6 +1556,7 @@ impl Writer {
             };
             let candidate = read.iter().find(|row| row.node == node).expect("candidate");
             let mut reject: Option<i64> = None;
+            let mut candidate_unreadable = false;
             let mut pending = Vec::new();
             for other in read {
                 if other.node == candidate.node
@@ -1558,7 +1566,14 @@ impl Writer {
                     continue;
                 }
                 match self.tail_of(set, candidate, other).await {
-                    Tail::Agree | Tail::Unreadable => {}
+                    Tail::Agree | Tail::Disjoint => {}
+                    Tail::Unreadable { candidate_failed } => {
+                        if candidate_failed || candidate.applied > other.applied {
+                            banned.insert(candidate.node.clone());
+                            candidate_unreadable = true;
+                            break;
+                        }
+                    }
                     Tail::Extra {
                         on_candidate,
                         common,
@@ -1570,6 +1585,9 @@ impl Writer {
                         pending.push((other.node.clone(), common));
                     }
                 }
+            }
+            if candidate_unreadable {
+                continue;
             }
             if let Some(common) = reject {
                 banned.insert(candidate.node.clone());
@@ -1585,33 +1603,72 @@ impl Writer {
         }
     }
 
-    /// `other` against `candidate`. A disagreement through the shorter tip is
-    /// an extra tail: on the candidate when it is strictly longer, otherwise
-    /// on `other`.
+    /// `other` against `candidate`. Checks the single tip row first (under the
+    /// guard's `prev_fence` chain, matching `(tip, fence)` guarantees matching
+    /// prefixes below `tip`), and pages downward in `REPL_CATCHUP_BATCH`
+    /// windows only on a mismatch (review H12).
     async fn tail_of(&self, set: &SetRow, candidate: &Seen, other: &Seen) -> Tail {
         let tip = candidate.applied.min(other.applied);
         if tip == 0 {
             return Tail::Agree;
         }
-        let Ok(left) = self.fences_through(set, candidate, tip).await else {
-            return Tail::Unreadable;
+        let Ok(left_tip) = self.fences_range(set, candidate, tip, tip).await else {
+            return Tail::Unreadable {
+                candidate_failed: true,
+            };
         };
-        let Ok(right) = self.fences_through(set, other, tip).await else {
-            return Tail::Unreadable;
+        let Ok(right_tip) = self.fences_range(set, other, tip, tip).await else {
+            return Tail::Unreadable {
+                candidate_failed: false,
+            };
         };
-        // Logs that share no row cannot be compared: neither tail is called
-        // extra here. The copy behind is caught up, or snapshotted past the
-        // log (review M1).
-        let Some(common) = common_point(&left, &right, tip) else {
-            return Tail::Unreadable;
-        };
-        if common == tip {
-            Tail::Agree
+        if let (Some(l), Some(r)) = (left_tip.get(&tip), right_tip.get(&tip)) {
+            if l == r {
+                return Tail::Agree;
+            }
+        }
+        let mut lowest_shared = if left_tip.contains_key(&tip) && right_tip.contains_key(&tip) {
+            Some(tip)
         } else {
-            Tail::Extra {
+            None
+        };
+        let batch = i64::from(self.cluster.config().catchup_batch.max(1));
+        let mut high = tip - 1;
+        while high >= 1 {
+            let low = (high - batch + 1).max(1);
+            let Ok(left) = self.fences_range(set, candidate, low, high).await else {
+                return Tail::Unreadable {
+                    candidate_failed: true,
+                };
+            };
+            let Ok(right) = self.fences_range(set, other, low, high).await else {
+                return Tail::Unreadable {
+                    candidate_failed: false,
+                };
+            };
+            for lsn in (low..=high).rev() {
+                match (left.get(&lsn), right.get(&lsn)) {
+                    (Some(l), Some(r)) if l == r => {
+                        return Tail::Extra {
+                            on_candidate: candidate.applied > other.applied,
+                            common: lsn,
+                        };
+                    }
+                    (Some(_), Some(_)) => lowest_shared = Some(lsn),
+                    _ => {}
+                }
+            }
+            if left.is_empty() || right.is_empty() {
+                break;
+            }
+            high = low - 1;
+        }
+        match lowest_shared.map(|lsn| lsn - 1) {
+            Some(common) => Tail::Extra {
                 on_candidate: candidate.applied > other.applied,
                 common,
-            }
+            },
+            None => Tail::Disjoint,
         }
     }
 
@@ -2437,45 +2494,47 @@ impl Writer {
     }
 
     /// A shard copy is only behind when every lsn it holds carries the same
-    /// fence on the reference. One matching tip is not enough (recover-5 M1).
-    /// A missing row or a different fence is divergence (step 8). A reference
-    /// that cannot be read is not "not a prefix": the claim falls back instead
-    /// of keeping a head it cannot serve (recover-5 N4). A shorter copy that
-    /// cannot be read is not a prefix either.
+    /// Checks the single tip row `_repl_log:{tip}` on both copies (under the
+    /// guard's `prev_fence` chain, matching `(tip, fence)` guarantees matching
+    /// prefixes below `tip`; review H12). A missing row or a different fence is
+    /// divergence (step 8). A reference that cannot be read is not "not a
+    /// prefix": the claim falls back instead of keeping a head it cannot serve
+    /// (recover-5 N4). A shorter copy that cannot be read is not a prefix either.
     async fn prefix_of(&self, set: &SetRow, reference: Option<&Seen>, behind: &Seen) -> Prefix {
-        if behind.applied == 0 {
+        let tip = behind.applied;
+        if tip == 0 {
             return Prefix::Yes;
         }
         let Some(reference) = reference else {
             return Prefix::ReferenceGone;
         };
-        let Ok(reference_fences) = self.fences_through(set, reference, behind.applied).await else {
+        let Ok(reference_fences) = self.fences_range(set, reference, tip, tip).await else {
             return Prefix::ReferenceGone;
         };
-        let Ok(shorter_fences) = self.fences_through(set, behind, behind.applied).await else {
+        let Ok(shorter_fences) = self.fences_range(set, behind, tip, tip).await else {
             return Prefix::Divergent;
         };
-        if same_log_prefix(&reference_fences, &shorter_fences, behind.applied) {
-            Prefix::Yes
-        } else {
-            Prefix::Divergent
+        match (reference_fences.get(&tip), shorter_fences.get(&tip)) {
+            (Some(at_ref), Some(at_short)) if at_ref == at_short => Prefix::Yes,
+            _ => Prefix::Divergent,
         }
     }
 
-    /// One range read of `_repl_log` from 1 through `tip` on this copy.
-    async fn fences_through(
+    /// One range read of `_repl_log` from `from` through `to` on this copy.
+    async fn fences_range(
         &self,
         set: &SetRow,
         copy: &Seen,
-        tip: i64,
+        from: i64,
+        to: i64,
     ) -> anyhow::Result<BTreeMap<i64, i64>> {
         let bound = Duration::from_secs(2);
         let conn = tokio::time::timeout(bound, self.cluster.maint_conn(&copy.node, &copy.url))
             .await
-            .map_err(|_| anyhow::anyhow!("fences_through dial {} timed out", copy.node))??;
+            .map_err(|_| anyhow::anyhow!("fences_range dial {} timed out", copy.node))??;
         match tokio::time::timeout(
             bound,
-            crate::link::log_fences(&conn, &set.namespace, &copy.database, 1, tip),
+            crate::link::log_fences(&conn, &set.namespace, &copy.database, from, to),
         )
         .await
         {
@@ -2486,7 +2545,7 @@ impl Writer {
             }
             Err(_) => {
                 self.cluster.drop_maint_conn(&copy.node, &conn).await;
-                anyhow::bail!("fences_through on {} timed out", copy.node)
+                anyhow::bail!("fences_range on {} timed out", copy.node)
             }
         }
     }
@@ -3945,33 +4004,72 @@ impl Mover {
         if tip == 0 {
             return Some(0);
         }
-        let left = match tokio::time::timeout(
-            bound,
-            crate::link::log_fences(&source, &namespace, &reference.2, 1, tip),
-        )
-        .await
-        {
-            Ok(Ok(val)) => val,
-            _ => {
-                self.cluster.drop_maint_conn(&reference.0, &source).await;
-                return None;
+        let read_pair = |from: i64, to: i64| {
+            let source = &source;
+            let copy = &copy;
+            let namespace = &namespace;
+            let ref_node = &reference.0;
+            let ref_db = &reference.2;
+            let copy_db = &copy_db;
+            async move {
+                let left = match tokio::time::timeout(
+                    bound,
+                    crate::link::log_fences(source, namespace, ref_db, from, to),
+                )
+                .await
+                {
+                    Ok(Ok(val)) => val,
+                    _ => {
+                        self.cluster.drop_maint_conn(ref_node, source).await;
+                        return None;
+                    }
+                };
+                let right = match tokio::time::timeout(
+                    bound,
+                    crate::link::log_fences(copy, namespace, copy_db, from, to),
+                )
+                .await
+                {
+                    Ok(Ok(val)) => val,
+                    _ => {
+                        self.cluster.drop_maint_conn(node, copy).await;
+                        return None;
+                    }
+                };
+                Some((left, right))
             }
         };
-        let right = match tokio::time::timeout(
-            bound,
-            crate::link::log_fences(&copy, &namespace, &copy_db, 1, tip),
-        )
-        .await
-        {
-            Ok(Ok(val)) => val,
-            _ => {
-                self.cluster.drop_maint_conn(node, &copy).await;
-                return None;
+        let (left_tip, right_tip) = read_pair(tip, tip).await?;
+        if let (Some(l), Some(r)) = (left_tip.get(&tip), right_tip.get(&tip)) {
+            if l == r {
+                return Some(tip);
             }
+        }
+        let mut lowest_shared = if left_tip.contains_key(&tip) && right_tip.contains_key(&tip) {
+            Some(tip)
+        } else {
+            None
         };
+        let batch = i64::from(self.cluster.config().catchup_batch.max(1));
+        let mut high = tip - 1;
+        while high >= 1 {
+            let low = (high - batch + 1).max(1);
+            let (left, right) = read_pair(low, high).await?;
+            for lsn in (low..=high).rev() {
+                match (left.get(&lsn), right.get(&lsn)) {
+                    (Some(l), Some(r)) if l == r => return Some(lsn),
+                    (Some(_), Some(_)) => lowest_shared = Some(lsn),
+                    _ => {}
+                }
+            }
+            if left.is_empty() || right.is_empty() {
+                break;
+            }
+            high = low - 1;
+        }
         // No shared row (both logs trimmed past each other): `lost` gets only
         // what this copy holds above the reference's tip (review M1).
-        Some(common_point(&left, &right, tip).unwrap_or(source_at))
+        Some(lowest_shared.map(|lsn| lsn - 1).unwrap_or(source_at))
     }
 
     /// This copy rejected a body another copy committed (recover.md step 3).
@@ -6103,15 +6201,19 @@ async fn divergence_point(
         return Ok(None);
     }
     let floor = applied.saturating_sub(10_000).max(0);
-    let mut lsn = applied - 1;
-    while lsn > floor {
-        let mine = log_fence(target, namespace, target_db, lsn).await?;
-        let theirs = log_fence(source, namespace, source_db, lsn).await?;
-        match (mine, theirs) {
-            (Some(mine), Some(theirs)) if mine == theirs => return Ok(Some(lsn)),
-            (Some(_), Some(_)) => lsn -= 1,
-            _ => return Ok(Some(lsn)),
+    let mut high = applied - 1;
+    while high > floor {
+        let low = (high - 500 + 1).max(floor + 1);
+        let mine = crate::link::log_fences(target, namespace, target_db, low, high).await?;
+        let theirs = crate::link::log_fences(source, namespace, source_db, low, high).await?;
+        for lsn in (low..=high).rev() {
+            match (mine.get(&lsn), theirs.get(&lsn)) {
+                (Some(m), Some(t)) if m == t => return Ok(Some(lsn)),
+                (Some(_), Some(_)) => {}
+                _ => return Ok(Some(lsn)),
+            }
         }
+        high = low - 1;
     }
     Ok(Some(floor))
 }
@@ -6978,18 +7080,31 @@ async fn report_lost(lane: &LaneCopy, job: &CatchUp) -> anyhow::Result<()> {
     };
     let conn = lane.cluster.maint_conn(&lane.node_id, &lane.url).await?;
     let database = lane.db();
-    // No body is selected: a tag is read whatever its row's body holds, so a
-    // corrupt body can neither shorten this list nor stop `lost` (review H3).
-    let value = crate::link::query_logged(
-        &conn,
-        &lane.namespace,
-        &database,
-        "SELECT tag, <string> id AS id FROM _repl_log;",
-    )
-    .await
-    .context("extra tail")?;
-    let tags: Vec<String> = crate::layout::tags_from_log(&value)
-        .with_context(|| format!("extra tail of {} on {}", job.set_id, lane.node_id))?
+    let (applied, _) = crate::link::state_of(&conn, &lane.namespace, &database)
+        .await
+        .context("extra tail state")?;
+    // No body is selected, and only the divergent tail above `common` is paged
+    // in `REPL_CATCHUP_BATCH` windows (review H3, H12). Any unreadable page
+    // fails the snapshot before `lost` is called.
+    let batch = i64::from(lane.cluster.config().catchup_batch.max(1));
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    let mut from = common + 1;
+    while from <= applied {
+        let end = (from + batch - 1).min(applied);
+        let value = crate::link::query_logged(
+            &conn,
+            &lane.namespace,
+            &database,
+            &format!("SELECT tag, <string> id AS id FROM _repl_log:{from}..={end};"),
+        )
+        .await
+        .context("extra tail")?;
+        let page = crate::layout::tags_from_log(&value)
+            .with_context(|| format!("extra tail of {} on {}", job.set_id, lane.node_id))?;
+        rows.extend(page);
+        from = end + 1;
+    }
+    let tags: Vec<String> = rows
         .into_iter()
         .filter(|(lsn, tag)| *lsn > common && tag != HOLE_TAG && tag != BASE_TAG)
         .map(|(_, tag)| tag)

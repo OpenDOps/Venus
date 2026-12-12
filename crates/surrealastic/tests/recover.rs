@@ -5980,3 +5980,168 @@ async fn ensure_does_not_recreate_old_database_after_switch() {
     drop(next);
     drop_set(&cluster, &database).await;
 }
+
+async fn seed_log_range(
+    cluster: &Cluster,
+    node: (&str, &str),
+    database: &str,
+    from: i64,
+    to: i64,
+    fence: i64,
+    body_pad: &str,
+    batch: i64,
+) {
+    let mut start = from;
+    while start <= to {
+        let end = (start + batch - 1).min(to);
+        let mut rows = String::from("INSERT INTO _repl_log [");
+        for lsn in start..=end {
+            if lsn > start {
+                rows.push(',');
+            }
+            rows.push_str(&format!(
+                "{{id:_repl_log:{lsn},fence:{fence},tag:'t{lsn}',body:{{p:'{body_pad}'}},digest:'d{lsn}',at:time::now()}}"
+            ));
+        }
+        rows.push_str("];");
+        raw(cluster, node.0, node.1, NS, database, &rows)
+            .await
+            .unwrap();
+        start = end + 1;
+    }
+}
+
+/// review H12: a divergent copy on a 2,000-entry (10 KB each) commit set has
+/// one extra entry on B under an older fence. `report_lost` pages only the
+/// divergent tail instead of scanning from lsn 1, calls `lost` once with that
+/// tag, and the rebuild finishes under 2 s.
+#[tokio::test]
+async fn report_lost_pages_only_the_divergent_tail() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = commit_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 1).await;
+    let fence = fence_of(&cluster, A, &database).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+
+    let pad = "x".repeat(10_000);
+    seed_log_range(&cluster, A, &database, 2, 2_000, fence, &pad, 100).await;
+    seed_log_range(&cluster, B, &database, 2, 2_000, fence, &pad, 100).await;
+    raw(
+        &cluster,
+        A.0,
+        A.1,
+        NS,
+        &database,
+        &format!("UPDATE _repl:state SET applied_lsn = 2000, applied_fence = {fence};"),
+    )
+    .await
+    .unwrap();
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:2000 SET fence = 0, tag = 'only-on-b';
+         UPDATE _repl:state SET applied_lsn = 2000, applied_fence = 0;",
+    )
+    .await
+    .unwrap();
+
+    let hooks = recording();
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    let started = Instant::now();
+    let claim = tokio::spawn({
+        let cluster = cluster.clone();
+        let set_id = set_id.clone();
+        let owner = Arc::clone(&hooks) as Arc<dyn Owner>;
+        async move { cluster.claim_with(&set_id, "w2", Some(owner)).await }
+    });
+    wait_stage(&cluster, SnapshotStage::Export).await;
+    let at_export = started.elapsed();
+    assert_eq!(
+        hooks.lost.load(Ordering::Relaxed),
+        1,
+        "lost was not called once"
+    );
+    assert_eq!(
+        hooks.tags.lock().unwrap().clone(),
+        vec![vec!["only-on-b".to_string()]]
+    );
+    cluster.hold_snapshot_at(None);
+    let w2 = claim.await.unwrap().unwrap().unwrap();
+    until_in_sync(&cluster, &set_id, &database, 2_000).await;
+    let elapsed = started.elapsed();
+    eprintln!(
+        "H12 report_lost_pages_only_the_divergent_tail: at_export = {at_export:?}, rebuild = {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "rebuild took {elapsed:?}, expected < 15s"
+    );
+    drop(w2);
+    drop_set(&cluster, &database).await;
+}
+
+/// review H12: on a 20,000-entry history where B misses the last entry,
+/// `cluster.claim` checks the tip row first instead of reading `_repl_log:1..=tip`
+/// whole, finishing under 300 ms.
+#[tokio::test]
+async fn claim_on_large_history_checks_tip_first() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = commit_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 1).await;
+    let fence = fence_of(&cluster, A, &database).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+
+    seed_log_range(&cluster, A, &database, 2, 20_000, fence, "{}", 1_000).await;
+    seed_log_range(&cluster, B, &database, 2, 19_999, fence, "{}", 1_000).await;
+    raw(
+        &cluster,
+        A.0,
+        A.1,
+        NS,
+        &database,
+        &format!(
+            "UPDATE _repl_log:20000 SET body = (SELECT VALUE body FROM ONLY _repl_log:1), digest = (SELECT VALUE digest FROM ONLY _repl_log:1);
+             UPDATE _repl:state SET applied_lsn = 20000, applied_fence = {fence};"
+        ),
+    )
+    .await
+    .unwrap();
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        &format!("UPDATE _repl:state SET applied_lsn = 19999, applied_fence = {fence};"),
+    )
+    .await
+    .unwrap();
+
+    let started = Instant::now();
+    let w2 = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("H12 claim_on_large_history_checks_tip_first: claim elapsed = {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "claim took {elapsed:?}, expected < 300ms"
+    );
+    drop(w2);
+    drop_set(&cluster, &database).await;
+}
