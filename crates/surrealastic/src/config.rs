@@ -64,7 +64,8 @@ pub struct Config {
     /// Password for `import_user` (`REPL_IMPORT_PASS`). Empty falls back to
     /// `surreal_pass` so dev and test nodes need no extra env var.
     pub import_pass: String,
-    /// PEM file for `wss://` nodes. Empty uses the default web PKI roots.
+    /// PEM CA bundle for TLS (`wss://`) nodes (`REPL_TLS_CA`). Required for TLS
+    /// nodes; empty is refused when dialing or probing TLS.
     pub tls_ca: String,
 }
 

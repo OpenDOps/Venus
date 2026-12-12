@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1105,8 +1105,10 @@ impl Inner {
             }
         }
         let mut set = JoinSet::new();
+        let tls_ca = self.cluster.config().tls_ca.clone();
         for (node, url) in urls {
-            set.spawn(async move { (node, node_ready(&url).await) });
+            let tls_ca = tls_ca.clone();
+            set.spawn(async move { (node, node_ready(&url, &tls_ca).await) });
         }
         while let Some(joined) = set.join_next().await {
             let Ok((node, ready)) = joined else {
@@ -1710,7 +1712,7 @@ impl Inner {
         let set = store::load_set(self.cluster.pool(), &set_id).await?;
         let mut best = 0_i64;
         for copy in copies {
-            if !node_ready(&copy.url).await {
+            if !node_ready(&copy.url, &self.cluster.config().tls_ca).await {
                 continue;
             }
             // A maintenance read, on its own connection (review L7).
@@ -1745,7 +1747,7 @@ impl Inner {
         let set = store::load_set(self.cluster.pool(), &set_id).await?;
         let mut best: Option<i64> = None;
         for copy in copies {
-            if !node_ready(&copy.url).await {
+            if !node_ready(&copy.url, &self.cluster.config().tls_ca).await {
                 continue;
             }
             // A maintenance read on its own connection: a slow node costs
@@ -1802,7 +1804,7 @@ impl Inner {
         let copies = self.cluster.copies(commit_set).await?;
         let mut saw = false;
         for copy in copies {
-            if !node_ready(&copy.url).await {
+            if !node_ready(&copy.url, &self.cluster.config().tls_ca).await {
                 continue;
             }
             // A maintenance read on its own connection (review L7).
@@ -1871,7 +1873,7 @@ impl Inner {
         let copies = self.cluster.copies(&set_id).await?;
         let mut live = Vec::new();
         for copy in &copies {
-            if node_ready(&copy.url).await {
+            if node_ready(&copy.url, &self.cluster.config().tls_ca).await {
                 live.push(copy.node_id.clone());
             }
         }
@@ -3532,55 +3534,84 @@ async fn watch_nodes(inner: Arc<Inner>, stop: Arc<AtomicBool>) {
 /// so a cached socket cannot hold the lease (recover-5 M3).
 pub(crate) const PROBE_DIAL: Duration = Duration::from_millis(400);
 
-pub(crate) async fn node_ready(url: &str) -> bool {
+pub(crate) async fn node_ready(url: &str, tls_ca: &str) -> bool {
     let url = url.to_string();
-    tokio::task::spawn_blocking(move || probe(&url))
+    let tls_ca = tls_ca.to_string();
+    tokio::task::spawn_blocking(move || probe(&url, &tls_ca))
         .await
         .unwrap_or(false)
 }
 
-fn probe(url: &str) -> bool {
-    let addr = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    let Ok(addr) = addr.parse::<SocketAddr>() else {
+fn probe(url: &str, tls_ca: &str) -> bool {
+    let (secure, rest) = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("wss://"))
+    {
+        (true, rest)
+    } else if let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("ws://"))
+    {
+        (false, rest)
+    } else if url.contains("://") {
+        return false;
+    } else {
+        (false, url)
+    };
+    let authority = rest.trim_end_matches('/');
+    let Some((host, port_str)) = authority.rsplit_once(':') else {
         return false;
     };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_DIAL) else {
+    let Ok(port) = port_str.parse::<u16>() else {
         return false;
     };
-    let _ = stream.set_nonblocking(true);
+    let host_clean = host.trim_matches(['[', ']']);
+    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host_clean, port)) else {
+        return false;
+    };
     let started = std::time::Instant::now();
-    let deadline = PROBE_DIAL;
-    let request = b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n";
-    let mut sent = 0_usize;
-    let mut buf = [0_u8; 16];
-    loop {
-        if started.elapsed() > deadline {
+    let mut stream = None;
+    for addr in addrs {
+        let Some(remaining) = PROBE_DIAL.checked_sub(started.elapsed()) else {
             return false;
-        }
-        if sent < request.len() {
-            match stream.write(&request[sent..]) {
-                Ok(0) => return false,
-                Ok(n) => sent += n,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-                Err(_) => return false,
-            }
-            continue;
-        }
-        match stream.read(&mut buf) {
-            Ok(n) if n > 0 => return buf.starts_with(b"HTTP"),
-            Ok(_) => return false,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => return false,
+        };
+        if let Ok(s) = TcpStream::connect_timeout(&addr, remaining) {
+            stream = Some(s);
+            break;
         }
     }
+    let Some(mut stream) = stream else {
+        return false;
+    };
+    let Some(remaining) = PROBE_DIAL.checked_sub(started.elapsed()) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(remaining));
+    let _ = stream.set_write_timeout(Some(remaining));
+    if secure {
+        let Ok(tls) = crate::link::tls_config(tls_ca) else {
+            return false;
+        };
+        let Ok(name) = rustls::pki_types::ServerName::try_from(host_clean.to_string()) else {
+            return false;
+        };
+        let Ok(conn) = rustls::ClientConnection::new(Arc::new(tls), name) else {
+            return false;
+        };
+        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+        probe_http(&mut tls_stream, authority)
+    } else {
+        probe_http(&mut stream, authority)
+    }
+}
+
+fn probe_http(stream: &mut (impl Read + Write), authority: &str) -> bool {
+    let request = format!("GET /health HTTP/1.0\r\nHost: {authority}\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut buf = [0_u8; 16];
+    matches!(stream.read(&mut buf), Ok(n) if n > 0 && buf[..n].starts_with(b"HTTP"))
 }
 
 #[cfg(test)]
@@ -3600,6 +3631,128 @@ mod tests {
         ] {
             assert!(accept_read(sql).is_err(), "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn node_ready_accepts_hostnames_ws_and_tls() {
+        use std::io::{BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::process::Command;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind health listener");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 256];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        assert!(
+            super::node_ready(&format!("127.0.0.1:{port}"), "").await,
+            "bare IP:port should be ready"
+        );
+        assert!(
+            super::node_ready(&format!("localhost:{port}"), "").await,
+            "localhost:{port} should be ready"
+        );
+        assert!(
+            super::node_ready(&format!("http://localhost:{port}"), "").await,
+            "http://localhost:{port} should be ready"
+        );
+        assert!(
+            super::node_ready(&format!("ws://127.0.0.1:{port}"), "").await,
+            "ws://127.0.0.1:{port} should be ready"
+        );
+        let _ = server.join();
+
+        // TLS (`wss://` and `https://`) behind the same self-signed CA shape used by `live::tls`.
+        let dir =
+            std::env::temp_dir().join(format!("surrealastic-probe-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let made = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                "-addext",
+                "basicConstraints=CA:FALSE",
+                "-addext",
+                "keyUsage=digitalSignature,keyEncipherment",
+                "-addext",
+                "extendedKeyUsage=serverAuth",
+            ])
+            .output()
+            .expect("openssl");
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+        let key_pem = std::fs::read(&key_path).unwrap();
+        let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_slice()))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))
+            .unwrap()
+            .expect("private key");
+        let provider = rustls::crypto::ring::default_provider();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls listener");
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        let tls_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((tcp, _)) = tls_listener.accept() else {
+                    break;
+                };
+                let conn = rustls::ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = [0_u8; 256];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+        let ca = cert_path.to_str().unwrap();
+        assert!(
+            super::node_ready(&format!("wss://127.0.0.1:{tls_port}"), ca).await,
+            "wss://127.0.0.1:{tls_port} should be ready"
+        );
+        assert!(
+            super::node_ready(&format!("wss://localhost:{tls_port}"), ca).await,
+            "wss://localhost:{tls_port} should be ready"
+        );
+        let _ = tls_server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
