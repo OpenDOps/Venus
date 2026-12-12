@@ -123,22 +123,26 @@ struct Inner {
 }
 
 /// `repl_node` as one read saw it: `(node_id, state, seconds in that state)`,
-/// and when the read ran.
+/// when the read ran, and whether a `repl_set`/`repl_copy` notice (or listener
+/// reconnect) triggered it.
 pub(crate) struct NodeSnap {
     pub rows: Vec<(String, String, f64)>,
     pub at: std::time::Instant,
+    pub map_changed: bool,
 }
 
 /// What the cluster's one listener publishes. `notices` counts
 /// `NOTIFY repl_map` (and listener reconnects, which may have missed some).
-/// `nodes` is reloaded once per notice and every `REPL_MAP_RELOAD_MS`, so N
-/// layouts in one process cost one query per change, not N.
+/// `nodes` is reloaded once per debounced notice burst and every
+/// `REPL_MAP_RELOAD_MS`, so N layouts in one process cost one query per change,
+/// not N.
 struct MapWatch {
     notices: tokio::sync::watch::Sender<u64>,
     nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>,
 }
 
 const LISTEN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+const MAP_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
 async fn run_map_watch(
     weak: std::sync::Weak<Inner>,
@@ -146,25 +150,27 @@ async fn run_map_watch(
     notices: tokio::sync::watch::Sender<u64>,
     nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>,
 ) {
-    let publish_nodes = |pool: PgPool, nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>| {
-        #[cfg(feature = "fault")]
-        if let Some(inner) = weak.upgrade() {
-            inner
-                .node_loads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        async move {
-        if let Ok(rows) = store::load_node_ages(&pool).await {
-            let _ = nodes.send(Arc::new(NodeSnap {
-                rows,
-                at: std::time::Instant::now(),
-            }));
-        }
-        }
-    };
+    let publish_nodes =
+        |pool: PgPool, nodes: tokio::sync::watch::Sender<Arc<NodeSnap>>, map_changed: bool| {
+            #[cfg(feature = "fault")]
+            if let Some(inner) = weak.upgrade() {
+                inner
+                    .node_loads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            async move {
+                if let Ok(rows) = store::load_node_ages(&pool).await {
+                    let _ = nodes.send(Arc::new(NodeSnap {
+                        rows,
+                        at: std::time::Instant::now(),
+                        map_changed,
+                    }));
+                }
+            }
+        };
     let mut listener: Option<sqlx::postgres::PgListener> = None;
     let mut backoff = LISTEN_BACKOFF;
-    publish_nodes(pool.clone(), nodes.clone()).await;
+    publish_nodes(pool.clone(), nodes.clone(), true).await;
     loop {
         let Some(inner) = weak.upgrade() else {
             break;
@@ -189,7 +195,7 @@ async fn run_map_watch(
                     // Notices sent while no listener was up are lost: count
                     // this as one, so every subscriber reloads.
                     notices.send_modify(|n| *n += 1);
-                    publish_nodes(pool.clone(), nodes.clone()).await;
+                    publish_nodes(pool.clone(), nodes.clone(), true).await;
                 }
                 None => {
                     tokio::time::sleep(backoff.min(reload.max(LISTEN_BACKOFF))).await;
@@ -200,14 +206,31 @@ async fn run_map_watch(
         };
         tokio::select! {
             notice = active.recv() => {
-                if notice.is_err() {
+                let Ok(first) = notice else {
                     listener = None;
                     continue;
+                };
+                let mut map_changed = matches!(first.payload(), "repl_set" | "repl_copy");
+                // Debounce bursts (H16): drain notices for 200 ms, then read once.
+                let deadline = tokio::time::Instant::now() + MAP_DEBOUNCE;
+                loop {
+                    match tokio::time::timeout_at(deadline, active.recv()).await {
+                        Ok(Ok(more)) => {
+                            if matches!(more.payload(), "repl_set" | "repl_copy") {
+                                map_changed = true;
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            listener = None;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
                 notices.send_modify(|n| *n += 1);
-                publish_nodes(pool.clone(), nodes.clone()).await;
+                publish_nodes(pool.clone(), nodes.clone(), map_changed).await;
             }
-            _ = tokio::time::sleep(reload) => publish_nodes(pool.clone(), nodes.clone()).await,
+            _ = tokio::time::sleep(reload) => publish_nodes(pool.clone(), nodes.clone(), false).await,
         }
     }
 }
@@ -327,7 +350,11 @@ impl Drop for BuildSlot {
 
 impl Cluster {
     pub async fn connect(database_url: &str, config: Config) -> anyhow::Result<Self> {
-        let pool = PgPool::connect(database_url)
+        let acquire_timeout = (config.lease / 3).max(std::time::Duration::from_secs(1));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(20)
+            .acquire_timeout(acquire_timeout)
+            .connect(database_url)
             .await
             .context("connect postgres")?;
         store::migrate(&pool).await?;
@@ -1447,6 +1474,7 @@ impl Cluster {
             let (nodes, _) = tokio::sync::watch::channel(Arc::new(NodeSnap {
                 rows: Vec::new(),
                 at: std::time::Instant::now(),
+                map_changed: false,
             }));
             tokio::spawn(run_map_watch(
                 Arc::downgrade(&self.inner),
