@@ -1232,6 +1232,7 @@ impl Cluster {
     }
 
     pub async fn upsert_set(&self, set: &SetRow) -> anyhow::Result<()> {
+        store::validate_set(set)?;
         store::ensure_lease(self.pool(), &set.lease).await?;
         sqlx::query(
             "INSERT INTO repl_set (set_id, pool, namespace, database, copies, ack, lease)

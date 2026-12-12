@@ -21,7 +21,7 @@ fn item(key: i64) -> Item {
 #[test]
 fn modulo() {
     for key in 0..10 {
-        assert_eq!(shard_for(key, 2), (key % 2) as i32, "key {key}");
+        assert_eq!(shard_for(key, 2).unwrap(), (key % 2) as i32, "key {key}");
     }
     let forward: Vec<Item> = (0..10).map(item).collect();
     let mut backward = forward.clone();
@@ -32,7 +32,7 @@ fn modulo() {
 fn placed(items: &[Item]) -> Vec<(i64, i32)> {
     let mut pairs: Vec<_> = items
         .iter()
-        .map(|item| (item.key, shard_for(item.key, 2)))
+        .map(|item| (item.key, shard_for(item.key, 2).unwrap()))
         .collect();
     pairs.sort();
     pairs
@@ -40,9 +40,9 @@ fn placed(items: &[Item]) -> Vec<(i64, i32)> {
 
 #[test]
 fn dual_grouping() {
-    assert_eq!(shards_for(2, 2, Some(4)), vec![0, 2]);
-    assert_eq!(shards_for(1, 2, Some(4)), vec![1]);
-    assert_eq!(shards_for(6, 2, Some(4)), vec![0, 2]);
+    assert_eq!(shards_for(2, 2, Some(4)).unwrap(), vec![0, 2]);
+    assert_eq!(shards_for(1, 2, Some(4)).unwrap(), vec![1]);
+    assert_eq!(shards_for(6, 2, Some(4)).unwrap(), vec![0, 2]);
 }
 
 #[test]
@@ -702,6 +702,15 @@ fn no_field_hash() {
         files += 1;
     });
     assert!(files >= 8, "walked {files} sources");
+}
+
+#[test]
+fn shard_for_zero_returns_err() {
+    assert!(shard_for(1, 0).is_err());
+    assert!(shard_for(1, -1).is_err());
+    assert!(shards_for(1, 0, None).is_err());
+    assert!(shards_for(1, 2, Some(0)).is_err());
+    assert!(shards_for(1, 2, Some(-2)).is_err());
 }
 
 fn visit(dir: &Path, each: &mut dyn FnMut(&Path)) {
