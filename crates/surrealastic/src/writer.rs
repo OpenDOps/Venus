@@ -3351,7 +3351,11 @@ impl Writer {
                 // send left a socket, or every copy is behind with nothing
                 // pending to fill it. The entry never became history.
                 let is_tip = self.mover.is_tip(set_id, entry.lsn).await;
-                if matches!(nobody, Nobody::Rejected) && !is_tip {
+                let explicit_rejection = !refusing.is_empty()
+                    && refusing
+                        .iter()
+                        .all(|(_, err)| !crate::link::is_engine_or_io_text(&format!("{err:#}")));
+                if matches!(nobody, Nobody::Rejected) && explicit_rejection && !is_tip {
                     // A newer lsn is already issued (recover.md step 4). Rolling
                     // back would leave an lsn with no log row under it: fill it
                     // with an empty entry tagged `hole`, then the successors land.

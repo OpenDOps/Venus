@@ -5491,3 +5491,27 @@ async fn refilled_shard_is_caught_up() {
     drop(layout);
     drop_lay(&cluster, &lay).await;
 }
+
+#[tokio::test]
+async fn stopped_copy_during_inflight_write_is_lagging_not_hole() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 3).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodyAlways));
+    let older = spawn_write(&writer, &set_id, 4);
+    let stopped = Stopped::search_0();
+    let newer = spawn_write(&writer, &set_id, 5);
+    let _ = tokio::time::timeout(Duration::from_secs(3), older).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), newer).await;
+    let st_a = state(&cluster, &set_id, A.0).await;
+    assert_ne!(st_a, "refused", "stopped copy must not be marked refused");
+    drop(stopped);
+    wait_port(28731);
+    let tag_a = log_tag(&cluster, A, &database, 4).await;
+    assert_ne!(tag_a, "hole", "A must not have a hole at lsn 4");
+    let tag_b = log_tag(&cluster, B, &database, 4).await;
+    assert_ne!(tag_b, "hole", "B must not have a hole at lsn 4");
+    drop_set(&cluster, &database).await;
+}

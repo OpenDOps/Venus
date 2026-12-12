@@ -1000,3 +1000,41 @@ impl Drop for RemoveContainer {
 fn scopeguard_stop(name: String) -> RemoveContainer {
     RemoveContainer(name)
 }
+
+#[tokio::test]
+async fn thrown_link_words_do_not_eject_node() {
+    let _guard = lock();
+    wait_port(28731);
+    wait_port(28732);
+    let cluster = cluster_with(config_long()).await;
+    let (set_id, _) = scratch(&cluster, 1, 1).await;
+    let writer = cluster.claim(&set_id, "a").await.unwrap().unwrap();
+    writer.write(&set_id, doc(1), "t").await.unwrap();
+    let router = surrealastic::Router::start(cluster.clone()).await.unwrap();
+    let err = router
+        .read_set(
+            &set_id,
+            r#"THROW "connection closed";"#,
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("THROW must return an error");
+    assert!(
+        err.contains("connection closed"),
+        "statement error must be returned verbatim, got: {err}"
+    );
+    assert_ne!(err, "timeout", "statement error must not become timeout");
+    let ok = router
+        .read_set(
+            &set_id,
+            "SELECT VALUE n FROM item:1;",
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("node must remain eligible after statement error");
+    assert!(ok.contains('1'), "expected row 1, got: {ok}");
+}

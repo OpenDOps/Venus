@@ -281,7 +281,7 @@ impl Router {
         let first = self.spawn_query(set_id, primary.clone(), script.clone());
         flight.watch(&first);
         tokio::pin!(first);
-        let mut hedge: Option<JoinHandle<Result<String, String>>> = None;
+        let mut hedge: Option<JoinHandle<Result<String, QueryErr>>> = None;
         let mut hedge_failed = false;
         let mut primary_open = true;
         loop {
@@ -315,16 +315,16 @@ impl Router {
                             return Ok(text);
                         }
                         Ok(Err(err)) => {
-                            if fail_kind(&err) == FailKind::Statement {
-                                return Err(reason(&err));
+                            if err.kind == FailKind::Statement {
+                                return Err(err.reason());
                             }
-                            self.finish_err(&primary, &err).await;
+                            self.finish_err(&primary, err.kind).await;
                             if hedge.is_none() {
                                 if hedge_failed {
-                                    return Err(reason(&err));
+                                    return Err(err.reason());
                                 }
                                 let Some(other) = second.clone() else {
-                                    return Err(reason(&err));
+                                    return Err(err.reason());
                                 };
                                 self.inner.failovers.fetch_add(1, Ordering::Relaxed);
                                 backup = Some(Backup::arm(Arc::clone(&self.inner), other.clone()));
@@ -357,15 +357,15 @@ impl Router {
                             return Ok(text);
                         }
                         Ok(Err(err)) => {
-                            if fail_kind(&err) != FailKind::Statement {
+                            if err.kind != FailKind::Statement {
                                 if let Some(held) = backup.as_ref() {
-                                    self.finish_err(&held.node, &err).await;
+                                    self.finish_err(&held.node, err.kind).await;
                                 }
                             }
                             backup.take();
                             hedge_failed = true;
                             if !primary_open {
-                                return Err(reason(&err));
+                                return Err(err.reason());
                             }
                         }
                         Err(_) => {
@@ -455,7 +455,7 @@ impl Router {
         set_id: &str,
         node: String,
         script: String,
-    ) -> JoinHandle<Result<String, String>> {
+    ) -> JoinHandle<Result<String, QueryErr>> {
         let cluster = self.inner.cluster.clone();
         let map = Arc::clone(&self.inner);
         let set_id = set_id.to_string();
@@ -466,12 +466,18 @@ impl Router {
                     .sets
                     .get(&set_id)
                     .context("unknown set")
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| QueryErr {
+                        kind: FailKind::Statement,
+                        text: e.to_string(),
+                    })?;
                 let copy = snap
                     .copies
                     .get(&set_id)
                     .and_then(|copies| copies.iter().find(|c| c.node_id == node))
-                    .ok_or_else(|| "unknown copy".to_string())?;
+                    .ok_or_else(|| QueryErr {
+                        kind: FailKind::Statement,
+                        text: "unknown copy".to_string(),
+                    })?;
                 let database = if copy.database.is_empty() {
                     set.database.clone()
                 } else {
@@ -483,19 +489,20 @@ impl Router {
             if previous.is_some_and(|open| open != url) {
                 cluster.disconnect(&node).await;
             }
-            let conn = cluster
-                .conn(&node, &url)
-                .await
-                .map_err(|err| format!("{err:#}"))?;
+            let conn = cluster.conn(&node, &url).await.map_err(|err| QueryErr {
+                kind: fail_kind_error(&err),
+                text: format!("{err:#}"),
+            })?;
             match crate::link::query_json_last(&conn, &namespace, &database, &script).await {
                 Ok(value) => Ok(value.to_string()),
                 Err(err) => {
+                    let kind = fail_kind_error(&err);
                     let text = format!("{err:#}");
-                    if fail_kind(&text) == FailKind::Link {
+                    if kind == FailKind::Link {
                         map.dialed.lock().await.remove(&node);
                         cluster.disconnect(&node).await;
                     }
-                    Err(text)
+                    Err(QueryErr { kind, text })
                 }
             }
         })
@@ -552,8 +559,8 @@ impl Router {
         load.p95 = remember_sample(&mut load.samples, took);
     }
 
-    async fn finish_err(&self, node: &str, err: &str) {
-        if fail_kind(err) == FailKind::Link {
+    async fn finish_err(&self, node: &str, kind: FailKind) {
+        if kind == FailKind::Link {
             self.eject(node).await;
             self.drop_node(node).await;
         }
@@ -576,8 +583,8 @@ impl Router {
         &self,
         flight: &mut Flight,
         primary_open: &mut bool,
-        first: &mut std::pin::Pin<&mut JoinHandle<Result<String, String>>>,
-        hedge: &mut Option<JoinHandle<Result<String, String>>>,
+        first: &mut std::pin::Pin<&mut JoinHandle<Result<String, QueryErr>>>,
+        hedge: &mut Option<JoinHandle<Result<String, QueryErr>>>,
         backup: &mut Option<Backup>,
         primary: &str,
         second: &Option<String>,
@@ -623,7 +630,7 @@ impl Flight {
         }
     }
 
-    fn watch(&mut self, task: &JoinHandle<Result<String, String>>) {
+    fn watch(&mut self, task: &JoinHandle<Result<String, QueryErr>>) {
         self.tasks.push(task.abort_handle());
     }
 
@@ -903,6 +910,43 @@ enum FailKind {
     Statement,
 }
 
+struct QueryErr {
+    kind: FailKind,
+    text: String,
+}
+
+impl QueryErr {
+    fn reason(self) -> String {
+        match self.kind {
+            FailKind::Behind => "behind".to_string(),
+            FailKind::Link => "timeout".to_string(),
+            FailKind::Statement => self.text,
+        }
+    }
+}
+
+fn fail_kind_error(err: &anyhow::Error) -> FailKind {
+    if let Some(send) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::link::SendError>())
+    {
+        return match send {
+            crate::link::SendError::Transport(_) | crate::link::SendError::Resource(_) => {
+                FailKind::Link
+            }
+            crate::link::SendError::Body(body) => {
+                let lower = format!("{body:#}").to_ascii_lowercase();
+                if lower.contains("behind") {
+                    FailKind::Behind
+                } else {
+                    FailKind::Statement
+                }
+            }
+        };
+    }
+    fail_kind(&format!("{err:#}"))
+}
+
 fn fail_kind(err: &str) -> FailKind {
     let lower = err.to_ascii_lowercase();
     if lower.contains("parse error") || lower.contains("unexpected token") {
@@ -939,6 +983,7 @@ fn is_link(lower: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+#[cfg(test)]
 fn reason(err: &str) -> String {
     match fail_kind(err) {
         FailKind::Behind => "behind".to_string(),
