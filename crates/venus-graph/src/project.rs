@@ -368,6 +368,7 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
         rids.extend(headings.iter().map(|block| block.id.clone()));
         rids.push(mention.clone());
         if doc.remove {
+            body = body.boundary();
             items.push(Item {
                 key,
                 item: doc.doc_id.clone(),
@@ -415,18 +416,20 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
             }),
         )?;
         if let Some(index_error) = item_size_error(&search, item_cap) {
-            body = body.try_upsert(
-                &page,
-                json!({
-                    "git_path": doc.git_path,
-                    "title": doc.title,
-                    "indexed_sha": doc.indexed_sha,
-                    "hkey": key,
-                    "pass": 1,
-                    "index_error": index_error,
-                    "incremental_count": 0,
-                }),
-            )?;
+            body = body
+                .try_upsert(
+                    &page,
+                    json!({
+                        "git_path": doc.git_path,
+                        "title": doc.title,
+                        "indexed_sha": doc.indexed_sha,
+                        "hkey": key,
+                        "pass": 1,
+                        "index_error": index_error,
+                        "incremental_count": 0,
+                    }),
+                )?
+                .boundary();
             items.push(Item {
                 key,
                 item: doc.doc_id.clone(),
@@ -501,7 +504,8 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                     "from_doc": doc.doc_id,
                     "indexed_sha": doc.indexed_sha,
                 }),
-            )?;
+            )?
+            .boundary();
         items.push(Item {
             key,
             item: doc.doc_id.clone(),

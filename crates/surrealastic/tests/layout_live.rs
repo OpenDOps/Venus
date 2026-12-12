@@ -4789,3 +4789,49 @@ async fn drain_below_copies_keeps_copy_until_remove_node() {
         "remove_node must still remove the copy"
     );
 }
+
+#[tokio::test]
+async fn multi_chunk_collision_fans_out_committed_chunk() {
+    let _guard = gate().await;
+    let mut cfg = config();
+    cfg.entry_docs = 256;
+    let cluster = Cluster::connect(&world().pg, cfg).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+
+    // Seed key 260 with a different item name so chunk 2 collides on key 260.
+    let first = layout
+        .write(Body::new(), vec![row_item(260, "existing")])
+        .await
+        .unwrap();
+    assert_eq!(first, 1);
+
+    let items: Vec<Item> = (1..=300)
+        .map(|k| row_item(k, &format!("doc-{k}")))
+        .collect();
+    let err = layout
+        .write(Body::new(), items)
+        .await
+        .expect_err("chunk 2 must fail on key 260 collision");
+    assert!(err.to_string().contains("key collision"), "{err:#}");
+
+    // Chunk 1 (lsn 2, keys 1..=256) committed and must be fanned out to the shards.
+    let chunk1_keys: Vec<i64> = (1..=256).collect();
+    until_rows(&cluster, &scratch, &chunk1_keys).await;
+    let lag = layout.lag().await.unwrap();
+    for entry in &lag {
+        assert_eq!(
+            entry.behind, 0,
+            "shard {} cursor did not reach chunk 1 lsn: {lag:?}",
+            entry.shard
+        );
+    }
+
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
