@@ -1466,26 +1466,7 @@ impl Writer {
     /// Start repairs off the claim. On a shard set they need the layout's
     /// refill hook, so before it is set they are held for `set_shard_fix`.
     fn queue_repairs(&self, set_id: &str, shard: bool, jobs: Vec<(String, Inherited)>) {
-        if jobs.is_empty() {
-            return;
-        }
-        if shard {
-            let slot = self.mover.fix.lock().unwrap_or_else(|err| err.into_inner());
-            if slot.is_none() {
-                let mut pending = self
-                    .mover
-                    .pending_repairs
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner());
-                for (node, kind) in jobs {
-                    pending.push((set_id.to_string(), node, kind));
-                }
-                return;
-            }
-        }
-        for (node, kind) in jobs {
-            spawn_repair(self.mover.clone(), set_id.to_string(), node, kind);
-        }
+        self.mover.queue_repairs(set_id, shard, jobs);
     }
 
     /// `failed`, and the common point when this copy's log has an extra tail.
@@ -4168,6 +4149,31 @@ impl Mover {
     /// that entry any more, either it was rolled back (the copy is at the
     /// head and is only caught up) or the log was trimmed (the data step runs
     /// directly: a refill for a shard, a snapshot otherwise).
+    /// Start repairs for copies needing the ladder. On a shard set they need
+    /// the layout's refill hook, so before it is set they are held for
+    /// `set_shard_fix`.
+    fn queue_repairs(&self, set_id: &str, shard: bool, jobs: Vec<(String, Inherited)>) {
+        if jobs.is_empty() {
+            return;
+        }
+        if shard {
+            let slot = self.fix.lock().unwrap_or_else(|err| err.into_inner());
+            if slot.is_none() {
+                let mut pending = self
+                    .pending_repairs
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                for (node, kind) in jobs {
+                    pending.push((set_id.to_string(), node, kind));
+                }
+                return;
+            }
+        }
+        for (node, kind) in jobs {
+            spawn_repair(self.clone(), set_id.to_string(), node, kind);
+        }
+    }
+
     async fn repair_refused(&self, set_id: &str, node: &str) -> anyhow::Result<()> {
         let (namespace, head, shard, target, source) = {
             let sets = self.sets.lock().await;
@@ -4186,30 +4192,37 @@ impl Mover {
                 .map(|(id, copy)| (id.clone(), copy.url.clone(), copy.db()));
             (set.row.namespace.clone(), set.head, set.shard, target, source)
         };
-        let Some((source, source_url, source_db)) = source else {
-            anyhow::bail!("no in-sync copy at the head to repair {node} from");
-        };
         let conn = self.cluster.conn(node, &target.0).await?;
         let (applied, applied_fence) = crate::link::state_of(&conn, &namespace, &target.1)
             .await
             .context("refused copy state")?;
         if applied >= head {
             // The entry it refused was rolled back. Nothing to resend.
-            mark_lagging(
-                &self.cluster,
-                &self.sets,
-                &self.lagged_at,
-                set_id,
-                node,
-                applied,
-                &self.lease,
-                &self.holder,
-                self.fence,
-            )
-            .await?;
-            let _ = self.start(set_id, node, None).await?;
+            if source.is_some() {
+                mark_lagging(
+                    &self.cluster,
+                    &self.sets,
+                    &self.lagged_at,
+                    set_id,
+                    node,
+                    applied,
+                    &self.lease,
+                    &self.holder,
+                    self.fence,
+                )
+                .await?;
+                let _ = self.start(set_id, node, None).await?;
+            } else {
+                // Single-copy set (or every copy was refused on the rolled-back
+                // entry): no other in-sync source exists, and this copy is
+                // already at or past the rolled-back head.
+                self.mark_in_sync(set_id, node, applied).await;
+            }
             return Ok(());
         }
+        let Some((source, source_url, source_db)) = source else {
+            anyhow::bail!("no in-sync copy at the head to repair {node} from");
+        };
         let want = applied + 1;
         let source_conn = self.cluster.conn(&source, &source_url).await?;
         let value = crate::link::query_logged(
@@ -4992,12 +5005,14 @@ impl Mover {
             if committed.is_empty() && round > 0 {
                 uncommitted_rounds += 1;
                 if uncommitted_rounds >= MAX_UNCOMMITTED_RESENDS {
+                    let mut refused_jobs = Vec::new();
                     for (node, count) in &timeouts {
                         if *count >= MAX_UNCOMMITTED_RESENDS {
                             self.mark_refused(set_id, node).await;
+                            refused_jobs.push((node.clone(), Inherited::Refused));
                         }
                     }
-                    {
+                    let shard = {
                         let mut sets = self.sets.lock().await;
                         if let Some(set) = sets.get_mut(set_id) {
                             if set.head == lsn {
@@ -5005,9 +5020,13 @@ impl Mover {
                                 set.head_fence = entry.prev_fence;
                             }
                             set.occupied.remove(&lsn);
+                            set.shard
+                        } else {
+                            false
                         }
-                    }
+                    };
                     self.gate.notify_waiters();
+                    self.queue_repairs(set_id, shard, refused_jobs);
                     anyhow::bail!(
                         "lsn {lsn} did not commit after {uncommitted_rounds} resend rounds"
                     );

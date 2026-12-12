@@ -5583,6 +5583,18 @@ async fn uncommitted_write_bounds_occupied_wait_and_refuses_timed_out_copy() {
     );
     cluster.set_fault(&set_id, B.0, None);
     drop(paused);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if state(&cluster, &set_id, A.0).await == "in_sync" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "refused copy did not return to in_sync via ladder without takeover: {}",
+            state(&cluster, &set_id, A.0).await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let next = writer
         .write(
             &set_id,
@@ -5592,5 +5604,7 @@ async fn uncommitted_write_bounds_occupied_wait_and_refuses_timed_out_copy() {
         .await
         .expect("next write must proceed once occupied gate is cleared");
     assert_eq!(next, 3);
+    until_applied(&cluster, A, &database, 3).await;
+    until_applied(&cluster, B, &database, 3).await;
     drop_set(&cluster, &database).await;
 }
