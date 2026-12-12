@@ -66,6 +66,24 @@ impl SendError {
         }
     }
 
+    fn from_db(db: surrealdb::error::Db) -> Self {
+        use surrealdb::error::Db;
+        match db {
+            Db::Io(_)
+            | Db::Ds(_)
+            | Db::Tx(_)
+            | Db::TxFailure
+            | Db::QueryBeyondMemoryThreshold
+            | Db::TxRetryable
+            | Db::QueryTimedout
+            | Db::QueryCancelled => Self::Resource(anyhow::anyhow!(db.to_string())),
+            Db::Thrown(_) | Db::FieldCheck { .. } | Db::FieldReadonly { .. } => {
+                Self::Body(anyhow::anyhow!(db.to_string()))
+            }
+            other => Self::from_query(other),
+        }
+    }
+
     fn from_api(api: surrealdb::error::Api) -> Self {
         use surrealdb::error::Api;
         match api {
@@ -96,7 +114,7 @@ impl From<surrealdb::Error> for SendError {
     fn from(err: surrealdb::Error) -> Self {
         match err {
             surrealdb::Error::Api(api) => Self::from_api(api),
-            surrealdb::Error::Db(db) => Self::from_query(db),
+            surrealdb::Error::Db(db) => Self::from_db(db),
         }
     }
 }
@@ -133,9 +151,17 @@ fn resource_message(msg: &str) -> bool {
         "transaction is too large",
         "transaction too large",
         "too many open files",
+        "i/o error",
+        "memory threshold",
+        "read-and-deletion-only",
+        "datastore",
     ]
     .iter()
     .any(|needle| text.contains(needle))
+}
+
+pub(crate) fn is_engine_or_io_text(msg: &str) -> bool {
+    resource_message(msg) || transient_message(msg)
 }
 
 fn transport_context(err: impl std::fmt::Display, what: &str) -> anyhow::Error {
@@ -761,10 +787,9 @@ pub async fn query_json_last(
         .query(script)
         .await
         .map_err(SendError::from)
-        .map_err(anyhow::Error::from)
-        .with_context(|| format!("query {sql}"))?;
+        .map_err(anyhow::Error::from)?;
     let mut last = None;
-    let mut failed: Option<String> = None;
+    let mut failed: Option<(SendError, String)> = None;
     for index in 0usize..16 {
         match response.take::<surrealdb::Value>(index) {
             Ok(value) => {
@@ -795,15 +820,15 @@ pub async fn query_json_last(
                 if text.contains("not executed") {
                     continue;
                 }
-                failed = Some(text);
+                failed = Some((SendError::from(err), text));
             }
         }
     }
-    if let Some(err) = failed {
-        if err.to_ascii_lowercase().contains("behind")
+    if let Some((err, text)) = failed {
+        if text.to_ascii_lowercase().contains("behind")
             || last.as_ref().is_none_or(|kept| !kept.is_array())
         {
-            anyhow::bail!(err);
+            return Err(anyhow::Error::from(err));
         }
     }
     Ok(last.unwrap_or(serde_json::Value::Null))
@@ -853,8 +878,7 @@ async fn query_json_with(
         .query(script)
         .await
         .map_err(SendError::from)
-        .map_err(anyhow::Error::from)
-        .with_context(|| format!("query {sql}"))?;
+        .map_err(anyhow::Error::from)?;
     for index in 0usize..16 {
         let Ok(value) = response.take::<surrealdb::Value>(index) else {
             continue;
@@ -1298,6 +1322,34 @@ mod tests {
             "no space left on device".into(),
         ));
         assert!(matches!(SendError::from(err), SendError::Resource(_)));
+    }
+
+    #[test]
+    fn engine_and_io_errors_are_resource_not_body() {
+        let io_err = surrealdb::Error::Db(surrealdb::error::Db::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert!(
+            matches!(SendError::from(io_err), SendError::Resource(_)),
+            "Db::Io(ConnectionReset) must be Resource"
+        );
+        for msg in [
+            "I/O error: connection reset",
+            "Query execution beyond memory threshold",
+            "The database is in read-and-deletion-only mode",
+            "There was a problem with the datastore transaction",
+            "no space left on device",
+        ] {
+            assert!(
+                matches!(SendError::from_query(msg), SendError::Resource(_)),
+                "expected Resource for: {msg}"
+            );
+        }
+        let thrown = surrealdb::Error::Db(surrealdb::error::Db::Thrown("timed out".into()));
+        assert!(
+            matches!(SendError::from(thrown), SendError::Body(_)),
+            "Db::Thrown with 'timed out' must stay Body"
+        );
     }
 
     #[test]
