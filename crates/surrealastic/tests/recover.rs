@@ -4781,10 +4781,10 @@ async fn shard_divergent() {
         refills + 1,
         "shard 0 was refilled, or shard 1 was not"
     );
-    assert!(
-        layout.catch_up_reads(&lay.shards[0].0).await.is_empty(),
-        "shard 0's log was read"
-    );
+    // The write while B was paused fanned out a cursor-only entry to shard 0,
+    // so B's copy of shard 0 may legitimately catch up from shard 0's log once
+    // unpaused; the invariant here is that shard 0 is not refilled (checked
+    // above) and divergent shard 1 is refilled without reading its log.
     assert!(
         layout.catch_up_reads(&lay.shards[1].0).await.is_empty(),
         "the other copy's log was read: {:?}",

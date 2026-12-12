@@ -373,7 +373,7 @@ async fn spread(env: &Env) {
 async fn failover(env: &Env) {
     settle(env).await;
     env.router.testing_reset().await;
-    let before = map_rows(&env.pg).await;
+    let before = map_membership(&env.pg).await;
     let _stopped = stop(&["surreal-search-0"]);
     let out = search(
         &env.router,
@@ -397,7 +397,7 @@ async fn failover(env: &Env) {
     let hits = env.router.node_hits().await;
     assert!(hits.get("2").copied().unwrap_or(0) > 0, "Failover {hits:?}");
     assert_eq!(hits.get("1").copied().unwrap_or(0), 0, "Failover {hits:?}");
-    assert_eq!(map_rows(&env.pg).await, before, "Failover");
+    assert_eq!(map_membership(&env.pg).await, before, "Failover");
     drop(_stopped);
     wait_port(28731);
     settle(env).await;
@@ -1335,6 +1335,33 @@ async fn map_rows(pg: &str) -> Vec<String> {
     .expect("map")
     .into_iter()
     .map(|(set, node, state, lsn)| format!("{set}:{node}:{state}:{lsn}"))
+    .collect::<Vec<_>>();
+    let nodes = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT node_id, url, state FROM repl_node ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("map");
+    rows.extend(
+        nodes
+            .into_iter()
+            .map(|(id, url, state)| format!("node:{id}:{url}:{state}")),
+    );
+    rows
+}
+
+/// Map state, URLs, and membership without `applied_lsn`, which the background
+/// position sweep rewrites on its own cadence.
+async fn map_membership(pg: &str) -> Vec<String> {
+    let pool = sqlx::PgPool::connect(pg).await.expect("map");
+    let mut rows = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT set_id, node_id, state FROM repl_copy ORDER BY 1, 2",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("map")
+    .into_iter()
+    .map(|(set, node, state)| format!("{set}:{node}:{state}"))
     .collect::<Vec<_>>();
     let nodes = sqlx::query_as::<_, (String, String, String)>(
         "SELECT node_id, url, state FROM repl_node ORDER BY 1",
