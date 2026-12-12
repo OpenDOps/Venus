@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use surrealastic::{Cluster, Config, Fault, Health, Layout, Monitor, Router};
+use surrealastic::{Cluster, Config, Fault, Health, Layout, Monitor, Router, SnapshotStage};
 use venus_graph::{
     commit_set_id, db_id, ensure_wiki, graph_database, lease_name, migrate_allocation,
     open_writer_with, project, set_graph_copies, set_node_url, Doc, GraphOwner,
@@ -35,10 +35,13 @@ struct Env {
     bodies: Mutex<std::collections::HashMap<String, Vec<Doc>>>,
 }
 
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// One test: the scenarios stop, pause, and wipe shared containers, so they
 /// run in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn graph_copies_live() {
+    let _guard = TEST_LOCK.lock().await;
     let env = build_env().await;
     joining_copies_do_not_form_the_quorum(&env).await;
     let watch = Cluster::connect(&world().pg, config()).await.expect("monitor cluster");
@@ -56,9 +59,108 @@ async fn graph_copies_live() {
     monitor.shutdown().await;
 }
 
+/// H19: a `divergent` reply on a 3-copy `ack 2` graph set marks the copy
+/// `failed` and dispatches the rebuild off the write path, so `Writer::write`
+/// returns as soon as the two healthy copies commit even while the rebuild
+/// snapshot is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn divergent_reply_does_not_block_write() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = build_env_with("h19").await;
+    let set = commit_set_id(&env.ws);
+    let head = position(&env, G0).await.0;
+
+    // Make G5 hold an unacked divergent tip at head + 1 under the old fence.
+    env.cluster.set_fault(&set, G0.0, Some(Fault::DropConnection));
+    env.cluster.set_fault(&set, G4.0, Some(Fault::DropConnection));
+    let job = format!(
+        "job-h19-{}",
+        env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let docs = docs_for("h19-divergent", &next_ids(&env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let stuck = {
+        let layout = env.layout.lock().await;
+        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        let job = job.clone();
+        tokio::spawn(async move { project(layout, &job, &docs).await })
+    };
+    wait_for(
+        "H19: :28735 alone holds the divergent entry",
+        Duration::from_secs(15),
+        || async { position(&env, G5).await.0 == head + 1 },
+    )
+    .await;
+    stuck.abort();
+    let _ = stuck.await;
+
+    let paused = pause(&[G5.2]);
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("expire lease");
+    env.cluster.set_fault(&set, G0.0, None);
+    env.cluster.set_fault(&set, G4.0, None);
+    take_over(&env).await;
+    let lsn1 = write(&env, "h19-after-takeover").await;
+    assert_eq!(lsn1, head + 1, "H19: new writer reused head + 1");
+    drop(paused);
+
+    // Hold the rebuild snapshot at L0 so an inline rebuild would block the write.
+    env.cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    // Hold G4's send briefly so G5's `divergent` reply is guaranteed to arrive
+    // before `ack` (2 of 3) is satisfied.
+    env.cluster.set_fault(&set, G4.0, Some(Fault::HoldSend));
+    let release_g4 = {
+        let cluster = env.cluster.clone();
+        let set = set.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cluster.set_fault(&set, G4.0, None);
+        })
+    };
+
+    let started = Instant::now();
+    let lsn = tokio::time::timeout(
+        Duration::from_secs(2),
+        write(&env, "h19-divergent-nonblocking"),
+    )
+    .await
+    .expect("H19: write blocked on inline rebuild while snapshot was held");
+    let _ = release_g4.await;
+    let elapsed = started.elapsed();
+    eprintln!("H19: write returned lsn={lsn} in {elapsed:?} while rebuild held at L0");
+    assert_eq!(lsn, lsn1 + 1, "H19: write committed next lsn");
+
+    let (state, reason) = copy_row_of(&env, &set, G5.0).await;
+    assert_eq!(
+        (state.as_str(), reason.as_deref()),
+        ("failed", Some("divergent")),
+        "H19: divergent copy must be marked failed/divergent before write returns"
+    );
+
+    // Release the held snapshot and confirm the background rebuild finishes.
+    env.cluster.hold_snapshot_at(None);
+    wait_for(
+        "H19: rebuild completes once snapshot hold is released",
+        Duration::from_secs(60),
+        || async {
+            graph_states(&env).await == vec!["in_sync"; 3] && position(&env, G5).await.0 >= lsn
+        },
+    )
+    .await;
+}
+
 async fn build_env() -> Env {
+    build_env_with("").await
+}
+
+async fn build_env_with(tag: &str) -> Env {
     let world = world();
-    let ws = format!("gcp{}", std::process::id());
+    let ws = format!("gcp{}{tag}", std::process::id());
     wait_sql(&world.pg).await;
     migrate_allocation(&world.pg).await.expect("migrate");
     set_node_url(&world.pg, "0", "http://127.0.0.1:28730")

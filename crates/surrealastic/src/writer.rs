@@ -3782,55 +3782,70 @@ impl Mover {
     /// set. Any other copy is snapshotted from the reference. The extra tail
     /// stays off the reference (divergence.md step 3, recover.md step 8).
     async fn note_out(&self, set_id: &str, node: &str, lsn: i64) {
+        let _ = lsn;
         let shard = self
             .sets
             .lock()
             .await
             .get(set_id)
             .is_some_and(|set| set.shard);
-        if shard {
-            let _ = lsn;
-            if let Err(err) = self.refill_shard(set_id, node).await {
-                eprintln!("surrealastic: refill {set_id} {node}: {err:#}");
-                fail_at(
-                    &self.cluster,
-                    &self.sets,
-                    set_id,
-                    node,
-                    None,
-                    store::FailReason::Divergent,
-                    &self.lease,
-                    &self.holder,
-                    self.fence,
-                )
-                .await;
-            }
-            return;
-        }
         // This copy holds history from before the set restarted (review D8,
         // C2): it answered with data the claim never read. It is kept for
         // the operator, not rebuilt from the empty reference.
-        if self.is_survivor(set_id, node) {
+        if !shard && self.is_survivor(set_id, node) {
             self.quarantine_survivor(set_id, node).await;
             return;
         }
-        let common = self.common_against(set_id, node).await;
+        // Mark `failed` before returning so no later write targets this copy
+        // and readers stop using it after `NOTIFY repl_map`. Both `common`
+        // log reads and the rebuild/refill run off the write path (review H19).
         fail_at(
             &self.cluster,
             &self.sets,
             set_id,
             node,
-            common,
+            None,
             store::FailReason::Divergent,
             &self.lease,
             &self.holder,
             self.fence,
         )
         .await;
-        // The extra tail is still on the copy. The snapshot removes it and
-        // catches up from the reference. A plain set does not call the owner.
-        if let Err(err) = self.rebuild(set_id, node).await {
-            eprintln!("surrealastic: rebuild {set_id} {node}: {err:#}");
+        let kind = if shard {
+            Inherited::Refill
+        } else {
+            Inherited::Rebuild
+        };
+        spawn_repair(self.clone(), set_id.to_string(), node.to_string(), kind);
+    }
+
+    /// Populate `copy.common` via `common_against` if not yet set, off the
+    /// write path before `rebuild` (review H19).
+    async fn ensure_common(&self, set_id: &str, node: &str) {
+        if self.is_survivor(set_id, node) {
+            return;
+        }
+        let has_common = self
+            .sets
+            .lock()
+            .await
+            .get(set_id)
+            .and_then(|set| set.copies.get(node))
+            .is_some_and(|copy| copy.common.is_some());
+        if has_common {
+            return;
+        }
+        let common = self.common_against(set_id, node).await;
+        if common.is_some() {
+            let mut sets = self.sets.lock().await;
+            if let Some(copy) = sets
+                .get_mut(set_id)
+                .and_then(|set| set.copies.get_mut(node))
+            {
+                if copy.common.is_none() {
+                    copy.common = common;
+                }
+            }
         }
     }
 
@@ -6729,7 +6744,10 @@ fn spawn_repair(mover: Mover, set_id: String, node: String, kind: Inherited) {
     tokio::spawn(async move {
         let result = match kind {
             Inherited::Refill => mover.refill_shard(&set_id, &node).await,
-            Inherited::Rebuild => mover.rebuild(&set_id, &node).await,
+            Inherited::Rebuild => {
+                mover.ensure_common(&set_id, &node).await;
+                mover.rebuild(&set_id, &node).await
+            }
             Inherited::Refused => mover.repair_refused(&set_id, &node).await,
             Inherited::VersionRecheck => mover.recheck_version(&set_id, &node).await,
         };
