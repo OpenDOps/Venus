@@ -904,7 +904,8 @@ pub async fn query_json_last(
         .query(script)
         .await
         .map_err(SendError::from)
-        .map_err(anyhow::Error::from)?;
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("query {}", sql_summary(sql)))?;
     let mut last = None;
     let mut failed: Option<(SendError, String)> = None;
     for index in 0usize..16 {
@@ -995,7 +996,8 @@ async fn query_json_with(
         .query(script)
         .await
         .map_err(SendError::from)
-        .map_err(anyhow::Error::from)?;
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("query {}", sql_summary(sql)))?;
     for index in 0usize..16 {
         let Ok(value) = response.take::<surrealdb::Value>(index) else {
             continue;
@@ -1249,6 +1251,26 @@ impl Disp<'_> {
     }
 }
 
+/// First SQL keyword and byte length for error context, without echoing
+/// statement text or literals (review L7).
+fn sql_summary(sql: &str) -> String {
+    let trimmed = sql.trim_start();
+    let keyword: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
+        .collect();
+    let keyword = if keyword.is_empty() {
+        if trimmed.is_empty() {
+            "<empty>"
+        } else {
+            "<unknown>"
+        }
+    } else {
+        keyword.as_str()
+    };
+    format!("{keyword} ({} bytes)", sql.len())
+}
+
 /// Run a script that already names its namespace. Used to remove a database.
 pub async fn exec(conn: &Conn, sql: &str) -> anyhow::Result<String> {
     let _gate = conn.gate.lock().await;
@@ -1256,7 +1278,7 @@ pub async fn exec(conn: &Conn, sql: &str) -> anyhow::Result<String> {
         .db
         .query(sql)
         .await
-        .with_context(|| format!("script {sql}"))?;
+        .with_context(|| format!("script {}", sql_summary(sql)))?;
     Ok(response_text(&mut response))
 }
 
@@ -1278,9 +1300,9 @@ pub async fn raw(
         .db
         .query(script)
         .await
-        .with_context(|| format!("raw {namespace} {database}"))?
+        .with_context(|| format!("raw {namespace} {database}: {}", sql_summary(sql)))?
         .check()
-        .with_context(|| format!("raw {namespace} {database}"))?;
+        .with_context(|| format!("raw {namespace} {database}: {}", sql_summary(sql)))?;
     Ok(response_text(&mut response))
 }
 
@@ -1369,7 +1391,20 @@ mod tests {
         }
     }
 
-    use super::{fences_from_rows, surreal_display_json, SendError};
+    use super::{fences_from_rows, sql_summary, surreal_display_json, SendError};
+
+    #[test]
+    fn sql_summary_keeps_only_keyword_and_byte_length() {
+        let sql = "  SELECT * FROM secret_table WHERE token = 's3cr3t_value';";
+        let summary = sql_summary(sql);
+        assert_eq!(summary, format!("SELECT ({} bytes)", sql.len()));
+        assert!(!summary.contains("secret_table"));
+        assert!(!summary.contains("s3cr3t_value"));
+
+        assert_eq!(sql_summary(""), "<empty> (0 bytes)");
+        assert_eq!(sql_summary("   "), "<empty> (3 bytes)");
+        assert_eq!(sql_summary("DELETE doc:1;"), "DELETE (13 bytes)");
+    }
 
     /// A record id does not convert to JSON (`from_value` fails on it): a row
     /// that carries one is read with its id as a string. Text is all the

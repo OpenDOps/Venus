@@ -111,7 +111,7 @@ impl Owner for GraphOwner {
             if jobs.is_empty() {
                 return Ok(());
             }
-            eprintln!("venus-graph: lost {set}: re-run {jobs:?}");
+            eprintln!("venus-graph: lost {set}: re-run {} job(s)", jobs.len());
             self.lost
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
