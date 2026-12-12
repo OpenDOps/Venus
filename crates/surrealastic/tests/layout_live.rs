@@ -4711,3 +4711,81 @@ async fn graph_commit_set_trims_queue_without_trimming_log() {
     finish(&cluster, &scratch).await;
     drop(layout);
 }
+
+/// review H17 / D12: draining a node when no spare zone exists to preserve
+/// `set.copies` must keep the draining copy instead of silently shrinking
+/// redundancy; `remove_node` remains the operator's force path.
+#[tokio::test]
+async fn drain_below_copies_keeps_copy_until_remove_node() {
+    let _guard = gate().await;
+    let mut cfg = config();
+    cfg.place = true;
+    cfg.probe = Duration::from_millis(200);
+    let cluster = Cluster::connect(&world().pg, cfg).await.expect("cluster");
+    let pool = sqlx::PgPool::connect(&world().pg).await.unwrap();
+    sqlx::query(
+        "UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id IN ('n28731', 'n28732')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    layout
+        .write(Body::new(), vec![row_item(1, "v")])
+        .await
+        .unwrap();
+    until_rows(&cluster, &scratch, &[1]).await;
+
+    let set_id = shard_set_id(&scratch.db_id, 1, 0);
+    assert!(cluster.drain_node("n28732").await.unwrap(), "drain n28732");
+
+    // Give placement + watch_nodes several cycles to react to the drain.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let nodes_after_drain: Vec<String> =
+        sqlx::query_scalar("SELECT node_id FROM repl_copy WHERE set_id = $1 ORDER BY node_id")
+            .bind(&set_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    if nodes_after_drain != vec!["n28731", "n28732"] {
+        let _ = sqlx::query(
+            "UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id = 'n28732'",
+        )
+        .execute(&pool)
+        .await;
+        finish(&cluster, &scratch).await;
+        drop(layout);
+        panic!("draining n28732 with no spare zone must keep its copy, got {nodes_after_drain:?}");
+    }
+
+    // Operator force path: remove_node removes the copy even below set.copies.
+    assert!(
+        cluster.remove_node("n28732").await.unwrap(),
+        "remove n28732"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut nodes_after_remove: Vec<String> = Vec::new();
+    while Instant::now() < deadline {
+        nodes_after_remove =
+            sqlx::query_scalar("SELECT node_id FROM repl_copy WHERE set_id = $1 ORDER BY node_id")
+                .bind(&set_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        if nodes_after_remove == vec!["n28731"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ =
+        sqlx::query("UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id = 'n28732'")
+            .execute(&pool)
+            .await;
+    finish(&cluster, &scratch).await;
+    drop(layout);
+    assert_eq!(
+        nodes_after_remove,
+        vec!["n28731"],
+        "remove_node must still remove the copy"
+    );
+}
