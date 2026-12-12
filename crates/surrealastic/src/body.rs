@@ -176,6 +176,13 @@ impl Body {
             bail!("empty statement");
         }
         accept_sql(sql)?;
+        let stripped = strip_string_literals(sql);
+        for part in split_top_level_statements(&stripped) {
+            let head = part.split_whitespace().next().unwrap_or("");
+            if head.eq_ignore_ascii_case("define") || head.eq_ignore_ascii_case("remove") {
+                bail!("statement refuses DDL; use Body::define");
+            }
+        }
         self.statements.push(format!("{sql};"));
         Ok(self)
     }
@@ -192,7 +199,11 @@ impl Body {
             if !head.eq_ignore_ascii_case("define") && !head.eq_ignore_ascii_case("remove") {
                 bail!("define refuses a non-DDL statement");
             }
-            body = body.statement(part)?;
+            if head.eq_ignore_ascii_case("remove") {
+                check_remove_target(part)?;
+            }
+            accept_sql(part)?;
+            body.statements.push(format!("{part};"));
         }
         Ok(body)
     }
@@ -312,28 +323,195 @@ impl Body {
 /// Builder output passes. Nothing is sent when this returns an error.
 pub fn accept_sql(sql: &str) -> anyhow::Result<()> {
     reject_repl_tables(sql)?;
-    let lower = sql.to_ascii_lowercase();
+    let stripped = strip_string_literals(sql);
+    let lower = stripped.to_ascii_lowercase();
+    for part in split_top_level_statements(&stripped) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let head = part
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match head.as_str() {
+            "upsert" | "update" | "delete" | "relate" | "select" | "let" | "if" | "for"
+            | "throw" | "define" => {}
+            "remove" => check_remove_target(part)?,
+            "insert" => {
+                if !part.contains(':') {
+                    bail!("body refuses INSERT without an id");
+                }
+            }
+            _ => bail!("body refuses statement starting with {head}"),
+        }
+    }
     if lower.contains("rand::") {
         bail!("body refuses rand::");
     }
     if lower.contains("time::now") {
         bail!("body refuses time::now");
     }
-    if sql.contains("+=") {
+    if stripped.contains("+=") {
         bail!("body refuses +=");
     }
-    if sql.contains("-=") {
+    if stripped.contains("-=") {
         bail!("body refuses -=");
     }
-    if create_without_id(sql) {
+    if lower.contains("array::append(") {
+        bail!("body refuses array::append");
+    }
+    if has_self_mutation(&lower) {
+        bail!("body refuses non-idempotent self-update");
+    }
+    if create_without_id(&stripped) {
         bail!("body refuses CREATE without an id");
     }
-    for word in ["commit", "cancel", "begin"] {
+    for word in ["commit", "cancel", "begin", "return"] {
         if statement_keyword(&lower, word) {
             bail!("body refuses {word}");
         }
     }
+    if has_standalone_word(&lower, "sleep") {
+        bail!("body refuses sleep");
+    }
+    for var in ["$session", "$auth", "$token", "$scope"] {
+        if has_session_var(&lower, var) {
+            bail!("body refuses {var}");
+        }
+    }
     Ok(())
+}
+
+/// Replace the interior of single- and double-quoted string literals with
+/// spaces so keyword, operator, and statement-split checks do not false-positive
+/// on string values.
+fn strip_string_literals(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in sql.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+                out.push(' ');
+            } else if ch == '\\' {
+                escaped = true;
+                out.push(' ');
+            } else if ch == q {
+                quote = None;
+                out.push(ch);
+            } else {
+                out.push(' ');
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// `REMOVE` is allowed only for schema objects (`TABLE`, `INDEX`, `FIELD`,
+/// `EVENT`), never `DATABASE` or `NAMESPACE`.
+fn check_remove_target(part: &str) -> anyhow::Result<()> {
+    let kind = part.split_whitespace().nth(1).unwrap_or("");
+    if !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "table" | "index" | "field" | "event"
+    ) {
+        bail!("body refuses REMOVE {kind}");
+    }
+    Ok(())
+}
+
+fn has_session_var(lower: &str, var: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(var) {
+        let abs = from + pos;
+        let after = abs + var.len();
+        let after_ok =
+            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if after_ok {
+            return true;
+        }
+        from = after;
+    }
+    false
+}
+
+/// Split a string-stripped SQL body on `;` at brace depth 0 so statements
+/// inside `FOR ... { ...; }` or `IF ... { ...; }` are not split from their
+/// closing brace.
+fn split_top_level_statements(stripped: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for (idx, ch) in stripped.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                parts.push(&stripped[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < stripped.len() {
+        parts.push(&stripped[start..]);
+    }
+    parts
+}
+
+fn has_standalone_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(word) {
+        let abs = from + pos;
+        let before_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after = abs + word.len();
+        let after_ok =
+            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        from = after;
+    }
+    false
+}
+
+/// Refuse non-idempotent self-updates such as `SET n = n + 1` or `n = n - 1`.
+fn has_self_mutation(lower: &str) -> bool {
+    let mut tokens: Vec<&str> = Vec::new();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(&lower[start..i]);
+        } else if matches!(b, b'=' | b'+' | b'-' | b',' | b';') {
+            tokens.push(&lower[i..i + 1]);
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    for win in tokens.windows(4) {
+        if win[1] == "=" && win[0] == win[2] && matches!(win[3], "+" | "-") {
+            return true;
+        }
+    }
+    false
 }
 
 const REPL_TABLES: &[&str] = &["_repl", "_repl_log"];
@@ -369,6 +547,9 @@ pub(crate) fn accept_define_sql(sql: &str) -> anyhow::Result<()> {
         let head = part.split_whitespace().next().unwrap_or("");
         if !head.eq_ignore_ascii_case("define") && !head.eq_ignore_ascii_case("remove") {
             bail!("define refuses a non-DDL statement");
+        }
+        if head.eq_ignore_ascii_case("remove") {
+            check_remove_target(part)?;
         }
     }
     reject_reserved_tables(sql)
