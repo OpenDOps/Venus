@@ -573,6 +573,7 @@ struct Mover {
     lagged_at: Arc<Mutex<HashMap<String, i64>>>,
     stopped: Arc<AtomicBool>,
     fence: i64,
+    lease: String,
     holder: String,
     /// Last catch-up job's `_repl_log` range reads per set. Compiled only with
     /// `fault`: production never records them. Each job replaces the previous
@@ -849,6 +850,7 @@ impl Writer {
             lagged_at: Arc::clone(&lagged_at),
             stopped: Arc::clone(&stopped),
             fence,
+            lease: lease.to_string(),
             holder: holder.to_string(),
             #[cfg(feature = "fault")]
             reads: Arc::new(Mutex::new(HashMap::new())),
@@ -1414,7 +1416,16 @@ impl Writer {
             }
         }
         for node in nodes {
-            let _ = store::set_copy_state(self.cluster.pool(), set_id, &node, "in_sync").await;
+            let _ = store::set_copy_state(
+                self.cluster.pool(),
+                set_id,
+                &node,
+                "in_sync",
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
         }
     }
 
@@ -1461,7 +1472,18 @@ impl Writer {
 
     /// `failed`, and the common point when this copy's log has an extra tail.
     async fn fail_copy_at(&self, set_id: &str, node: &str, common: Option<i64>) {
-        fail_at(&self.cluster, &self.sets, set_id, node, common, store::FailReason::Divergent).await;
+        fail_at(
+            &self.cluster,
+            &self.sets,
+            set_id,
+            node,
+            common,
+            store::FailReason::Divergent,
+            &self.lease,
+            &self.holder,
+            self.fence,
+        )
+        .await;
     }
 
     /// On a set that is not a shard, a copy whose log is not a prefix of the
@@ -1594,7 +1616,16 @@ impl Writer {
             }
         }
         for node in nodes {
-            let _ = store::fail_copy(self.cluster.pool(), set_id, &node, store::FailReason::Divergent).await;
+            let _ = store::fail_copy(
+                self.cluster.pool(),
+                set_id,
+                &node,
+                store::FailReason::Divergent,
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
         }
     }
 
@@ -1681,9 +1712,27 @@ impl Writer {
         }
         for (node, state) in nodes {
             let _ = if state == "failed" {
-                store::fail_copy(self.cluster.pool(), set_id, &node, store::FailReason::Divergent).await
+                store::fail_copy(
+                    self.cluster.pool(),
+                    set_id,
+                    &node,
+                    store::FailReason::Divergent,
+                    &self.lease,
+                    &self.holder,
+                    self.fence,
+                )
+                .await
             } else {
-                store::set_copy_state(self.cluster.pool(), set_id, &node, state).await
+                store::set_copy_state(
+                    self.cluster.pool(),
+                    set_id,
+                    &node,
+                    state,
+                    &self.lease,
+                    &self.holder,
+                    self.fence,
+                )
+                .await
             };
         }
     }
@@ -1804,6 +1853,9 @@ impl Writer {
                         set_id,
                         node,
                         applied,
+                        &self.lease,
+                        &self.holder,
+                        self.fence,
                     )
                     .await;
                 }
@@ -2796,6 +2848,10 @@ impl Writer {
         self.stopped.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn stopped_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopped)
+    }
+
     pub fn set_owner(&mut self, owner: Arc<dyn Owner>) {
         self.mover.owner = Some(Arc::clone(&owner));
         self.owner = Some(owner);
@@ -2887,7 +2943,16 @@ impl Writer {
         if behind {
             let _ = self.mark_lagging(set_id, node, applied).await;
         } else {
-            let _ = store::set_copy_state(self.cluster.pool(), set_id, node, "in_sync").await;
+            let _ = store::set_copy_state(
+                self.cluster.pool(),
+                set_id,
+                node,
+                "in_sync",
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
         }
         behind
     }
@@ -3232,7 +3297,16 @@ impl Writer {
             break (entry, waits, lags, ack, unsettle, closed);
         };
         for node in &lags {
-            store::set_copy_state(self.cluster.pool(), set_id, node, "lagging").await?;
+            store::set_copy_state(
+                self.cluster.pool(),
+                set_id,
+                node,
+                "lagging",
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await?;
             self.lagged_at
                 .lock()
                 .await
@@ -3476,6 +3550,9 @@ impl Writer {
             set_id,
             node,
             lsn,
+            &self.lease,
+            &self.holder,
+            self.fence,
         )
         .await
     }
@@ -3554,6 +3631,9 @@ impl Writer {
                     &set_id,
                     &node,
                     lsn,
+                    &mover.lease,
+                    &mover.holder,
+                    mover.fence,
                 )
                 .await;
                 if failed_transport {
@@ -3596,6 +3676,9 @@ impl Mover {
             node,
             None,
             store::FailReason::Survivor,
+            &self.lease,
+            &self.holder,
+            self.fence,
         )
         .await;
         let seen = {
@@ -3635,7 +3718,18 @@ impl Mover {
             let _ = lsn;
             if let Err(err) = self.refill_shard(set_id, node).await {
                 eprintln!("surrealastic: refill {set_id} {node}: {err:#}");
-                fail_at(&self.cluster, &self.sets, set_id, node, None, store::FailReason::Divergent).await;
+                fail_at(
+                    &self.cluster,
+                    &self.sets,
+                    set_id,
+                    node,
+                    None,
+                    store::FailReason::Divergent,
+                    &self.lease,
+                    &self.holder,
+                    self.fence,
+                )
+                .await;
             }
             return;
         }
@@ -3647,7 +3741,18 @@ impl Mover {
             return;
         }
         let common = self.common_against(set_id, node).await;
-        fail_at(&self.cluster, &self.sets, set_id, node, common, store::FailReason::Divergent).await;
+        fail_at(
+            &self.cluster,
+            &self.sets,
+            set_id,
+            node,
+            common,
+            store::FailReason::Divergent,
+            &self.lease,
+            &self.holder,
+            self.fence,
+        )
+        .await;
         // The extra tail is still on the copy. The snapshot removes it and
         // catches up from the reference. A plain set does not call the owner.
         if let Err(err) = self.rebuild(set_id, node).await {
@@ -3714,7 +3819,16 @@ impl Mover {
                 copy.behind_since = None;
             }
         }
-        let _ = store::set_copy_state(self.cluster.pool(), set_id, node, "refused").await;
+        let _ = store::set_copy_state(
+            self.cluster.pool(),
+            set_id,
+            node,
+            "refused",
+            &self.lease,
+            &self.holder,
+            self.fence,
+        )
+        .await;
     }
 
     /// The lowest shard cursor of the layout that owns this writer (H4).
@@ -3736,7 +3850,18 @@ impl Mover {
     /// hook the copy is `failed` and is not caught up from its other copy.
     async fn refill_shard(&self, set_id: &str, node: &str) -> anyhow::Result<()> {
         let Some(fix) = self.shard_fix() else {
-            fail_at(&self.cluster, &self.sets, set_id, node, None, store::FailReason::Divergent).await;
+            fail_at(
+                &self.cluster,
+                &self.sets,
+                set_id,
+                node,
+                None,
+                store::FailReason::Divergent,
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
             return Ok(());
         };
         fix.refill_copy(set_id, node).await
@@ -3833,6 +3958,9 @@ impl Mover {
                 set_id,
                 &node,
                 head,
+                &self.lease,
+                &self.holder,
+                self.fence,
             )
             .await;
         }
@@ -3878,6 +4006,9 @@ impl Mover {
                     set_id,
                     node,
                     entry.lsn,
+                    &self.lease,
+                    &self.holder,
+                    self.fence,
                 )
                 .await;
             }
@@ -3992,7 +4123,18 @@ impl Mover {
             );
             #[cfg(feature = "fault")]
             self.cluster.note_row_mismatch();
-            fail_at(&self.cluster, &self.sets, set_id, &node, None, store::FailReason::Divergent).await;
+            fail_at(
+                &self.cluster,
+                &self.sets,
+                set_id,
+                &node,
+                None,
+                store::FailReason::Divergent,
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
             differ.push(node);
         }
         for node in &differ {
@@ -4035,7 +4177,18 @@ impl Mover {
             .context("refused copy state")?;
         if applied >= head {
             // The entry it refused was rolled back. Nothing to resend.
-            mark_lagging(&self.cluster, &self.sets, &self.lagged_at, set_id, node, applied).await?;
+            mark_lagging(
+                &self.cluster,
+                &self.sets,
+                &self.lagged_at,
+                set_id,
+                node,
+                applied,
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await?;
             let _ = self.start(set_id, node, None).await?;
             return Ok(());
         }
@@ -4101,7 +4254,18 @@ impl Mover {
         let committed_version = self.version_of(set_id, &source, &source_url).await?;
         let refused_version = self.version_of(set_id, node, &refused_url).await?;
         if committed_version != refused_version {
-            fail_at(&self.cluster, &self.sets, set_id, node, None, store::FailReason::Version).await;
+            fail_at(
+                &self.cluster,
+                &self.sets,
+                set_id,
+                node,
+                None,
+                store::FailReason::Version,
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
             return Ok(());
         }
         let before = self
@@ -4132,7 +4296,18 @@ impl Mover {
             // This writer lost the lease; the copy did not refuse anything.
             Ok(reply) if reply.status == ApplyStatus::Fenced => anyhow::bail!("fenced"),
             Ok(_) | Err(SendError::Body(_)) => {
-                fail_at(&self.cluster, &self.sets, set_id, node, None, store::FailReason::RefusedAgain).await;
+                fail_at(
+                    &self.cluster,
+                    &self.sets,
+                    set_id,
+                    node,
+                    None,
+                    store::FailReason::RefusedAgain,
+                    &self.lease,
+                    &self.holder,
+                    self.fence,
+                )
+                .await;
                 Ok(())
             }
             Err(err) => Err(anyhow::anyhow!("{err:#}")),
@@ -4209,7 +4384,16 @@ impl Mover {
                 copy.behind_since = None;
             }
         }
-        let _ = store::set_copy_state(self.cluster.pool(), set_id, node, "in_sync").await;
+        let _ = store::set_copy_state(
+            self.cluster.pool(),
+            set_id,
+            node,
+            "in_sync",
+            &self.lease,
+            &self.holder,
+            self.fence,
+        )
+        .await;
     }
 
     async fn version_of(&self, set_id: &str, node: &str, url: &str) -> anyhow::Result<String> {
@@ -4308,7 +4492,16 @@ impl Mover {
             }
         };
         if write_sync {
-            let _ = store::set_copy_state(self.cluster.pool(), set_id, node, "in_sync").await;
+            let _ = store::set_copy_state(
+                self.cluster.pool(),
+                set_id,
+                node,
+                "in_sync",
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
         }
     }
 
@@ -4806,6 +4999,9 @@ impl Mover {
                     set_id,
                     node,
                     lsn,
+                    &self.lease,
+                    &self.holder,
+                    self.fence,
                 )
                 .await;
             }
@@ -4919,7 +5115,16 @@ impl Mover {
             (to, write_lagging, pin_from)
         };
         if write_lagging {
-            let _ = store::set_copy_state(self.cluster.pool(), set_id, node, "lagging").await;
+            let _ = store::set_copy_state(
+                self.cluster.pool(),
+                set_id,
+                node,
+                "lagging",
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
         }
         let (done_tx, done_rx) = oneshot::channel();
         let pin = self.pin(set_id, pin_from);
@@ -5364,7 +5569,16 @@ impl Mover {
                 };
                 self.clear_backoff(set_id, node).await;
                 if revive {
-                    store::set_copy_state(self.cluster.pool(), set_id, node, "in_sync").await?;
+                    store::set_copy_state(
+                        self.cluster.pool(),
+                        set_id,
+                        node,
+                        "in_sync",
+                        &self.lease,
+                        &self.holder,
+                        self.fence,
+                    )
+                    .await?;
                 }
                 if reached >= to {
                     self.retain_scheduled(set_id).await;
@@ -5405,7 +5619,18 @@ impl Mover {
                         shard
                     };
                     eprintln!("surrealastic: {set_id} {node}: divergent at catch-up, common {common}");
-                    fail_at(&self.cluster, &self.sets, set_id, node, Some(common), store::FailReason::Divergent).await;
+                    fail_at(
+                        &self.cluster,
+                        &self.sets,
+                        set_id,
+                        node,
+                        Some(common),
+                        store::FailReason::Divergent,
+                        &self.lease,
+                        &self.holder,
+                        self.fence,
+                    )
+                    .await;
                     let kind = if shard { Inherited::Refill } else { Inherited::Rebuild };
                     spawn_repair(self.clone(), set_id.to_string(), node.to_string(), kind);
                     return Err(err);
@@ -5453,6 +5678,7 @@ impl Mover {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mark_lagging(
     cluster: &Cluster,
     sets: &Mutex<HashMap<String, SetRt>>,
@@ -5460,6 +5686,9 @@ async fn mark_lagging(
     set_id: &str,
     node: &str,
     lsn: i64,
+    lease: &str,
+    holder: &str,
+    fence: i64,
 ) -> anyhow::Result<()> {
     {
         let mut sets = sets.lock().await;
@@ -5469,7 +5698,7 @@ async fn mark_lagging(
             }
         }
     }
-    store::set_copy_state(cluster.pool(), set_id, node, "lagging").await?;
+    store::set_copy_state(cluster.pool(), set_id, node, "lagging", lease, holder, fence).await?;
     lagged_at
         .lock()
         .await
@@ -5615,6 +5844,7 @@ pub(crate) fn refused_or_failed(state: &str) -> bool {
     state == "refused" || state == "failed"
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fail_at(
     cluster: &Cluster,
     sets: &Sets,
@@ -5622,6 +5852,9 @@ async fn fail_at(
     node: &str,
     common: Option<i64>,
     reason: store::FailReason,
+    lease: &str,
+    holder: &str,
+    fence: i64,
 ) {
     {
         let mut sets = sets.lock().await;
@@ -5635,7 +5868,7 @@ async fn fail_at(
             }
         }
     }
-    let _ = store::fail_copy(cluster.pool(), set_id, node, reason).await;
+    let _ = store::fail_copy(cluster.pool(), set_id, node, reason, lease, holder, fence).await;
 }
 
 /// In-flight counters are per copy: one set on one node.

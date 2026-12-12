@@ -430,9 +430,9 @@ impl Layout {
             let inner = Arc::clone(&inner);
             let stop = Arc::clone(&stop);
             tokio::spawn(async move {
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
                     tokio::time::sleep(Duration::from_millis(200)).await;
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) || inner.writer.is_stopped() {
                         break;
                     }
                     if inner.pump_held.load(Ordering::Relaxed) {
@@ -440,6 +440,9 @@ impl Layout {
                     }
                     let shards: Vec<i32> = inner.queue.lock().await.keys().copied().collect();
                     for shard in shards {
+                        if inner.writer.is_stopped() {
+                            break;
+                        }
                         if inner.apply_queued(shard).await.is_err() {
                             continue;
                         }
@@ -452,15 +455,18 @@ impl Layout {
             let stop = Arc::clone(&stop);
             tokio::spawn(async move {
                 let mut verified = std::time::Instant::now();
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
                     tokio::select! {
                         _ = tokio::time::sleep(inner.cluster.config().probe) => {}
                         _ = inner.kick.notified() => {}
                     }
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) || inner.writer.is_stopped() {
                         break;
                     }
                     inner.probe_all().await;
+                    if inner.writer.is_stopped() {
+                        break;
+                    }
                     // Row checks between copies (review L3, D15).
                     let every = inner.cluster.config().verify;
                     if !every.is_zero() && verified.elapsed() >= every {
@@ -480,9 +486,9 @@ impl Layout {
                 if every.is_zero() {
                     return;
                 }
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
                     tokio::time::sleep(every).await;
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) || inner.writer.is_stopped() {
                         break;
                     }
                     if let Err(err) = inner.sweep().await {
@@ -500,13 +506,16 @@ impl Layout {
                 if !inner.cluster.config().place {
                     return;
                 }
+                if inner.writer.is_stopped() {
+                    return;
+                }
                 inner.place_all().await;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
                     let timed = tokio::select! {
                         _ = tokio::time::sleep(inner.cluster.config().probe.max(Duration::from_millis(200))) => true,
                         _ = inner.place_kick.notified() => false,
                     };
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) || inner.writer.is_stopped() {
                         break;
                     }
                     let anyone_down = !inner
@@ -531,6 +540,11 @@ impl Layout {
             stop,
             tasks: vec![pump, probe, sweep, place, watch],
         })
+    }
+
+    /// `true` once the writer has lost its lease or been fenced.
+    pub fn is_stopped(&self) -> bool {
+        self.inner.writer.is_stopped()
     }
 
     /// Commit, then apply. The number returned is the last commit lsn.
@@ -1107,6 +1121,9 @@ impl Inner {
     /// are not at the head. No TCP, no Postgres. Catch-up is queued on the
     /// lane and not awaited; `finish` records backoff.
     async fn probe_set(&self, set_id: &str) {
+        if self.writer.is_stopped() {
+            return;
+        }
         if let Some((_, _, shard)) = shard_set_parts(set_id) {
             if self.trimmed_behind(shard).await.unwrap_or(false) {
                 // Live applies to this shard wait for the refill (H6). One
@@ -1212,6 +1229,9 @@ impl Inner {
     /// the log is trimmed). A copy that is not wanted is removed only when
     /// every wanted node that is not a replaced home holds an `in_sync` copy.
     async fn place_set(&self, set_id: &str) -> anyhow::Result<()> {
+        if self.writer.is_stopped() {
+            return Ok(());
+        }
         let pool = self.cluster.pool();
         let set = store::load_set(pool, set_id).await?;
         self.writer.refresh_policy(&set).await;
@@ -1256,7 +1276,18 @@ impl Inner {
             let Some(url) = row(node).map(|node| node.url.clone()) else {
                 continue;
             };
-            store::add_joining_copy(pool, set_id, node).await?;
+            if !store::add_joining_copy(
+                pool,
+                set_id,
+                node,
+                self.writer.lease_name(),
+                self.writer.holder(),
+                self.writer.fence(),
+            )
+            .await?
+            {
+                return Ok(());
+            }
             self.writer.add_copy(set_id, node, &url).await?;
             eprintln!("surrealastic: placement {set_id}: joining copy on {node}");
             let _ = self.writer.start_catch_up(set_id, node).await;
@@ -1283,21 +1314,75 @@ impl Inner {
             if wanted.contains(&copy.node_id) {
                 continue;
             }
-            if !store::remove_copy_row(pool, set_id, &copy.node_id).await? {
-                continue;
+            if !store::remove_copy_row(
+                pool,
+                set_id,
+                &copy.node_id,
+                self.writer.lease_name(),
+                self.writer.holder(),
+                self.writer.fence(),
+            )
+            .await?
+            {
+                return Ok(());
             }
             self.writer.remove_copy(set_id, &copy.node_id).await;
             eprintln!("surrealastic: placement {set_id}: removed copy on {}", copy.node_id);
-            // The node may be down or removed for good: dropping its database
-            // is best effort.
-            let url = row(&copy.node_id).map(|node| node.url.clone()).unwrap_or(copy.url.clone());
-            let _ = remove_database(&self.cluster, &copy.node_id, &url, &set.namespace, &copy.database).await;
-            for name in built_databases(&self.cluster, &copy.node_id, &url, &set.namespace, &set.database)
+            // Drop databases off the placement loop, holding copy_build and
+            // bounding dial/drop with PROBE_DIAL (C3, H16). Only databases
+            // built under fences <= this writer's fence are dropped.
+            let cluster = self.cluster.clone();
+            let stopped = self.writer.stopped_flag();
+            let fence = self.writer.fence();
+            let set_id = set_id.to_string();
+            let node_id = copy.node_id.clone();
+            let url = row(&copy.node_id)
+                .map(|node| node.url.clone())
+                .unwrap_or_else(|| copy.url.clone());
+            let namespace = set.namespace.clone();
+            let set_database = set.database.clone();
+            let copy_database = copy.database.clone();
+            tokio::spawn(async move {
+                let _build = cluster.copy_build(&set_id, &node_id).await;
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let drop_copy_db = copy_database == set_database
+                    || crate::writer::built_fence(&set_database, &node_id, &copy_database)
+                        .is_some_and(|f| f <= fence);
+                if drop_copy_db {
+                    let _ = tokio::time::timeout(
+                        PROBE_DIAL,
+                        remove_database(&cluster, &node_id, &url, &namespace, &copy_database),
+                    )
+                    .await;
+                }
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let built = tokio::time::timeout(
+                    PROBE_DIAL,
+                    built_databases(&cluster, &node_id, &url, &namespace, &set_database),
+                )
                 .await
-                .unwrap_or_default()
-            {
-                let _ = remove_database(&self.cluster, &copy.node_id, &url, &set.namespace, &name).await;
-            }
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                for name in built {
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if crate::writer::built_fence(&set_database, &node_id, &name)
+                        .is_some_and(|f| f <= fence)
+                    {
+                        let _ = tokio::time::timeout(
+                            PROBE_DIAL,
+                            remove_database(&cluster, &node_id, &url, &namespace, &name),
+                        )
+                        .await;
+                    }
+                }
+            });
         }
         Ok(())
     }
@@ -3287,7 +3372,7 @@ async fn drop_old_epochs(cluster: &Cluster, row: &LayoutRow) {
 /// `REPL_MAP_RELOAD_MS`, in case a notice is missed.
 async fn watch_nodes(inner: Arc<Inner>, stop: Arc<AtomicBool>) {
     let mut snaps = inner.cluster.node_snapshots();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
         let snap = snaps.borrow_and_update().clone();
         if !snap.rows.is_empty() {
             inner.apply_nodes(&snap.rows, snap.at).await;
