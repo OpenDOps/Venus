@@ -184,12 +184,22 @@ pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>>
         Surreal::new::<Wss>((addr, sd))
             .await
             .map_err(|err| transport_context(err, &format!("wss {addr}")))?
+    } else if url.starts_with("https://") {
+        anyhow::bail!("refusing to downgrade {url} to plaintext ws://; use wss:// for TLS");
     } else {
-        let addr = url
-            .trim_start_matches("ws://")
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .trim_end_matches('/');
+        let rest = if let Some(rest) = url
+            .strip_prefix("ws://")
+            .or_else(|| url.strip_prefix("http://"))
+        {
+            rest
+        } else if url.contains("://") {
+            anyhow::bail!(
+                "unsupported node url scheme in {url}; expected http://, ws://, or wss://"
+            );
+        } else {
+            url
+        };
+        let addr = rest.trim_end_matches('/');
         Surreal::new::<Ws>((addr, sd))
             .await
             .map_err(|err| transport_context(err, &format!("ws {addr}")))?
@@ -204,6 +214,9 @@ pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>>
 }
 
 pub(crate) fn tls_config(ca_path: &str) -> anyhow::Result<rustls::ClientConfig> {
+    if ca_path.is_empty() {
+        anyhow::bail!("REPL_TLS_CA is empty; set REPL_TLS_CA to a PEM CA bundle for TLS nodes");
+    }
     let pem = std::fs::read_to_string(ca_path).with_context(|| format!("read CA {ca_path}"))?;
     let mut roots = rustls::RootCertStore::empty();
     let mut reader = std::io::BufReader::new(pem.as_bytes());
@@ -1491,6 +1504,29 @@ mod tests {
                 "An error occurred: Throw on `THROW \"state-fail\"`"
             )),
             "a throw is a failed read, not a missing database"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_refuses_https_downgrade() {
+        let cfg = crate::config::Config::from_env();
+        let err = super::dial("https://127.0.0.1:1", &cfg)
+            .await
+            .expect_err("https:// must be refused");
+        let msg = format!("{err:#}").to_ascii_lowercase();
+        assert!(
+            msg.contains("downgrade"),
+            "error should name the downgrade, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn tls_config_refuses_empty_ca_path() {
+        let err = super::tls_config("").expect_err("empty REPL_TLS_CA must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("REPL_TLS_CA"),
+            "error should name REPL_TLS_CA, got: {msg}"
         );
     }
 }

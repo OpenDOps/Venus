@@ -326,9 +326,22 @@ async fn seed_nodes(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_seed_url(url: &str) -> anyhow::Result<&'static str> {
+    if url.starts_with("https://") || url.starts_with("wss://") {
+        Ok("https/tls")
+    } else if url.starts_with("http://") || url.starts_with("ws://") {
+        Ok("http/plain")
+    } else {
+        anyhow::bail!(
+            "invalid node url {url:?}: scheme must be one of http://, https://, ws://, wss://"
+        )
+    }
+}
+
 async fn seed(pool: &PgPool, nodes: &[(&str, &str, &str, &str)]) -> anyhow::Result<()> {
     for (node_id, pool_name, url, zone) in nodes {
-        sqlx::query(
+        let probe = validate_seed_url(url)?;
+        let inserted = sqlx::query(
             "INSERT INTO repl_node (node_id, pool, url, zone, weight, state)
              VALUES ($1, $2, $3, $4, 1, 'up')
              ON CONFLICT (node_id) DO NOTHING",
@@ -339,7 +352,11 @@ async fn seed(pool: &PgPool, nodes: &[(&str, &str, &str, &str)]) -> anyhow::Resu
         .bind(*zone)
         .execute(pool)
         .await
-        .context("seed repl_node")?;
+        .context("seed repl_node")?
+        .rows_affected();
+        if inserted > 0 {
+            eprintln!("venus-graph: seeded node {node_id} ({url}) with {probe} probe");
+        }
     }
     Ok(())
 }

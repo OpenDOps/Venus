@@ -220,7 +220,7 @@ async fn tick(
 /// `GET /health`, then a one-row read of `_repl:state` in one database on that
 /// node. A missing row or database still answers; a timeout does not.
 async fn probe_node(cluster: &Cluster, conns: &Conns, node: &str, url: &str) -> bool {
-    if !crate::layout::node_ready(url).await {
+    if !crate::layout::node_ready(url, &cluster.config().tls_ca).await {
         conns.lock().await.remove(node);
         return false;
     }

@@ -480,6 +480,20 @@ pub async fn pool_nodes(pool: &PgPool, pool_name: &str) -> anyhow::Result<Vec<No
         .collect())
 }
 
+/// Validate a `repl_node.url` scheme (`http`, `https`, `ws`, `wss`) and return
+/// the health-probe mode it will use (`"http/plain"` or `"https/tls"`).
+pub(crate) fn validate_node_url(url: &str) -> anyhow::Result<&'static str> {
+    if url.starts_with("https://") || url.starts_with("wss://") {
+        Ok("https/tls")
+    } else if url.starts_with("http://") || url.starts_with("ws://") {
+        Ok("http/plain")
+    } else {
+        anyhow::bail!(
+            "invalid node url {url:?}: scheme must be one of http://, https://, ws://, wss://"
+        )
+    }
+}
+
 /// Join a node (step 12): its id is the next value of `repl_node_seq` that
 /// has no row. Ids are never reused, so an id that already has a row is
 /// skipped, not taken over. Returns the new id.
@@ -490,6 +504,7 @@ pub async fn join_node(
     zone: &str,
     weight: i32,
 ) -> anyhow::Result<String> {
+    let probe = validate_node_url(url)?;
     for _ in 0..1000 {
         let id: i64 = sqlx::query_scalar("SELECT nextval('repl_node_seq')")
             .fetch_one(pool)
@@ -511,6 +526,7 @@ pub async fn join_node(
         .context("join node")?
         .rows_affected();
         if inserted > 0 {
+            eprintln!("surrealastic: node {id} ({url}) registered with {probe} probe");
             return Ok(id);
         }
     }
@@ -527,6 +543,7 @@ pub async fn add_node(
     zone: &str,
     weight: i32,
 ) -> anyhow::Result<()> {
+    let probe = validate_node_url(url)?;
     let inserted = sqlx::query(
         "INSERT INTO repl_node (node_id, pool, url, zone, weight, state)
          VALUES ($1, $2, $3, $4, $5, 'up')
@@ -544,6 +561,7 @@ pub async fn add_node(
     if inserted == 0 {
         anyhow::bail!("node id {node_id} already has a row; ids are never reused");
     }
+    eprintln!("surrealastic: node {node_id} ({url}) registered with {probe} probe");
     Ok(())
 }
 
@@ -1431,5 +1449,27 @@ mod health_tests {
         assert!(super::checked_fence_raise(near, i64::MAX - 1).is_err());
         assert!(super::checked_fence_raise(near, i64::MAX).is_err());
         assert!(super::checked_fence_raise(i64::MAX - 1, i64::MAX - 1).is_err());
+    }
+
+    #[test]
+    fn validate_node_url_schemes() {
+        assert_eq!(
+            super::validate_node_url("http://127.0.0.1:8000").unwrap(),
+            "http/plain"
+        );
+        assert_eq!(
+            super::validate_node_url("ws://node-1:8000").unwrap(),
+            "http/plain"
+        );
+        assert_eq!(
+            super::validate_node_url("https://10.0.0.5:8000").unwrap(),
+            "https/tls"
+        );
+        assert_eq!(
+            super::validate_node_url("wss://graph-1:8000").unwrap(),
+            "https/tls"
+        );
+        assert!(super::validate_node_url("127.0.0.1:8000").is_err());
+        assert!(super::validate_node_url("ftp://node-1:8000").is_err());
     }
 }
