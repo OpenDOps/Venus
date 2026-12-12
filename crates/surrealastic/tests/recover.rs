@@ -3986,6 +3986,17 @@ async fn ack_1_claim_reads_every_reachable_copy() {
     let (set_id, database) = plain_set(&cluster, 1).await;
     let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
     write_n(&writer, &set_id, 1, 3).await;
+    // With ack = 1, `write_n` returns as soon as :28731 applies 3; wait for
+    // :28732 to reach 3 before injecting `DropConnection` for entry 4.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await != 3 {
+        assert!(
+            Instant::now() < deadline,
+            ":28732 did not apply entry 3 before DropConnection ({})",
+            applied(&cluster, B, &database).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     cluster.set_fault(&set_id, B.0, Some(Fault::DropConnection));
     assert_eq!(writer.write(&set_id, doc(4), "t").await.unwrap(), 4);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -4025,11 +4036,18 @@ async fn ack_1_claim_reads_every_reachable_copy() {
         4,
         "the claim continued from :28732"
     );
-    assert_eq!(
-        applied(&cluster, B, &database).await,
-        4,
-        ":28732 was not filled"
-    );
+    // With ack = 1 and :28731 already at the head, :28732 is filled off the
+    // claim (`fill_in_background`, M6/D10), so its position is a background
+    // outcome while the claim's own reads/fences above are asserted at once.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await != 4 {
+        assert!(
+            Instant::now() < deadline,
+            ":28732 was not filled (applied {})",
+            applied(&cluster, B, &database).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(next.write(&set_id, doc(5), "t").await.unwrap(), 5);
     drop_set(&cluster, &database).await;
 }
@@ -4128,11 +4146,18 @@ async fn takeover() {
         4,
         "the fence write moved :28731"
     );
-    assert_eq!(
-        applied(&cluster, B, &database).await,
-        4,
-        ":28732 was not filled"
-    );
+    // With ack = 1 and :28731 already at the head, :28732 is filled off the
+    // claim (`fill_in_background`, M6/D10), so its position is a background
+    // outcome while the claim's own reads/fences above are asserted at once.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await != 4 {
+        assert!(
+            Instant::now() < deadline,
+            ":28732 was not filled (applied {})",
+            applied(&cluster, B, &database).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(
         fence_of(&cluster, B, &database).await,
         old_fence,
