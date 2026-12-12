@@ -327,7 +327,7 @@ async fn lease() {
         config
     })
     .await;
-    let (set_id, _) = scratch(&cluster, 1, 0).await;
+    let (set_id, _) = scratch(&cluster, 1, 1).await;
     let a = cluster
         .claim(&set_id, "a")
         .await
