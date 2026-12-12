@@ -715,7 +715,7 @@ fn node_arcs(inner: &Inner, ids: &[String]) -> Vec<Arc<std::sync::Mutex<NodeLoad
 
 fn sorted_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut ids: Vec<String> = ids.into_iter().collect();
-    ids.sort();
+    ids.sort_by(|a, b| crate::store::cmp_node_id(a, b));
     ids.dedup();
     ids
 }
@@ -797,7 +797,8 @@ fn pick_pair(
         }
         let left = p95s.get(&a.node_id).copied().unwrap_or(Duration::ZERO);
         let right = p95s.get(&b.node_id).copied().unwrap_or(Duration::ZERO);
-        left.cmp(&right).then_with(|| a.node_id.cmp(&b.node_id))
+        left.cmp(&right)
+            .then_with(|| crate::store::cmp_node_id(&a.node_id, &b.node_id))
     });
     cands.into_iter().map(|c| c.node_id).collect()
 }

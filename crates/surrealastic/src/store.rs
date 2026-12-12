@@ -313,10 +313,30 @@ pub async fn release_lease(pool: &PgPool, name: &str, holder: &str, fence: i64) 
     Ok(())
 }
 
+/// Order node ids numerically when they are non-negative integers fitting in
+/// `i64` (up to 18 digits, matching the SQL `ORDER BY`), with non-numeric ids
+/// sorted lexicographically after numeric ones.
+pub(crate) fn cmp_node_id(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parse(id: &str) -> Option<i64> {
+        if !id.is_empty() && id.len() <= 18 && id.bytes().all(|b| b.is_ascii_digit()) {
+            id.parse::<i64>().ok()
+        } else {
+            None
+        }
+    }
+    match (parse(a), parse(b)) {
+        (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
 /// `(node_id, url, state)` of every node, in node order.
 pub async fn load_nodes(pool: &PgPool) -> anyhow::Result<Vec<(String, String, String)>> {
     sqlx::query_as::<_, (String, String, String)>(
-        "SELECT node_id, url, state FROM repl_node ORDER BY node_id",
+        "SELECT node_id, url, state FROM repl_node
+          ORDER BY CASE WHEN node_id ~ '^[0-9]{1,18}$' THEN node_id::bigint END NULLS LAST, node_id",
     )
     .fetch_all(pool)
     .await
@@ -340,7 +360,8 @@ pub async fn pool_nodes(pool: &PgPool, pool_name: &str) -> anyhow::Result<Vec<No
     let rows = sqlx::query_as::<_, (String, String, String, i32, String, f64)>(
         "SELECT node_id, url, zone, weight, state,
                 GREATEST(EXTRACT(EPOCH FROM now() - state_at), 0)::float8
-           FROM repl_node WHERE pool = $1 ORDER BY node_id",
+           FROM repl_node WHERE pool = $1
+          ORDER BY CASE WHEN node_id ~ '^[0-9]{1,18}$' THEN node_id::bigint END NULLS LAST, node_id",
     )
     .bind(pool_name)
     .fetch_all(pool)
@@ -554,7 +575,8 @@ pub async fn remove_copy_row(
 pub async fn load_node_ages(pool: &PgPool) -> anyhow::Result<Vec<(String, String, f64)>> {
     sqlx::query_as::<_, (String, String, f64)>(
         "SELECT node_id, state, GREATEST(EXTRACT(EPOCH FROM now() - state_at), 0)::float8
-           FROM repl_node ORDER BY node_id",
+           FROM repl_node
+          ORDER BY CASE WHEN node_id ~ '^[0-9]{1,18}$' THEN node_id::bigint END NULLS LAST, node_id",
     )
     .fetch_all(pool)
     .await
@@ -727,7 +749,7 @@ pub async fn load_copies(pool: &PgPool, set_id: &str) -> anyhow::Result<Vec<Copy
          JOIN repl_node n ON n.node_id = c.node_id
          JOIN repl_set s ON s.set_id = c.set_id
          WHERE c.set_id = $1
-         ORDER BY c.node_id",
+         ORDER BY CASE WHEN c.node_id ~ '^[0-9]{1,18}$' THEN c.node_id::bigint END NULLS LAST, c.node_id",
     )
     .bind(set_id)
     .fetch_all(pool)
@@ -970,7 +992,8 @@ pub fn copy_state_writes() -> u64 {
 pub async fn copy_fingerprint(pool: &PgPool, set_id: &str) -> anyhow::Result<Vec<String>> {
     let rows = sqlx::query_as::<_, (String, String, i64, String)>(
         "SELECT node_id, state, applied_lsn, xmin::text
-         FROM repl_copy WHERE set_id = $1 ORDER BY node_id",
+         FROM repl_copy WHERE set_id = $1
+         ORDER BY CASE WHEN node_id ~ '^[0-9]{1,18}$' THEN node_id::bigint END NULLS LAST, node_id",
     )
     .bind(set_id)
     .fetch_all(pool)
@@ -1102,8 +1125,15 @@ pub fn health_of(set: &SetRow, copies: &[CopyRow]) -> Health {
 
 #[cfg(test)]
 mod health_tests {
-    use super::worst_health;
+    use super::{cmp_node_id, worst_health};
     use crate::place::Health;
+
+    #[test]
+    fn node_id_order_is_numeric_then_lexical() {
+        let mut ids = ["n_beta", "10", "2", "n_alpha", "1", "100"];
+        ids.sort_by(|a, b| cmp_node_id(a, b));
+        assert_eq!(ids, ["1", "2", "10", "100", "n_alpha", "n_beta"]);
+    }
 
     #[test]
     fn worst_wins() {

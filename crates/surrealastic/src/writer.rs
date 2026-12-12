@@ -2795,7 +2795,11 @@ impl Writer {
             })
             .map(|(node, copy)| (node.clone(), copy.url.clone(), copy.db()))
             .collect();
-        out.sort();
+        out.sort_by(|a, b| {
+            store::cmp_node_id(&a.0, &b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         out
     }
 
@@ -4072,7 +4076,11 @@ impl Mover {
                 .collect();
             (set.row.namespace.clone(), set.shard, copies)
         };
-        copies.sort();
+        copies.sort_by(|a, b| {
+            store::cmp_node_id(&a.0, &b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         if copies.len() < 2 {
             return Ok(Vec::new());
         }

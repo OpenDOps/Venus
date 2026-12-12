@@ -5608,3 +5608,62 @@ async fn uncommitted_write_bounds_occupied_wait_and_refuses_timed_out_copy() {
     until_applied(&cluster, B, &database, 3).await;
     drop_set(&cluster, &database).await;
 }
+
+#[tokio::test]
+async fn node_ids_sort_numerically() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let pool_name = "search".to_string();
+    let set_id = format!("order_set_{}", uuid_ish());
+    let database = format!("order_db_{}", uuid_ish());
+    cluster
+        .upsert_node("10", &pool_name, "http://127.0.0.1:28731", "z1", 1, "up")
+        .await
+        .unwrap();
+    cluster
+        .upsert_node("2", &pool_name, "http://127.0.0.1:28732", "z2", 1, "up")
+        .await
+        .unwrap();
+    cluster
+        .upsert_node("n_alpha", &pool_name, "http://127.0.0.1:28733", "z3", 1, "up")
+        .await
+        .unwrap();
+    cluster
+        .upsert_set(&SetRow {
+            set_id: set_id.clone(),
+            pool: pool_name.clone(),
+            namespace: NS.into(),
+            database: database.clone(),
+            copies: 3,
+            ack: 1,
+            lease: set_id.clone(),
+        })
+        .await
+        .unwrap();
+    for node in ["10", "2", "n_alpha"] {
+        cluster
+            .upsert_copy(&set_id, node, "in_sync")
+            .await
+            .unwrap();
+    }
+
+    let copy_ids: Vec<String> = cluster
+        .copies(&set_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.node_id)
+        .collect();
+    assert_eq!(copy_ids, vec!["2", "10", "n_alpha"]);
+
+    let all_nodes: Vec<String> = cluster
+        .nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .filter(|id| matches!(id.as_str(), "2" | "10" | "n_alpha"))
+        .collect();
+    assert_eq!(all_nodes, vec!["2", "10", "n_alpha"]);
+}
+
