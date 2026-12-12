@@ -41,6 +41,12 @@ struct Inner {
     /// Test hook: maintenance queries to these nodes wait this long first.
     #[cfg(feature = "fault")]
     slow_maintenance: std::sync::Mutex<HashMap<String, std::time::Duration>>,
+    /// Test hook: canned `INFO FOR DB;` answers returned by `maint_json`.
+    #[cfg(feature = "fault")]
+    fake_info_db: std::sync::Mutex<HashMap<String, serde_json::Value>>,
+    /// Test hook: SQL scripts sent to each node through `maint_raw`.
+    #[cfg(feature = "fault")]
+    maint_sql_log: std::sync::Mutex<HashMap<String, Vec<String>>>,
     /// WebSocket connections opened by this process, all nodes together.
     dials: std::sync::atomic::AtomicU64,
     /// Snapshots into each node, at most `REPL_MAX_BUILDS_PER_NODE` at once,
@@ -339,6 +345,10 @@ impl Cluster {
                 maint_dials: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "fault")]
                 slow_maintenance: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                fake_info_db: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "fault")]
+                maint_sql_log: std::sync::Mutex::new(HashMap::new()),
                 dials: std::sync::atomic::AtomicU64::new(0),
                 builds: std::sync::Mutex::new(HashMap::new()),
                 builds_running: std::sync::Mutex::new(HashMap::new()),
@@ -1098,6 +1108,19 @@ impl Cluster {
         sql: &str,
     ) -> anyhow::Result<serde_json::Value> {
         let run = async {
+            #[cfg(feature = "fault")]
+            if sql == "INFO FOR DB;" {
+                let fake = self
+                    .inner
+                    .fake_info_db
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(node_id)
+                    .cloned();
+                if let Some(value) = fake {
+                    return Ok(value);
+                }
+            }
             let conn = crate::link::cached(
                 &self.inner.maint_conns,
                 node_id,
@@ -1134,6 +1157,16 @@ impl Cluster {
         sql: &str,
     ) -> anyhow::Result<String> {
         let run = async {
+            #[cfg(feature = "fault")]
+            {
+                self.inner
+                    .maint_sql_log
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .entry(node_id.to_string())
+                    .or_default()
+                    .push(sql.to_string());
+            }
             let conn = crate::link::cached(
                 &self.inner.maint_conns,
                 node_id,
@@ -1196,6 +1229,36 @@ impl Cluster {
     #[cfg(feature = "fault")]
     pub fn maint_dials(&self) -> u64 {
         self.inner.maint_dials.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook: make `maint_json(..., "INFO FOR DB;")` on `node_id` return
+    /// `value` instead of querying the peer, or clear the override with `None`.
+    #[cfg(feature = "fault")]
+    pub fn set_fake_info_db(&self, node_id: &str, value: Option<serde_json::Value>) {
+        let mut fake = self
+            .inner
+            .fake_info_db
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match value {
+            Some(value) => {
+                fake.insert(node_id.to_string(), value);
+            }
+            None => {
+                fake.remove(node_id);
+            }
+        }
+    }
+
+    /// Test hook: drain the SQL scripts sent to `node_id` through `maint_raw`.
+    #[cfg(feature = "fault")]
+    pub fn take_maint_sql(&self, node_id: &str) -> Vec<String> {
+        self.inner
+            .maint_sql_log
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(node_id)
+            .unwrap_or_default()
     }
 
     pub async fn disconnect(&self, node_id: &str) {

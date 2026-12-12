@@ -3392,6 +3392,55 @@ async fn rows_that_differ_are_found_and_rebuilt() {
     drop_set(&cluster, &database).await;
 }
 
+/// review H4: a compromised reference copy returning a crafted table name from
+/// `INFO FOR DB` must not inject SurrealQL into `maint_raw` on other copies.
+#[tokio::test]
+async fn verify_rows_ignores_injected_table_name() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    until_in_sync(&cluster, &set_id, &database, 3).await;
+    let injected = "_layout_rids⟩ GROUP ALL; DELETE _repl:state; SELECT * FROM ⟨_layout_rids";
+    cluster.set_fake_info_db(
+        A.0,
+        Some(serde_json::json!({
+            "tables": {
+                "item": "DEFINE TABLE item SCHEMALESS",
+                injected: "DEFINE TABLE x SCHEMALESS",
+            }
+        })),
+    );
+    let _ = cluster.take_maint_sql(B.0);
+    let _ = writer.verify_rows(&set_id).await;
+    cluster.set_fake_info_db(A.0, None);
+    let sent = cluster.take_maint_sql(B.0);
+    assert!(
+        !sent.iter().any(|sql| sql.contains("DELETE")),
+        "injected DELETE reached healthy copy {0}: {sent:?}",
+        B.0
+    );
+    let live_b = live(&cluster, B.0, &database).await;
+    let state_row = raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &live_b,
+        "SELECT applied_lsn FROM _repl:state;",
+    )
+    .await
+    .unwrap();
+    assert!(
+        state_row.contains("applied_lsn"),
+        "healthy copy {} lost its _repl:state row: {state_row}",
+        B.0
+    );
+    drop(writer);
+    drop_set(&cluster, &database).await;
+}
+
 /// review L3 / D15: a copy `failed` for another engine version is rebuilt at
 /// the next claim once its version matches again (the rolling upgrade is
 /// done). `an_inherited_version_failure_is_left` keeps the versions apart.
