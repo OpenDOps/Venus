@@ -183,10 +183,31 @@ fn body_rule() {
         "BEGIN TRANSACTION",
         "LET $x = 1; COMMIT;",
         "{ CANCEL }",
+        "UPSERT row:1 SET n = n + 1",
+        "UPDATE row:1 SET n = array::append(n, 1)",
+        "SLEEP 1s",
+        "RETURN 1",
+        "UPSERT row:1 SET who = $session",
+        "UPSERT row:1 SET who = $auth",
+        "UPSERT row:1 SET who = $token",
+        "UPSERT row:1 SET who = $scope",
+        "DEFINE TABLE x; REMOVE DATABASE y",
     ] {
         assert!(accept_sql(sql).is_err(), "{sql} must be refused");
     }
+    assert!(
+        Body::new()
+            .define("DEFINE TABLE x; REMOVE DATABASE y")
+            .is_err(),
+        "define must refuse REMOVE DATABASE"
+    );
+    assert!(
+        Body::new().statement("DEFINE TABLE x SCHEMALESS;").is_err(),
+        "statement must refuse DDL"
+    );
     accept_sql("UPSERT _layout_item:1 CONTENT { commit: 1 };").expect("field named commit");
+    accept_sql("UPSERT row:1 SET note = 'create a note';")
+        .expect("string literal containing create");
     let built = Body::new()
         .upsert("item:1", serde_json::json!({"n": 1}))
         .delete("item:1")
