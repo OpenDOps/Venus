@@ -5867,3 +5867,69 @@ async fn moving_applied_lsn_does_not_hold_claim_forever() {
     drop(w2);
     drop_set(&cluster, &database).await;
 }
+
+/// review L10: after a copy is rebuilt and switches to a `__f<fence>` database
+/// and its old database is dropped, `Cluster::ensure` (called at every
+/// `Layout::open`) must ensure each copy's live database and never recreate the
+/// set's base database name on the switched node.
+#[tokio::test]
+async fn ensure_does_not_recreate_old_database_after_switch() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let first = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&first, &set_id, 1, 5).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await < 5 {
+        assert!(Instant::now() < deadline, ":28732 never reached 5");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first.stop_renew();
+    drop(first);
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    let live_b_before = live(&cluster, B.0, &database).await;
+    raw(&cluster, B.0, B.1, NS, &live_b_before, "DELETE item;").await.unwrap();
+    cluster.mark_failed(&set_id, B.0, "divergent").await.unwrap();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    until_in_sync(&cluster, &set_id, &database, 5).await;
+
+    let live_b = live(&cluster, B.0, &database).await;
+    assert_ne!(
+        live_b, database,
+        ":28732 should have switched to a new database after rebuild"
+    );
+
+    // Drop the old base database on B and confirm it is absent from INFO FOR NS.
+    remove_database(&cluster, B.0, B.1, NS, &database)
+        .await
+        .unwrap();
+    let ns_before = raw(&cluster, B.0, B.1, NS, &live_b, "INFO FOR NS;")
+        .await
+        .unwrap();
+    assert!(
+        !ns_before.contains(&format!("{database}: ")),
+        "old database {database} still present after REMOVE DATABASE: {ns_before}"
+    );
+
+    // Re-running ensure (as Layout::open does via ensure_one) must not recreate
+    // the old base database name on B.
+    cluster.ensure(&set_id).await.unwrap();
+
+    let ns_after = raw(&cluster, B.0, B.1, NS, &live_b, "INFO FOR NS;")
+        .await
+        .unwrap();
+    assert!(
+        !ns_after.contains(&format!("{database}: ")),
+        "Cluster::ensure recreated the old database {database} on :28732 after switch to {live_b}: {ns_after}"
+    );
+    assert!(
+        ns_after.contains(&format!("{live_b}: ")),
+        "live database {live_b} missing on :28732 after ensure: {ns_after}"
+    );
+
+    drop(next);
+    drop_set(&cluster, &database).await;
+}

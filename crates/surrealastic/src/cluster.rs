@@ -1448,6 +1448,11 @@ impl Cluster {
         let set = store::load_set(self.pool(), set_id).await?;
         let copies = store::load_copies(self.pool(), set_id).await?;
         for copy in copies {
+            // C2's survivor rule: keep a failed/survivor copy's database
+            // untouched (never rebuilt, never written to, never ensured).
+            if copy.state == "failed" && copy.reason.as_deref() == Some("survivor") {
+                continue;
+            }
             // A paused node does not answer, and a stopped node refuses the
             // connection. Either way the other copies still get the tables.
             // The copy is ensured again when it is rebuilt or caught up.
@@ -1462,7 +1467,7 @@ impl Cluster {
             };
             match tokio::time::timeout(
                 crate::layout::PROBE_DIAL,
-                crate::link::ensure(&conn, &set.namespace, &set.database),
+                crate::link::ensure(&conn, &set.namespace, &copy.database),
             )
             .await
             {
