@@ -2567,7 +2567,8 @@ impl Writer {
         });
         let positions = futures_util::future::join_all(reads).await;
         let mut stored: HashMap<String, HashMap<String, i64>> = HashMap::new();
-        let mut written = 0;
+        let mut batched: std::collections::BTreeMap<String, Vec<(String, i64)>> =
+            std::collections::BTreeMap::new();
         for (spot, position) in spots.iter().zip(positions) {
             let Some(position) = position else {
                 continue;
@@ -2586,19 +2587,25 @@ impl Writer {
             if stored[&spot.set_id].get(&spot.node) == Some(&position) {
                 continue;
             }
-            if store::set_copy_position(
+            batched
+                .entry(spot.set_id.clone())
+                .or_default()
+                .push((spot.node.clone(), position));
+        }
+        let mut written = 0;
+        for (set_id, updates) in batched {
+            if self.stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            written += store::set_copy_positions(
                 self.cluster.pool(),
-                &spot.set_id,
-                &spot.node,
-                position,
+                &set_id,
+                &updates,
                 &self.lease,
                 &self.holder,
                 self.fence,
             )
-            .await?
-            {
-                written += 1;
-            }
+            .await?;
         }
         Ok(written)
     }
