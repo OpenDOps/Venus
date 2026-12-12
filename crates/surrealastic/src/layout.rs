@@ -2606,18 +2606,29 @@ fn commit_chunks(
     for piece in prefix {
         chunks.push((push_manifest(piece, &[])?, Vec::new()));
     }
-    let mut batch = Vec::new();
+    const MANIFEST_OVERHEAD: u32 = 128;
+    let mut carry_bytes = carry.byte_len();
+    let mut batch: Vec<Item> = Vec::new();
+    let mut batch_bytes = 0_u32;
     for item in items {
-        let mut trial = batch.clone();
-        trial.push(item.clone());
-        if !batch.is_empty() && !chunk_fits(&carry, &trial, max_docs, max_bytes)? {
+        let item_size = chunk_item_bytes(item);
+        let projected = carry_bytes
+            .saturating_add(batch_bytes)
+            .saturating_add(item_size)
+            .saturating_add(MANIFEST_OVERHEAD);
+        if !batch.is_empty() && (batch.len() as u32 >= max_docs || projected > max_bytes) {
             chunks.push((finish_chunk(std::mem::take(&mut carry), &batch)?, batch));
+            carry_bytes = 0;
             batch = Vec::new();
+            batch_bytes = 0;
         }
-        if batch.is_empty() && !chunk_fits(&carry, std::slice::from_ref(item), max_docs, max_bytes)?
-        {
+        let single_projected = carry_bytes
+            .saturating_add(item_size)
+            .saturating_add(MANIFEST_OVERHEAD);
+        if batch.is_empty() && single_projected > max_bytes {
             if !carry.is_empty() {
                 chunks.push((push_manifest(std::mem::take(&mut carry), &[])?, Vec::new()));
+                carry_bytes = 0;
             }
             chunks.push((
                 finish_chunk(Body::new(), std::slice::from_ref(item))?,
@@ -2626,6 +2637,7 @@ fn commit_chunks(
             continue;
         }
         batch.push(item.clone());
+        batch_bytes = batch_bytes.saturating_add(item_size);
     }
     if !batch.is_empty() || chunks.is_empty() {
         chunks.push((finish_chunk(carry, &batch)?, batch));
@@ -2635,16 +2647,21 @@ fn commit_chunks(
     Ok(chunks)
 }
 
-fn chunk_fits(
-    prefix: &Body,
-    items: &[Item],
-    max_docs: u32,
-    max_bytes: u32,
-) -> anyhow::Result<bool> {
-    if items.len() as u32 > max_docs {
-        return Ok(false);
-    }
-    Ok(finish_chunk(prefix.clone(), items)?.byte_len() <= max_bytes)
+/// Conservative byte size of one item in a commit chunk (`push_item` +
+/// `push_manifest`), computed once per item so `commit_chunks` sizes chunks
+/// incrementally instead of rebuilding the body per item (review H15).
+fn chunk_item_bytes(item: &Item) -> u32 {
+    let logged_len = serde_json::to_vec(&item.body.logged())
+        .map(|b| b.len())
+        .unwrap_or(0);
+    let rids_len: usize = item.rids.iter().map(|r| r.len() + 3).sum();
+    let meta_len = item.item.len() + item.tag.len() + rids_len;
+    let total = if item.delete {
+        180 + meta_len + logged_len
+    } else {
+        400 + 2 * (meta_len + logged_len)
+    };
+    total.min(u32::MAX as usize) as u32
 }
 
 fn finish_chunk(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
@@ -3796,6 +3813,75 @@ mod tests {
         assert!(
             err.to_string().contains("item too large"),
             "expected 'item too large', got: {err:#}"
+        );
+    }
+
+    /// review H15: commit_chunks must scale linearly, not quadratically, on
+    /// 4,000 Venus-shaped (~1.5 KB) items.
+    #[test]
+    fn commit_chunks_is_linear_on_4000_venus_shaped_items() {
+        let max_bytes = 4 * 1024 * 1024_u32;
+        let payload = "x".repeat(300);
+        let make_items = |count: i64| -> Vec<super::Item> {
+            (0..count)
+                .map(|n| {
+                    let mut body = super::Body::new().upsert(
+                        &format!("page:doc{n}"),
+                        serde_json::json!({"id": n, "title": format!("Document {n}"), "summary": payload}),
+                    );
+                    let mut rids = vec![format!("page:doc{n}")];
+                    for b in 0..3 {
+                        let rid = format!("block:['doc{n}', 'b{b}']");
+                        body = body.upsert(
+                            &rid,
+                            serde_json::json!({"doc": n, "idx": b, "text": payload}),
+                        );
+                        rids.push(rid);
+                    }
+                    super::Item {
+                        key: n,
+                        item: format!("doc:{n}"),
+                        tag: "project".into(),
+                        rids,
+                        body,
+                        delete: false,
+                    }
+                })
+                .collect()
+        };
+
+        let items_2000 = make_items(2000);
+        let t0 = std::time::Instant::now();
+        let chunks_2000 =
+            super::commit_chunks(super::Body::new(), &items_2000, 256, max_bytes).unwrap();
+        let t_2000 = t0.elapsed();
+        assert!(!chunks_2000.is_empty());
+
+        let items_4000 = make_items(4000);
+        let t1 = std::time::Instant::now();
+        let chunks_4000 =
+            super::commit_chunks(super::Body::new(), &items_4000, 256, max_bytes).unwrap();
+        let t_4000 = t1.elapsed();
+
+        let total_items: usize = chunks_4000.iter().map(|(_, items)| items.len()).sum();
+        assert_eq!(total_items, 4000);
+        for (body, packed) in &chunks_4000 {
+            assert!(
+                body.byte_len() <= max_bytes,
+                "chunk byte_len {} exceeded {max_bytes}",
+                body.byte_len()
+            );
+            assert!(packed.len() <= 256);
+        }
+        assert!(
+            t_4000 < std::time::Duration::from_secs(2),
+            "H15: commit_chunks on 4000 items took {t_4000:?} (want < 2s; t(2000)={t_2000:?})"
+        );
+        // Guard against division/noise when t_2000 is tiny (< 5 ms).
+        let floor = t_2000.max(std::time::Duration::from_millis(5));
+        assert!(
+            t_4000 < floor * 3,
+            "H15: non-linear scaling: t(4000)={t_4000:?}, t(2000)={t_2000:?}"
         );
     }
 

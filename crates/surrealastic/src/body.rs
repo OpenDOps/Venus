@@ -219,16 +219,23 @@ impl Body {
         }
         let mut out = Vec::new();
         let mut current = Body::new();
+        let mut current_bytes = 0_u32;
         for statement in &self.statements {
             let one = extract_statement(&self, statement);
-            let joined = current
-                .byte_len()
-                .saturating_add(one.byte_len())
-                .saturating_add(1);
+            let rename_pad = (one.params.len().saturating_mul(8)).min(u32::MAX as usize) as u32;
+            let one_bytes = one.byte_len().saturating_add(rename_pad);
+            let joined = current_bytes.saturating_add(one_bytes).saturating_add(1);
             if !current.statements.is_empty() && joined > max_bytes {
                 out.push(std::mem::take(&mut current));
+                current_bytes = 0;
             }
-            current = current.append(&one);
+            if current.statements.is_empty() {
+                current = one;
+                current_bytes = one_bytes;
+            } else {
+                current = current.append(&one);
+                current_bytes = current_bytes.saturating_add(one_bytes).saturating_add(1);
+            }
         }
         if !current.statements.is_empty() {
             out.push(current);
@@ -413,37 +420,34 @@ fn create_without_id(sql: &str) -> bool {
     false
 }
 
-/// One statement, with only the parameters it names.
+/// One statement, with only the parameters it names. Collects `$name` tokens in
+/// one scan and looks them up in `source.params` instead of scanning for every
+/// parameter key.
 fn extract_statement(source: &Body, statement: &str) -> Body {
-    let mut keys: Vec<_> = source.params.keys().cloned().collect();
-    keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
     let mut body = Body::new();
-    let mut rewritten = statement.to_string();
     let mut map = std::collections::HashMap::new();
-    for key in &keys {
-        if !contains_param(statement, key) {
-            continue;
+    let mut rest = statement;
+    while let Some(at) = rest.find('$') {
+        let tail = &rest[at + 1..];
+        let len = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len());
+        let name = &tail[..len];
+        if !name.is_empty() && !map.contains_key(name) {
+            if let Some(value) = source.params.get(name) {
+                let bound = body.bind(value.clone());
+                map.insert(name.to_string(), bound);
+            }
         }
-        let bound = body.bind(source.params[key].clone());
-        map.insert(key.clone(), bound);
+        rest = &tail[len..];
     }
-    rewritten = rename_params(&rewritten, &map);
+    let rewritten = if map.is_empty() {
+        statement.to_string()
+    } else {
+        rename_params(statement, &map)
+    };
     body.statements.push(rewritten);
     body
-}
-
-fn contains_param(statement: &str, name: &str) -> bool {
-    let needle = format!("${name}");
-    let bytes = statement.as_bytes();
-    let mut from = 0;
-    while let Some(at) = statement[from..].find(&needle) {
-        let after = from + at + needle.len();
-        if after >= bytes.len() || !bytes[after].is_ascii_digit() {
-            return true;
-        }
-        from = from + at + 1;
-    }
-    false
 }
 
 /// Rename every `$name` in one pass. Each token is read whole, so `$p1` is not
@@ -731,5 +735,35 @@ mod tests {
         super::accept_define_sql("REMOVE TABLE _repl;").expect_err("reserved table in define");
         super::accept_define_sql("REMOVE TABLE _layout_item;")
             .expect_err("reserved layout table in define");
+    }
+
+    /// review H15: split_bytes scales linearly with statement count and keeps
+    /// every piece within max_bytes.
+    #[test]
+    fn split_bytes_is_linear_and_preserves_all_statements() {
+        let mut body = Body::new();
+        let pad = "a".repeat(200);
+        for i in 0..2000 {
+            body = body.upsert(&format!("row:{i}"), json!({"i": i, "pad": pad}));
+        }
+        let max_bytes = 64 * 1024_u32;
+        let t0 = std::time::Instant::now();
+        let pieces = body.split_bytes(max_bytes);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "split_bytes on 2000 statements took {elapsed:?}"
+        );
+        assert!(pieces.len() > 1);
+        let total_stmts: usize = pieces.iter().map(|p| p.statements.len()).sum();
+        assert_eq!(total_stmts, 2000);
+        for piece in &pieces {
+            assert!(
+                piece.byte_len() <= max_bytes,
+                "piece byte_len {} > {max_bytes}",
+                piece.byte_len()
+            );
+            assert_eq!(piece.params().len(), piece.statements.len());
+        }
     }
 }
