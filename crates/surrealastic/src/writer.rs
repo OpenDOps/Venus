@@ -396,6 +396,24 @@ fn reference_of(ack: i32, copies: usize, read: &[Seen], shard: bool) -> Option<&
 /// interval. The first round is sent at once.
 const FIRST_RESEND: Duration = Duration::from_millis(50);
 
+/// Maximum `settle_short` resend rounds when no copy has committed the entry
+/// (review H2). Each round waits at most the 8 s `LaneCopy::send` timeout, so
+/// 3 rounds bounds a job's occupied wait to 24 s (32 s including the initial
+/// send) while still riding out a brief transient drop. Safe with C1's body
+/// digest: if a copy applied the entry and lost every reply, a later body at
+/// that lsn is classified `divergent` rather than silently dropped.
+const MAX_UNCOMMITTED_RESENDS: u32 = 3;
+
+fn is_timeout(err: &SendError) -> bool {
+    match err {
+        SendError::Transport(e) | SendError::Resource(e) => {
+            let msg = format!("{e:#}").to_ascii_lowercase();
+            msg.contains("timed out") || msg.contains("timeout")
+        }
+        SendError::Body(_) => false,
+    }
+}
+
 fn grow_resend_wait(wait: Duration, cap: Duration) -> Duration {
     wait.saturating_mul(2).min(cap)
 }
@@ -4778,6 +4796,8 @@ impl Mover {
         let cap = self.cluster.config().probe;
         let mut retry = FIRST_RESEND.min(cap);
         let mut first_round = true;
+        let mut uncommitted_rounds = 0_u32;
+        let mut timeouts: HashMap<String, u32> = HashMap::new();
         let mut catching: Vec<String> = Vec::new();
         loop {
             if self.stopped.load(Ordering::Relaxed) {
@@ -4934,8 +4954,13 @@ impl Mover {
                             } else {
                                 still.push(node);
                             }
-                        } else if result.as_ref().err().is_some_and(SendError::is_transport) {
-                            self.cluster.disconnect(&node).await;
+                        } else if let Err(err) = &result {
+                            if is_timeout(err) {
+                                *timeouts.entry(node.clone()).or_insert(0) += 1;
+                            }
+                            if err.is_transport() {
+                                self.cluster.disconnect(&node).await;
+                            }
                             still.push(node);
                         } else {
                             still.push(node);
@@ -4963,6 +4988,30 @@ impl Mover {
                 self.settle(set_id, lsn).await;
                 self.rederive_head(set_id).await;
                 anyhow::bail!("lsn {lsn} is behind a gap no earlier write fills");
+            }
+            if committed.is_empty() && round > 0 {
+                uncommitted_rounds += 1;
+                if uncommitted_rounds >= MAX_UNCOMMITTED_RESENDS {
+                    for (node, count) in &timeouts {
+                        if *count >= MAX_UNCOMMITTED_RESENDS {
+                            self.mark_refused(set_id, node).await;
+                        }
+                    }
+                    {
+                        let mut sets = self.sets.lock().await;
+                        if let Some(set) = sets.get_mut(set_id) {
+                            if set.head == lsn {
+                                set.head = entry.prev;
+                                set.head_fence = entry.prev_fence;
+                            }
+                            set.occupied.remove(&lsn);
+                        }
+                    }
+                    self.gate.notify_waiters();
+                    anyhow::bail!(
+                        "lsn {lsn} did not commit after {uncommitted_rounds} resend rounds"
+                    );
+                }
             }
             pending = still;
         }
@@ -7431,6 +7480,21 @@ mod tests {
             "a job's write of the same body waits for the settle"
         );
         assert_eq!(resent_elsewhere(&BTreeMap::new(), "body-a", true), None);
+    }
+
+    #[test]
+    fn timeout_error_classification() {
+        assert!(is_timeout(&SendError::Transport(anyhow::anyhow!(
+            "timed out"
+        ))));
+        assert!(is_timeout(&unreached("timed out")));
+        assert!(is_timeout(&SendError::Resource(anyhow::anyhow!(
+            "query timeout"
+        ))));
+        assert!(!is_timeout(&SendError::Transport(anyhow::anyhow!(
+            "connection reset"
+        ))));
+        assert!(!is_timeout(&SendError::Body(anyhow::anyhow!("timed out"))));
     }
 
     /// The shard write hands the settle to its task and returns before the

@@ -313,12 +313,29 @@ pub async fn serve(
     })
 }
 
+/// Returns an `index_error` message when a document's search item exceeds the
+/// per-item byte cap (`REPL_ENTRY_BYTES / 4`), or `None` when it fits (review H2).
+pub(crate) fn item_size_error(search: &Body, max_bytes: u32) -> Option<String> {
+    let size = Layout::item_byte_len(search);
+    if size > max_bytes {
+        Some(format!(
+            "item too large: {size} bytes exceeds per-item cap of {max_bytes} bytes"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Replace each document's graph rows and record one search item. One call,
 /// one graph commit. The returned lsn is that commit. A removed document is a
 /// delete item. `search_sha` and `search_error` are left unset.
+/// A document whose search item exceeds the per-item byte cap is marked with
+/// `index_error` on its `page` row and skipped from search so the rest of the
+/// job still projects (review H2).
 pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Result<i64> {
     let mut body = Body::new();
     let mut items = Vec::with_capacity(docs.len());
+    let item_cap = layout.max_item_bytes();
     for doc in docs {
         check_doc_id(&doc.doc_id)?;
         let key = hkey(&doc.doc_id);
@@ -351,6 +368,65 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
         rids.extend(headings.iter().map(|block| block.id.clone()));
         rids.push(mention.clone());
         if doc.remove {
+            items.push(Item {
+                key,
+                item: doc.doc_id.clone(),
+                tag: job_id.to_string(),
+                rids,
+                body: Body::new(),
+                delete: true,
+            });
+            continue;
+        }
+        let mut search = Body::new().try_delete(&page)?.try_delete(&mention)?;
+        for block in &headings {
+            search = search.try_delete(&block.id)?;
+        }
+        search = search.try_upsert(
+            &page,
+            json!({
+                "git_path": doc.git_path,
+                "title": doc.title,
+                "indexed_sha": doc.indexed_sha,
+            }),
+        )?;
+        for block in &headings {
+            search = search.try_upsert(
+                &block.id,
+                json!({
+                    "doc_id": doc.doc_id,
+                    "block_id": block.block_id,
+                    "level": 1,
+                    "text": block.text,
+                    "body": block.body,
+                    "indexed_sha": doc.indexed_sha,
+                }),
+            )?;
+        }
+        search = search.try_upsert(
+            &mention,
+            json!({
+                "doc_id": doc.doc_id,
+                "block_id": "h1",
+                "kind": "uuid",
+                "text": doc.mention,
+                "norm": doc.mention,
+                "indexed_sha": doc.indexed_sha,
+            }),
+        )?;
+        if let Some(index_error) = item_size_error(&search, item_cap) {
+            body = body.try_upsert(
+                &page,
+                json!({
+                    "git_path": doc.git_path,
+                    "title": doc.title,
+                    "indexed_sha": doc.indexed_sha,
+                    "hkey": key,
+                    "pass": 1,
+                    "index_error": index_error,
+                    "incremental_count": 0,
+                }),
+            )?;
             items.push(Item {
                 key,
                 item: doc.doc_id.clone(),
@@ -426,42 +502,6 @@ pub async fn project(layout: &Layout, job_id: &str, docs: &[Doc]) -> anyhow::Res
                     "indexed_sha": doc.indexed_sha,
                 }),
             )?;
-        let mut search = Body::new().try_delete(&page)?.try_delete(&mention)?;
-        for block in &headings {
-            search = search.try_delete(&block.id)?;
-        }
-        search = search.try_upsert(
-            &page,
-            json!({
-                "git_path": doc.git_path,
-                "title": doc.title,
-                "indexed_sha": doc.indexed_sha,
-            }),
-        )?;
-        for block in &headings {
-            search = search.try_upsert(
-                &block.id,
-                json!({
-                    "doc_id": doc.doc_id,
-                    "block_id": block.block_id,
-                    "level": 1,
-                    "text": block.text,
-                    "body": block.body,
-                    "indexed_sha": doc.indexed_sha,
-                }),
-            )?;
-        }
-        search = search.try_upsert(
-            &mention,
-            json!({
-                "doc_id": doc.doc_id,
-                "block_id": "h1",
-                "kind": "uuid",
-                "text": doc.mention,
-                "norm": doc.mention,
-                "indexed_sha": doc.indexed_sha,
-            }),
-        )?;
         items.push(Item {
             key,
             item: doc.doc_id.clone(),
@@ -679,6 +719,18 @@ mod doc_id_tests {
     /// review M17: an id of any length was accepted and became part of every
     /// record id and of the item key. At the cap it is kept; one byte more is
     /// refused with the phrase `jobs` fails a row on.
+    #[test]
+    fn oversized_item_returns_index_error() {
+        let small = surrealastic::Body::new()
+            .statement("UPSERT page:a SET title = 'ok';")
+            .unwrap();
+        let len = surrealastic::Layout::item_byte_len(&small);
+        assert!(super::item_size_error(&small, len).is_none());
+        let err = super::item_size_error(&small, len.saturating_sub(1))
+            .expect("body over cap must return index_error");
+        assert!(err.contains("item too large"), "got: {err}");
+    }
+
     #[test]
     fn doc_id_is_capped() {
         assert!(check_doc_id(&"a".repeat(MAX_DOC_ID)).is_ok());

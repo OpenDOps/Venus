@@ -5542,3 +5542,55 @@ async fn fenced_writer_force_lagging_leaves_copy_in_sync() {
     drop(next);
     drop_set(&cluster, &database).await;
 }
+
+/// review H2: a write whose copies cannot take the entry (paused copy = unknown
+/// outcome) fails after `MAX_UNCOMMITTED_RESENDS` rounds instead of wedging
+/// forever, rolls the head back, clears the occupied gate, marks the copy that
+/// kept timing out `refused`, and lets the set's next write proceed.
+#[tokio::test]
+async fn uncommitted_write_bounds_occupied_wait_and_refuses_timed_out_copy() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 2).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::RejectBodyAlways));
+    let paused = Paused::search_0();
+    let err = tokio::time::timeout(
+        Duration::from_secs(60),
+        writer.write(
+            &set_id,
+            Body::new().statement("UPSERT row:3 SET n = 3;").unwrap(),
+            "t",
+        ),
+    )
+    .await
+    .expect("bounded occupied wait must return within 60 s")
+    .expect_err("write with no committing copy must fail after N resends");
+    assert!(
+        format!("{err:#}").contains("did not commit after 3 resend rounds"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        state(&cluster, &set_id, A.0).await,
+        "refused",
+        "copy that timed out on every resend round must be marked refused"
+    );
+    assert_eq!(
+        writer.writer_head(&set_id).await,
+        2,
+        "head must roll back when the uncommitted tip fails"
+    );
+    cluster.set_fault(&set_id, B.0, None);
+    drop(paused);
+    let next = writer
+        .write(
+            &set_id,
+            Body::new().statement("UPSERT row:3 SET n = 4;").unwrap(),
+            "t",
+        )
+        .await
+        .expect("next write must proceed once occupied gate is cleared");
+    assert_eq!(next, 3);
+    drop_set(&cluster, &database).await;
+}
