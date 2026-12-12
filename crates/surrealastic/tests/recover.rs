@@ -4047,6 +4047,15 @@ async fn takeover() {
     let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
     let old_fence = writer.fence();
     write_n(&writer, &set_id, 1, 3).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await != 3 {
+        assert!(
+            Instant::now() < deadline,
+            ":28732 did not apply entry 3 before HoldSend ({})",
+            applied(&cluster, B, &database).await
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     cluster.set_fault(&set_id, B.0, Some(Fault::HoldSend));
     let write = spawn_write(&writer, &set_id, 4);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -4702,10 +4711,16 @@ async fn shard_divergent() {
         .write(Body::new(), vec![lay_item(0, "s0"), lay_item(1, "s1")])
         .await
         .expect("first commit");
+    let shard0 = lay.shards[0].1.clone();
     let shard1 = lay.shards[1].1.clone();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while log_of(&cluster, B, &shard1).await != log_of(&cluster, A, &shard1).await {
-        assert!(Instant::now() < deadline, "shard 1 copies did not meet");
+    while log_of(&cluster, B, &shard0).await != log_of(&cluster, A, &shard0).await
+        || log_of(&cluster, B, &shard1).await != log_of(&cluster, A, &shard1).await
+    {
+        assert!(
+            Instant::now() < deadline,
+            "shard 0 or shard 1 copies did not meet"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let tip = *log_of(&cluster, A, &shard1).await.last().unwrap();
