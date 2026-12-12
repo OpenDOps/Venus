@@ -6,11 +6,22 @@ use anyhow::{bail, Context};
 use serde_json::{Map, Value};
 
 /// Statements plus the parameters they close over. Built, never hand-written.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Body {
     statements: Vec<String>,
     params: Map<String, Value>,
+    /// Statement indices where `split_bytes` is allowed to cut (document
+    /// boundaries, review H8 / D3). Empty means any statement boundary.
+    boundaries: Vec<usize>,
 }
+
+impl PartialEq for Body {
+    fn eq(&self, other: &Self) -> bool {
+        self.statements == other.statements && self.params == other.params
+    }
+}
+
+impl Eq for Body {}
 
 impl Body {
     pub fn new() -> Self {
@@ -138,7 +149,11 @@ impl Body {
             Some(Value::Object(params)) => params.clone(),
             Some(_) => bail!("logged params are not an object"),
         };
-        Ok(Self { statements, params })
+        Ok(Self {
+            statements,
+            params,
+            boundaries: Vec::new(),
+        })
     }
 
     /// Digest of the logged body: xxh3 over the statements and the
@@ -182,8 +197,20 @@ impl Body {
         Ok(body)
     }
 
+    /// Mark the end of one document/unit so `split_bytes` cuts only at marked
+    /// boundaries and never splits one document's `DELETE` and `UPSERT` across
+    /// chunks (review H8 / D3).
+    pub fn boundary(mut self) -> Self {
+        let pos = self.statements.len();
+        if pos > 0 && self.boundaries.last().copied() != Some(pos) {
+            self.boundaries.push(pos);
+        }
+        self
+    }
+
     /// Splice another body, rebinding its parameters so names do not clash.
     pub fn append(mut self, other: &Body) -> Self {
+        let base = self.statements.len();
         let mut map = std::collections::HashMap::new();
         for (key, value) in &other.params {
             let bound = self.bind(value.clone());
@@ -191,6 +218,12 @@ impl Body {
         }
         for statement in &other.statements {
             self.statements.push(rename_params(statement, &map));
+        }
+        for &b in &other.boundaries {
+            let pos = base + b;
+            if pos > 0 && self.boundaries.last().copied() != Some(pos) {
+                self.boundaries.push(pos);
+            }
         }
         self
     }
@@ -207,8 +240,11 @@ impl Body {
         sql.saturating_add(params).min(u32::MAX as usize) as u32
     }
 
-    /// Cut a body into pieces that each fit `max_bytes`. One statement that is
-    /// already larger is left whole so the cut cannot spin.
+    /// Cut a body into pieces that each fit `max_bytes`. When document
+    /// boundaries have been marked with `boundary()`, cuts only occur at those
+    /// boundaries so one document's `DELETE` and `UPSERT` stay in the same
+    /// chunk (review H8 / D3). One unit that is already larger is left whole
+    /// so the cut cannot spin.
     pub(crate) fn split_bytes(self, max_bytes: u32) -> Vec<Body> {
         if self.statements.is_empty() || self.byte_len() <= max_bytes {
             return if self.statements.is_empty() {
@@ -217,11 +253,29 @@ impl Body {
                 vec![self]
             };
         }
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        if self.boundaries.is_empty() {
+            for i in 0..self.statements.len() {
+                ranges.push(i..i + 1);
+            }
+        } else {
+            let mut start = 0;
+            for &end in &self.boundaries {
+                let end = end.min(self.statements.len());
+                if end > start {
+                    ranges.push(start..end);
+                    start = end;
+                }
+            }
+            if start < self.statements.len() {
+                ranges.push(start..self.statements.len());
+            }
+        }
         let mut out = Vec::new();
         let mut current = Body::new();
         let mut current_bytes = 0_u32;
-        for statement in &self.statements {
-            let one = extract_statement(&self, statement);
+        for range in ranges {
+            let one = extract_statements(&self, &self.statements[range]);
             let rename_pad = (one.params.len().saturating_mul(8)).min(u32::MAX as usize) as u32;
             let one_bytes = one.byte_len().saturating_add(rename_pad);
             let joined = current_bytes.saturating_add(one_bytes).saturating_add(1);
@@ -423,30 +477,34 @@ fn create_without_id(sql: &str) -> bool {
 /// One statement, with only the parameters it names. Collects `$name` tokens in
 /// one scan and looks them up in `source.params` instead of scanning for every
 /// parameter key.
-fn extract_statement(source: &Body, statement: &str) -> Body {
+fn extract_statements(source: &Body, statements: &[String]) -> Body {
     let mut body = Body::new();
     let mut map = std::collections::HashMap::new();
-    let mut rest = statement;
-    while let Some(at) = rest.find('$') {
-        let tail = &rest[at + 1..];
-        let len = tail
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(tail.len());
-        let name = &tail[..len];
-        if !name.is_empty() && !map.contains_key(name) {
-            if let Some(value) = source.params.get(name) {
-                let bound = body.bind(value.clone());
-                map.insert(name.to_string(), bound);
+    for statement in statements {
+        let mut rest = statement.as_str();
+        while let Some(at) = rest.find('$') {
+            let tail = &rest[at + 1..];
+            let len = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            let name = &tail[..len];
+            if !name.is_empty() && !map.contains_key(name) {
+                if let Some(value) = source.params.get(name) {
+                    let bound = body.bind(value.clone());
+                    map.insert(name.to_string(), bound);
+                }
             }
+            rest = &tail[len..];
         }
-        rest = &tail[len..];
     }
-    let rewritten = if map.is_empty() {
-        statement.to_string()
-    } else {
-        rename_params(statement, &map)
-    };
-    body.statements.push(rewritten);
+    for statement in statements {
+        let rewritten = if map.is_empty() {
+            statement.clone()
+        } else {
+            rename_params(statement, &map)
+        };
+        body.statements.push(rewritten);
+    }
     body
 }
 
@@ -714,6 +772,45 @@ mod tests {
         }
         // A value mentioning `_repl:state` after `SET` is not a table target.
         super::accept_sql("UPSERT row:1 SET note = '_repl:state';").expect("value ok");
+    }
+
+    /// review H8 / D3: `split_bytes` cuts only at document boundaries marked
+    /// with `boundary()`, so one document's `DELETE` and `UPSERT` stay in the
+    /// same chunk.
+    #[test]
+    fn split_bytes_respects_document_boundaries() {
+        let mut body = Body::new();
+        for i in 0..10 {
+            body = body
+                .delete(&format!("page:doc{i}"))
+                .upsert(&format!("page:doc{i}"), json!({ "text": "x".repeat(80) }))
+                .boundary();
+        }
+        // Small enough to force multiple chunks, and small enough that a
+        // statement-level split would cut between DELETE and UPSERT.
+        let pieces = body.split_bytes(220);
+        assert!(
+            pieces.len() > 1,
+            "expected multiple chunks, got {}",
+            pieces.len()
+        );
+        let mut seen = 0;
+        for piece in &pieces {
+            let sql = piece.sql();
+            for i in 0..10 {
+                let del = format!("DELETE page:doc{i};");
+                let ups = format!("UPSERT page:doc{i} ");
+                assert_eq!(
+                    sql.contains(&del),
+                    sql.contains(&ups),
+                    "document doc{i} was split across chunks:\n{sql}"
+                );
+                if sql.contains(&del) {
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 10);
     }
 
     /// review H5: reserved layout tables and non-DDL `define` bodies are refused.

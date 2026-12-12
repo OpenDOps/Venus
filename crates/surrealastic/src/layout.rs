@@ -571,24 +571,26 @@ impl Layout {
 
     /// Commit, then apply. The number returned is the last commit lsn.
     /// A job that fits in one entry stays one entry. A larger job is several
-    /// entries, each within the entry limits, and the shards apply once.
+    /// entries, each within the entry limits, and each committed chunk is
+    /// fanned out under its own lsn as soon as it commits (review H8 / D3).
     pub async fn write(&self, commit_body: Body, items: Vec<Item>) -> anyhow::Result<i64> {
         let docs = self.inner.cluster.config().entry_docs;
         let bytes = self.inner.cluster.config().entry_bytes;
         let chunks = commit_chunks(commit_body, &items, docs, bytes)?;
         let tag = entry_tag(&items);
         let commit_set = self.db().await.commit_set;
+        let inner = Arc::clone(&self.inner);
         let mut last = 0_i64;
-        for (body, _) in chunks {
-            last = match self.inner.writer.write(&commit_set, body, &tag).await {
+        for (body, chunk_items) in chunks {
+            let lsn = match self.inner.writer.write(&commit_set, body, &tag).await {
                 Ok(lsn) => lsn,
                 Err(err) => return Err(commit_error(err)),
             };
+            last = lsn;
+            // Every commit this writer issues carries its fence (D5).
+            let fence = inner.writer.fence();
+            inner.fan_out(lsn, fence, &chunk_items).await;
         }
-        let inner = Arc::clone(&self.inner);
-        // Every commit this writer issues carries its fence (D5).
-        let fence = inner.writer.fence();
-        inner.fan_out(last, fence, &items).await;
         Ok(last)
     }
 
@@ -2609,8 +2611,17 @@ fn commit_chunks(
     let max_docs = max_docs.max(1);
     let max_bytes = max_bytes.max(1);
     let item_cap = max_item_bytes(max_bytes);
+    let mut seen_keys: HashMap<i64, Option<&str>> = HashMap::with_capacity(items.len());
     for item in items {
-        if !item.delete {
+        if item.delete {
+            seen_keys.insert(item.key, None);
+        } else {
+            if let Some(Some(prev)) = seen_keys.get(&item.key) {
+                if *prev != item.item {
+                    anyhow::bail!("key collision");
+                }
+            }
+            seen_keys.insert(item.key, Some(item.item.as_str()));
             let size = item.body.byte_len();
             if size > item_cap {
                 anyhow::bail!(
@@ -3838,6 +3849,21 @@ mod tests {
         assert!(
             err.to_string().contains("item too large"),
             "expected 'item too large', got: {err:#}"
+        );
+    }
+
+    /// review H8 / D3: a key collision within a multi-item job is rejected
+    /// before chunk 1 is issued.
+    #[test]
+    fn commit_chunks_rejects_within_job_key_collision() {
+        let first = sample_item(7);
+        let mut second = sample_item(7);
+        second.item = "other".into();
+        let err = super::commit_chunks(super::Body::new(), &[first, second], 1, 4 * 1024 * 1024)
+            .expect_err("within-job key collision must be rejected before chunk 1");
+        assert!(
+            err.to_string().contains("key collision"),
+            "expected 'key collision', got: {err:#}"
         );
     }
 
