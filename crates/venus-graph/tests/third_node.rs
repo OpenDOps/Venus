@@ -920,4 +920,31 @@ async fn serve_reconcile_reclaims_expired_lease_and_projects() {
     .expect("project on b layout");
     assert!(lsn > 0);
     b.monitor.shutdown().await;
+    drop(b.layouts);
+    // Clean up this workspace's map rows so `third_node_live`'s `pool_health`
+    // check does not see orphaned `search:reconcile*` sets with no writer.
+    let prefix = format!("search:{ws}:%");
+    let commit = format!("graph:{ws}");
+    sqlx::query("DELETE FROM repl_copy WHERE set_id LIKE $1 OR set_id = $2")
+        .bind(&prefix)
+        .bind(&commit)
+        .execute(&pool)
+        .await
+        .expect("cleanup repl_copy");
+    sqlx::query("DELETE FROM repl_set WHERE set_id LIKE $1 OR set_id = $2")
+        .bind(&prefix)
+        .bind(&commit)
+        .execute(&pool)
+        .await
+        .expect("cleanup repl_set");
+    sqlx::query("DELETE FROM layout_db WHERE db_id = $1")
+        .bind(format!("search:{ws}"))
+        .execute(&pool)
+        .await
+        .expect("cleanup layout_db");
+    sqlx::query("DELETE FROM repl_lease WHERE name = $1")
+        .bind(&lease)
+        .execute(&pool)
+        .await
+        .expect("cleanup repl_lease");
 }
