@@ -726,7 +726,7 @@ pub struct Writer {
     lease: String,
     holder: String,
     fence: i64,
-    lease_until: Arc<Mutex<f64>>,
+    lease_until: Arc<Mutex<Instant>>,
     stopped: Arc<AtomicBool>,
     sets: Sets,
     renew: Option<JoinHandle<()>>,
@@ -883,14 +883,14 @@ impl Writer {
         set_id: &str,
         holder: &str,
         fence: i64,
-        lease_until: f64,
+        _lease_until: f64,
         owner: Option<Arc<dyn crate::hooks::Owner>>,
     ) -> anyhow::Result<Self> {
         let set = store::load_set(cluster.pool(), set_id).await?;
         let lease = set.lease.clone();
         let sends = Arc::new(AtomicU64::new(0));
         let sets: Sets = Arc::new(Mutex::new(HashMap::new()));
-        let lease_until = Arc::new(Mutex::new(lease_until));
+        let lease_until = Arc::new(Mutex::new(Instant::now() + cluster.config().lease));
         let stopped = Arc::new(AtomicBool::new(false));
         let lagged_at = Arc::new(Mutex::new(HashMap::new()));
         let renew = spawn_renew(
@@ -3343,8 +3343,7 @@ impl Writer {
         if self.stopped.load(Ordering::Relaxed) {
             anyhow::bail!("writer stopped");
         }
-        let now = epoch();
-        if now >= *self.lease_until.lock().await {
+        if Instant::now() >= *self.lease_until.lock().await {
             anyhow::bail!("lease expired");
         }
         self.mover.rederive_if_pending(set_id).await;
@@ -7158,7 +7157,7 @@ fn spawn_renew(
     lease: String,
     holder: String,
     fence: i64,
-    lease_until: Arc<Mutex<f64>>,
+    lease_until: Arc<Mutex<Instant>>,
     stopped: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -7205,16 +7204,17 @@ async fn renew_lease(
     lease: &str,
     holder: &str,
     fence: i64,
-    lease_until: &Mutex<f64>,
+    lease_until: &Mutex<Instant>,
 ) -> anyhow::Result<bool> {
     #[cfg(feature = "fault")]
     if cluster.take_renew_failure() {
         anyhow::bail!("injected renew failure");
     }
-    let secs = cluster.config().lease.as_secs_f64();
-    match store::claim_lease(cluster.pool(), lease, holder, secs).await? {
-        Some((held, until)) if held == fence => {
-            *lease_until.lock().await = until;
+    let lease_dur = cluster.config().lease;
+    let started = Instant::now();
+    match store::claim_lease(cluster.pool(), lease, holder, lease_dur.as_secs_f64()).await? {
+        Some((held, _)) if held == fence => {
+            *lease_until.lock().await = started + lease_dur;
             Ok(true)
         }
         Some((other, _)) => {
@@ -7225,13 +7225,6 @@ async fn renew_lease(
         }
         None => Ok(false),
     }
-}
-
-fn epoch() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 fn iso_now() -> String {
