@@ -103,15 +103,24 @@ pub(crate) async fn import(
         database,
         Some((dump.path.clone(), len)),
     )?;
-    let (status, failed, preview) = tokio::task::spawn_blocking(move || {
+    let (status, outcome) = tokio::task::spawn_blocking(move || {
         let result = request.send_import();
         drop(dump);
         result
     })
     .await
     .context("import task")??;
-    if status != 200 || failed {
-        anyhow::bail!("import {url}: HTTP {status}: {}", clip(&preview));
+    if status != 200 || outcome.failed {
+        match outcome.failed_index {
+            Some(index) => anyhow::bail!(
+                "import {url}: HTTP {status}: statement {index} failed ({} bytes)",
+                outcome.bytes
+            ),
+            None => anyhow::bail!(
+                "import {url}: HTTP {status}: import failed ({} bytes)",
+                outcome.bytes
+            ),
+        }
     }
     Ok(())
 }
@@ -193,27 +202,27 @@ struct ImportItem {
     result: Option<serde_json::Value>,
 }
 
-struct PreviewReader<R> {
-    inner: R,
-    preview: Vec<u8>,
+struct ImportOutcome {
+    failed: bool,
+    bytes: u64,
+    failed_index: Option<usize>,
 }
 
-impl<R> PreviewReader<R> {
+struct CountingReader<R> {
+    inner: R,
+    bytes: u64,
+}
+
+impl<R> CountingReader<R> {
     fn new(inner: R) -> Self {
-        Self {
-            inner,
-            preview: Vec::with_capacity(400),
-        }
+        Self { inner, bytes: 0 }
     }
 }
 
-impl<R: Read> Read for PreviewReader<R> {
+impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        if self.preview.len() < 400 {
-            let take = n.min(400 - self.preview.len());
-            self.preview.extend_from_slice(&buf[..take]);
-        }
+        self.bytes = self.bytes.saturating_add(n as u64);
         Ok(n)
     }
 }
@@ -251,12 +260,14 @@ fn peek_byte(reader: &mut impl BufRead) -> std::io::Result<Option<u8>> {
 /// database fails on "The field 'f[*]' already exists". That one is not a
 /// failure. Any other error is. An answer that is not the usual JSON list fails
 /// on any `ERR`.
-fn read_import_response(reader: &mut (impl Read + ?Sized)) -> anyhow::Result<(bool, String)> {
-    let mut buf = BufReader::new(PreviewReader::new(reader));
+fn read_import_response(reader: &mut (impl Read + ?Sized)) -> anyhow::Result<ImportOutcome> {
+    let mut buf = BufReader::new(CountingReader::new(reader));
     skip_ws(&mut buf).context("read import response")?;
+    let mut failed_index = None;
     let failed = if peek_byte(&mut buf).context("read import response")? == Some(b'[') {
         buf.consume(1);
         let mut failed = false;
+        let mut index = 0usize;
         loop {
             skip_ws(&mut buf).context("read import response")?;
             match peek_byte(&mut buf).context("read import response")? {
@@ -274,12 +285,15 @@ fn read_import_response(reader: &mut (impl Read + ?Sized)) -> anyhow::Result<(bo
                         let message = item.result.as_ref().and_then(|r| r.as_str()).unwrap_or("");
                         if !implied_element_field(message) {
                             failed = true;
+                            failed_index = Some(index);
                             break;
                         }
                     }
+                    index += 1;
                 }
                 Err(_) => {
                     failed = true;
+                    failed_index = Some(index);
                     break;
                 }
             }
@@ -313,14 +327,18 @@ fn read_import_response(reader: &mut (impl Read + ?Sized)) -> anyhow::Result<(bo
         }
         failed
     };
-    let preview = lossy(&buf.into_inner().preview);
-    Ok((failed, preview))
+    let bytes = buf.into_inner().bytes;
+    Ok(ImportOutcome {
+        failed,
+        bytes,
+        failed_index,
+    })
 }
 
 #[cfg(test)]
 fn import_failed(text: &str) -> bool {
     read_import_response(&mut text.as_bytes())
-        .map(|(failed, _)| failed)
+        .map(|outcome| outcome.failed)
         .unwrap_or(true)
 }
 
@@ -471,10 +489,10 @@ impl Request {
         Ok((status, body))
     }
 
-    fn send_import(self) -> anyhow::Result<(u16, bool, String)> {
+    fn send_import(self) -> anyhow::Result<(u16, ImportOutcome)> {
         self.exchange_stream(|status, body| {
-            let (failed, preview) = read_import_response(body)?;
-            Ok((status, failed, preview))
+            let outcome = read_import_response(body)?;
+            Ok((status, outcome))
         })
     }
 
@@ -875,6 +893,44 @@ mod tests {
             "{head}"
         );
         assert_eq!(got, sql.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn import_error_does_not_echo_node_response_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"code\":200,\"token\":\"ns-tok\"}")
+                .unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            let resp = concat!(
+                "HTTP/1.0 200 OK\r\n\r\n",
+                r#"[{"result":null,"status":"OK"},{"result":"SENSITIVE_ROW_PAYLOAD_12345","status":"ERR"}]"#,
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let dump = Dump {
+            path: super::dump_path(),
+        };
+        std::fs::write(&dump.path, b"OPTION IMPORT;\n").unwrap();
+        let url = format!("http://{addr}");
+        let err = import(&Config::from_env(), &url, "search", "db1", dump)
+            .await
+            .expect_err("import with ERR item must fail");
+        let _ = server.join();
+        let text = format!("{err:#}");
+        assert!(text.contains("HTTP 200"), "{text}");
+        assert!(
+            !text.contains("SENSITIVE_ROW_PAYLOAD_12345"),
+            "import error must not echo raw node response payload: {text}"
+        );
     }
 
     #[tokio::test]
