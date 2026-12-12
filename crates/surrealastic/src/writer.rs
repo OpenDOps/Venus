@@ -5559,36 +5559,106 @@ impl Mover {
         });
     }
 
-    /// A log longer than `REPL_LOG_ALERT` entries logs one alert (review L2).
-    /// Graph logs are not trimmed before step 14 archives them, and a range
-    /// delete returns disk only when RocksDB compacts, so this is how an
-    /// operator learns the log is growing. It reads memory only.
+    /// A log longer than `REPL_LOG_ALERT` entries or larger than
+    /// `REPL_LOG_ALERT_BYTES` bytes logs one alert (review L2, H14). On a
+    /// commit set, `_layout_commit` is counted alongside `_repl_log`. Graph
+    /// `_repl_log` rows are not trimmed before step 14 archives them, and a
+    /// range delete returns disk only when RocksDB compacts, so this is how an
+    /// operator learns the log is growing.
     async fn alert_log_size(&self, set_id: &str) {
-        let limit = i64::try_from(self.cluster.config().log_alert).unwrap_or(i64::MAX);
-        if limit <= 0 {
+        let entry_limit = i64::try_from(self.cluster.config().log_alert).unwrap_or(i64::MAX);
+        let byte_limit = self.cluster.config().log_alert_bytes;
+        if entry_limit <= 0 && byte_limit == 0 {
             return;
         }
-        let over = {
+        let Some((namespace, commit, mem_entries, copies)) = ({
+            let sets = self.sets.lock().await;
+            sets.get(set_id).map(|set| {
+                let copies: Vec<(String, String, String)> = set
+                    .copies
+                    .iter()
+                    .map(|(node, copy)| (node.clone(), copy.url.clone(), copy.db()))
+                    .collect();
+                (
+                    set.row.namespace.clone(),
+                    set.commit,
+                    (set.head - set.trimmed).max(0),
+                    copies,
+                )
+            })
+        }) else {
+            return;
+        };
+        let (entries, bytes) = match self.measure_log_size(&namespace, commit, &copies).await {
+            Some((db_entries, db_bytes)) => (db_entries, db_bytes),
+            None => (mem_entries, 0),
+        };
+        let alert = log_size_alert(entries, bytes, entry_limit, byte_limit);
+        let fired = {
             let mut sets = self.sets.lock().await;
             let Some(set) = sets.get_mut(set_id) else {
                 return;
             };
-            let entries = set.head - set.trimmed;
-            if entries <= limit {
+            let Some(alert) = alert else {
                 set.log_alerted = false;
                 return;
-            }
+            };
             if set.log_alerted {
                 return;
             }
             set.log_alerted = true;
-            entries
+            alert
         };
         #[cfg(feature = "fault")]
         self.cluster.note_log_alert();
-        eprintln!(
-            "surrealastic: ALERT {set_id}: its log holds {over} entries, past REPL_LOG_ALERT ({limit}); graph logs are kept until step 14 archives them"
-        );
+        match fired {
+            LogAlert::Bytes { bytes, limit } => {
+                eprintln!(
+                    "surrealastic: ALERT {set_id}: its log holds {bytes} bytes ({entries} entries), past REPL_LOG_ALERT_BYTES ({limit}); graph logs are kept until step 14 archives them"
+                );
+            }
+            LogAlert::Entries { entries, limit } => {
+                eprintln!(
+                    "surrealastic: ALERT {set_id}: its log holds {entries} entries ({bytes} bytes), past REPL_LOG_ALERT ({limit}); graph logs are kept until step 14 archives them"
+                );
+            }
+        }
+    }
+
+    /// Measure `_repl_log` (and `_layout_commit` on a commit set) row count and
+    /// serialized byte size in one aggregate on a maintenance connection, with
+    /// its own timeout budget so a large table does not trip `PROBE_DIAL`.
+    async fn measure_log_size(
+        &self,
+        namespace: &str,
+        commit: bool,
+        copies: &[(String, String, String)],
+    ) -> Option<(i64, u64)> {
+        const ALERT_SIZE_TIMEOUT: Duration = Duration::from_secs(30);
+        let sql = if commit {
+            "RETURN { log: (SELECT count() AS n, math::sum(string::len(<string> body)) AS bytes FROM _repl_log GROUP ALL), commit: (SELECT count() AS n, math::sum(string::len(<string> items)) AS bytes FROM _layout_commit GROUP ALL) };"
+        } else {
+            "SELECT count() AS n, math::sum(string::len(<string> body)) AS bytes FROM _repl_log GROUP ALL;"
+        };
+        for (node, url, database) in copies {
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(ALERT_SIZE_TIMEOUT, self.cluster.maint_conn(node, url)).await
+            else {
+                continue;
+            };
+            match tokio::time::timeout(
+                ALERT_SIZE_TIMEOUT,
+                crate::link::query_json(&conn, namespace, database, sql),
+            )
+            .await
+            {
+                Ok(Ok(value)) => return Some(parse_log_size(&value)),
+                Ok(Err(_)) | Err(_) => {
+                    self.cluster.drop_maint_conn(node, &conn).await;
+                }
+            }
+        }
+        None
     }
 
     /// Keep `set_id`'s log from `from` on until the returned pin drops.
@@ -5618,8 +5688,9 @@ impl Mover {
 
     /// Delete `_repl_log` through the lsn every copy has applied, and through
     /// anything past `REPL_LOG_RETAIN` or `REPL_LOG_RETAIN_SECS`. One range
-    /// delete per copy that answers. A graph commit set is left in place
-    /// until `trim_graph` (step 14 archives first).
+    /// delete per copy that answers. On a graph commit set without `trim_graph`,
+    /// `_layout_commit` is still trimmed by its own floor while `_repl_log` is
+    /// left in place until step 14 archives it (review H14 / D9).
     pub async fn retain(&self, set_id: &str) -> anyhow::Result<()> {
         self.alert_log_size(set_id).await;
         let plan = {
@@ -5627,12 +5698,11 @@ impl Mover {
             let Some(set) = sets.get(set_id) else {
                 return Ok(());
             };
-            if set.commit && set.row.pool == "graph" && !self.cluster.config().trim_graph {
-                return Ok(());
-            }
             if set.copies.is_empty() || set.head <= 0 {
                 return Ok(());
             }
+            let trim_log =
+                !(set.commit && set.row.pool == "graph" && !self.cluster.config().trim_graph);
             let floor = set
                 .copies
                 .values()
@@ -5642,6 +5712,7 @@ impl Mover {
             TrimPlan {
                 namespace: set.row.namespace.clone(),
                 commit: set.commit,
+                trim_log,
                 head: set.head,
                 trimmed: set.trimmed,
                 commit_trimmed: set.commit_trimmed,
@@ -5701,7 +5772,7 @@ impl Mover {
         } else {
             0
         };
-        let log_new = decided > 0 && decided > plan.trimmed;
+        let log_new = plan.trim_log && decided > 0 && decided > plan.trimmed;
         let commit_new = commit_through > 0 && commit_through > plan.commit_trimmed;
         if !log_new && !commit_new {
             return Ok(());
@@ -5714,9 +5785,11 @@ impl Mover {
             sql.push_str(&format!(" DELETE _layout_commit:..={commit_through};"));
         }
         if sql.trim().is_empty() {
-            let mut sets = self.sets.lock().await;
-            if let Some(set) = sets.get_mut(set_id) {
-                set.trimmed = set.trimmed.max(decided);
+            if log_new {
+                let mut sets = self.sets.lock().await;
+                if let Some(set) = sets.get_mut(set_id) {
+                    set.trimmed = set.trimmed.max(decided);
+                }
             }
             return Ok(());
         }
@@ -7032,12 +7105,60 @@ fn iso_secs(secs: i64) -> String {
 struct TrimPlan {
     namespace: String,
     commit: bool,
+    trim_log: bool,
     head: i64,
     trimmed: i64,
     commit_trimmed: i64,
     floor: i64,
     /// Node, url, and the database that copy serves.
     copies: Vec<(String, String, String)>,
+}
+
+/// Which log-size limit (if any) a set has passed: entries (`REPL_LOG_ALERT`)
+/// or bytes (`REPL_LOG_ALERT_BYTES`), whichever comes first. `0` disables a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogAlert {
+    Entries { entries: i64, limit: i64 },
+    Bytes { bytes: u64, limit: u64 },
+}
+
+fn log_size_alert(entries: i64, bytes: u64, entry_limit: i64, byte_limit: u64) -> Option<LogAlert> {
+    if byte_limit > 0 && bytes > byte_limit {
+        return Some(LogAlert::Bytes {
+            bytes,
+            limit: byte_limit,
+        });
+    }
+    if entry_limit > 0 && entries > entry_limit {
+        return Some(LogAlert::Entries {
+            entries,
+            limit: entry_limit,
+        });
+    }
+    None
+}
+
+/// Parse the row count and byte sum from `measure_log_size`'s SurrealQL reply:
+/// either `[{"n": ..., "bytes": ...}]` for `_repl_log` alone or
+/// `{"log": [...], "commit": [...]}` for a commit set.
+fn parse_log_size(value: &serde_json::Value) -> (i64, u64) {
+    fn from_group(group: &serde_json::Value) -> (i64, u64) {
+        let Some(row) = group.as_array().and_then(|rows| rows.first()) else {
+            return (0, 0);
+        };
+        let n = row.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
+        let bytes = row
+            .get("bytes")
+            .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|b| b.max(0) as u64)))
+            .unwrap_or(0);
+        (n, bytes)
+    }
+    if let Some(obj) = value.as_object() {
+        let (ln, lb) = obj.get("log").map(from_group).unwrap_or((0, 0));
+        let (cn, cb) = obj.get("commit").map(from_group).unwrap_or((0, 0));
+        return (ln.saturating_add(cn), lb.saturating_add(cb));
+    }
+    from_group(value)
 }
 
 /// The lsn in a `SELECT VALUE id` result. `None` when the range is empty.
@@ -7865,5 +7986,55 @@ mod tests {
         );
         assert_eq!(schema_skipped, 2);
         assert_eq!(schema_truncated, 0);
+    }
+
+    #[test]
+    fn log_size_alert_thresholds() {
+        assert_eq!(log_size_alert(10, 100, 0, 0), None);
+        assert_eq!(log_size_alert(10, 100, 10, 100), None);
+        assert_eq!(
+            log_size_alert(11, 100, 10, 100),
+            Some(LogAlert::Entries {
+                entries: 11,
+                limit: 10,
+            })
+        );
+        assert_eq!(
+            log_size_alert(10, 101, 10, 100),
+            Some(LogAlert::Bytes {
+                bytes: 101,
+                limit: 100,
+            })
+        );
+        assert_eq!(
+            log_size_alert(5, 200, 0, 100),
+            Some(LogAlert::Bytes {
+                bytes: 200,
+                limit: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_log_size_shapes() {
+        assert_eq!(parse_log_size(&serde_json::json!([])), (0, 0));
+        assert_eq!(
+            parse_log_size(&serde_json::json!([{"n": 4, "bytes": 512}])),
+            (4, 512)
+        );
+        assert_eq!(
+            parse_log_size(&serde_json::json!({
+                "log": [{"n": 20, "bytes": 4000}],
+                "commit": [{"n": 1, "bytes": 250}]
+            })),
+            (21, 4250)
+        );
+        assert_eq!(
+            parse_log_size(&serde_json::json!({
+                "log": [{"n": 3, "bytes": null}],
+                "commit": []
+            })),
+            (3, 0)
+        );
     }
 }

@@ -3364,6 +3364,28 @@ async fn the_log_size_alert() {
     drop_set(&cluster, &database).await;
 }
 
+/// review H14: a log past `REPL_LOG_ALERT_BYTES` logs one alert per set even
+/// when its entry count is well below `REPL_LOG_ALERT`.
+#[tokio::test]
+async fn the_log_size_byte_alert() {
+    let _guard = lock();
+    let mut small = config();
+    small.log_alert = 5_000_000;
+    small.log_alert_bytes = 120;
+    let cluster = cluster_with(small).await;
+    let (set_id, database) = commit_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 1).await;
+    writer.retain(&set_id).await.unwrap();
+    assert_eq!(cluster.log_alerts(), 0, "a small log alerted on bytes");
+    write_n(&writer, &set_id, 2, 8).await;
+    writer.retain(&set_id).await.unwrap();
+    writer.retain(&set_id).await.unwrap();
+    assert_eq!(cluster.log_alerts(), 1, "the byte alert was not logged once");
+    drop(writer);
+    drop_set(&cluster, &database).await;
+}
+
 /// review L3 / D15: two copies at the same position whose rows match pass
 /// the row check. A row edited on :28732 outside the log is found: :28732
 /// is `failed` as `divergent` and rebuilt from :28731.

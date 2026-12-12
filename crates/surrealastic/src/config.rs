@@ -21,6 +21,10 @@ pub struct Config {
     /// alert on its retention schedule (review L2). Graph logs are kept whole
     /// until step 14 archives them, so this is how an operator learns. `0`: off.
     pub log_alert: u64,
+    /// `REPL_LOG_ALERT_BYTES`: a set whose `_repl_log` (plus `_layout_commit`
+    /// on a commit set) holds more bytes than this logs an alert on its
+    /// retention schedule (review H14). `0`: off.
+    pub log_alert_bytes: u64,
     /// `REPL_VERIFY_MS`: how often the layout's probe compares rows between a
     /// set's copies (review L3). `0`: never.
     pub verify: Duration,
@@ -82,6 +86,7 @@ impl Config {
             log_retain: Duration::from_secs(env_u64("REPL_LOG_RETAIN_SECS", 24 * 60 * 60)),
             log_retain_entries: env_u64("REPL_LOG_RETAIN", 1_000_000),
             log_alert: env_u64("REPL_LOG_ALERT", 5_000_000),
+            log_alert_bytes: env_u64("REPL_LOG_ALERT_BYTES", 256 * 1024 * 1024),
             verify: Duration::from_millis(env_u64("REPL_VERIFY_MS", 30_000)),
             retain_log: true,
             trim_graph: false,

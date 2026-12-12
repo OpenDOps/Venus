@@ -4661,3 +4661,53 @@ async fn degenerate_map_rows_are_refused() {
 
     finish(&cluster, &scratch).await;
 }
+
+/// review H14 / D9: with `trim_graph = false`, `layout.retain()` trims
+/// `_layout_commit` by its own floor on a graph commit set while keeping
+/// `_repl_log` whole until step 14 archives it.
+#[tokio::test]
+async fn graph_commit_set_trims_queue_without_trimming_log() {
+    let _guard = gate().await;
+    let mut cfg = config();
+    cfg.retain_log = true;
+    cfg.trim_graph = false;
+    let cluster = Cluster::connect(&world().pg, cfg).await.expect("cluster");
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    let keys: Vec<i64> = (1..=20).collect();
+    for &key in &keys {
+        layout
+            .write(Body::new(), vec![row_item(key, "v")])
+            .await
+            .unwrap();
+    }
+    until_rows(&cluster, &scratch, &keys).await;
+    layout.retain().await.unwrap();
+    let queue = queue_rows(&cluster, &scratch).await;
+    for lsn in 1..=19_i64 {
+        assert!(
+            !queue.contains(&format!("_layout_commit:{lsn}")),
+            "retention left _layout_commit:{lsn} on graph copy: {queue}"
+        );
+    }
+    let log = q(
+        &cluster,
+        "g8000",
+        &scratch.commit_db,
+        "SELECT VALUE id FROM _repl_log;",
+    )
+    .await;
+    for lsn in 1..=20_i64 {
+        assert!(
+            log.contains(&format!("_repl_log:{lsn}")),
+            "retention trimmed _repl_log:{lsn} with trim_graph = false: {log}"
+        );
+    }
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
