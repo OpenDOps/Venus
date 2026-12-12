@@ -46,7 +46,15 @@ pub async fn set_graph_copies(database_url: &str, ws: &str, copies: i32) -> anyh
     graph_copies_pool(&pool, ws, copies).await
 }
 
+fn validate_graph_copies(ws: &str, copies: i32) -> anyhow::Result<()> {
+    if copies < 1 {
+        anyhow::bail!("invalid graph copies {copies} for workspace {ws} (must be >= 1)");
+    }
+    Ok(())
+}
+
 async fn graph_copies_pool(pool: &PgPool, ws: &str, copies: i32) -> anyhow::Result<()> {
+    validate_graph_copies(ws, copies)?;
     if copies > 1 {
         seed(pool, GRAPH_NODES).await?;
     }
@@ -464,4 +472,20 @@ async fn insert_copy(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Resu
     .await
     .context("seed repl_copy")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{graph_ack, validate_graph_copies};
+
+    #[test]
+    fn graph_copies_rejects_zero_and_negative() {
+        assert!(validate_graph_copies("ws1", 1).is_ok());
+        assert!(validate_graph_copies("ws1", 3).is_ok());
+        let err = validate_graph_copies("ws1", 0).unwrap_err().to_string();
+        assert!(err.contains("ws1") && err.contains("0"), "{err}");
+        assert!(validate_graph_copies("ws1", -1).is_err());
+        assert_eq!(graph_ack(1), 1);
+        assert_eq!(graph_ack(3), 2);
+    }
 }
