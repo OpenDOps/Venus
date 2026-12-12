@@ -1259,7 +1259,10 @@ impl Inner {
     /// in a zone the wanted nodes do not use. A wanted node without a copy gets
     /// a `joining` one, filled by catch-up from an in-sync copy (snapshot when
     /// the log is trimmed). A copy that is not wanted is removed only when
-    /// every wanted node that is not a replaced home holds an `in_sync` copy.
+    /// every wanted node that is not a replaced home holds an `in_sync` copy;
+    /// for a `draining` node (or any unwanted `in_sync` copy) that also
+    /// requires at least `set.copies` non-replaced wanted copies `in_sync`
+    /// (use `remove_node` to force a node out below `set.copies`).
     async fn place_set(
         &self,
         set_id: &str,
@@ -1381,9 +1384,31 @@ impl Inner {
                 .remove(set_id);
             return Ok(());
         }
+        let target_copies = set.copies.max(0) as usize;
+        let wanted_in_sync = wanted
+            .iter()
+            .filter(|node| !replaced(node))
+            .filter(|node| {
+                copies
+                    .iter()
+                    .any(|copy| &copy.node_id == *node && copy.state == "in_sync")
+            })
+            .count();
         let mut any_unwanted = false;
         for copy in &copies {
             if wanted.contains(&copy.node_id) {
+                continue;
+            }
+            let node_state = row(&copy.node_id).map(|node| node.state.as_str());
+            if node_state != Some("removed")
+                && (node_state == Some("draining") || copy.state == "in_sync")
+                && wanted_in_sync < target_copies
+            {
+                eprintln!(
+                    "surrealastic: placement {set_id}: keeping copy on {} ({}): only {wanted_in_sync} of {target_copies} wanted copies in_sync (too few zones to preserve copies; use remove_node to force)",
+                    copy.node_id,
+                    node_state.unwrap_or("unknown"),
+                );
                 continue;
             }
             any_unwanted = true;
