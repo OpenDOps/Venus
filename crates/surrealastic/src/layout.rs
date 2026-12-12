@@ -2576,7 +2576,27 @@ fn push_manifest(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
     ))
 }
 
+/// Validate a single `Item.rids` entry: must be a valid record id (`Body`'s
+/// parser) and must not name a table starting with `_` (review M4).
+fn check_rid(rid: &str) -> anyhow::Result<()> {
+    Body::new()
+        .try_delete(rid)
+        .with_context(|| format!("invalid rid {rid:?}"))?;
+    if rid.starts_with('_') {
+        anyhow::bail!("rid table must not start with `_`, got {rid:?}");
+    }
+    Ok(())
+}
+
+fn check_rids(rids: &[String]) -> anyhow::Result<()> {
+    for rid in rids {
+        check_rid(rid)?;
+    }
+    Ok(())
+}
+
 fn push_item(body: Body, item: &Item) -> anyhow::Result<Body> {
+    check_rids(&item.rids)?;
     if item.delete {
         return body.statement(&format!("DELETE _layout_item:{};", item.key));
     }
@@ -2613,6 +2633,7 @@ fn commit_chunks(
     let item_cap = max_item_bytes(max_bytes);
     let mut seen_keys: HashMap<i64, Option<&str>> = HashMap::with_capacity(items.len());
     for item in items {
+        check_rids(&item.rids)?;
         if item.delete {
             seen_keys.insert(item.key, None);
         } else {
@@ -2842,6 +2863,7 @@ fn replay_body(fence: i64, commit: i64, body: Body) -> anyhow::Result<Body> {
 fn shard_body(items: &[Item], commit: i64, fence: i64, cursor: bool) -> anyhow::Result<Body> {
     let mut body = Body::new();
     for item in items {
+        check_rids(&item.rids)?;
         let key = item.key;
         let rids = body.bind_value(json!(item.rids));
         body = body.statement(&format!(
@@ -3180,7 +3202,7 @@ fn item_from(row: &Value) -> anyhow::Result<Item> {
         .with_context(|| format!("logged body of item {key} does not parse"))?;
     crate::body::reject_reserved_tables(&body.sql())
         .with_context(|| format!("logged body of item {key}"))?;
-    let rids = row
+    let rids: Vec<String> = row
         .get("rids")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -3189,6 +3211,7 @@ fn item_from(row: &Value) -> anyhow::Result<Item> {
                 .collect()
         })
         .unwrap_or_default();
+    check_rids(&rids).with_context(|| format!("logged rids of item {key}"))?;
     Ok(Item {
         key,
         item: row
@@ -3271,7 +3294,7 @@ impl ItemPages {
                 .with_context(|| format!("logged body of _layout_item:{key} does not parse"))?;
             crate::body::reject_reserved_tables(&body.sql())
                 .with_context(|| format!("logged body of _layout_item:{key}"))?;
-            let rids = row
+            let rids: Vec<String> = row
                 .get("rids")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -3280,6 +3303,7 @@ impl ItemPages {
                         .collect()
                 })
                 .unwrap_or_default();
+            check_rids(&rids).with_context(|| format!("logged rids of _layout_item:{key}"))?;
             page.push(StoredItem {
                 key,
                 item: row
@@ -4056,6 +4080,73 @@ mod tests {
         assert!(super::items_from(Some(&serde_json::json!([])))
             .unwrap()
             .is_empty());
+    }
+
+    /// review M4: `rids` entries must be valid record ids and must not name a
+    /// table starting with `_`, on both the write path and the read-back path.
+    #[test]
+    fn rids_must_be_valid_non_underscore_record_ids() {
+        let bad = [
+            "",
+            "not_a_rid",
+            "page:",
+            ":123",
+            "page:1 2",
+            "page:1; DELETE _repl:state",
+            "_repl_log:2",
+            "_repl:state",
+            "_layout:cursor",
+            "_layout_rids:k",
+            "_custom:1",
+        ];
+        for rid in bad {
+            for delete in [false, true] {
+                let mut item = sample_item(1);
+                item.rids = vec![rid.to_string()];
+                item.delete = delete;
+                assert!(
+                    super::push_item(super::Body::new(), &item).is_err(),
+                    "push_item accepted bad rid {rid:?} (delete={delete})"
+                );
+                assert!(
+                    super::commit_chunks(super::Body::new(), &[item.clone()], 10, 64 * 1024)
+                        .is_err(),
+                    "commit_chunks accepted bad rid {rid:?} (delete={delete})"
+                );
+                assert!(
+                    super::shard_body(&[item], 1, 1, false).is_err(),
+                    "shard_body accepted bad rid {rid:?} (delete={delete})"
+                );
+            }
+            let row = serde_json::json!({
+                "key": 1,
+                "item": "a",
+                "tag": "job",
+                "rids": [rid],
+                "body": {"statements": ["UPSERT row:1;"], "params": {}}
+            });
+            assert!(
+                super::item_from(&row).is_err(),
+                "item_from accepted bad rid {rid:?}"
+            );
+        }
+
+        let good = ["page:doc1", "block:123", "heading:['doc1', 'h-2']"];
+        let mut item = sample_item(2);
+        item.rids = good.iter().map(|s| (*s).to_string()).collect();
+        super::push_item(super::Body::new(), &item).expect("push_item accepts valid rids");
+        super::commit_chunks(super::Body::new(), &[item.clone()], 10, 64 * 1024)
+            .expect("commit_chunks accepts valid rids");
+        super::shard_body(&[item], 1, 1, false).expect("shard_body accepts valid rids");
+        let row = serde_json::json!({
+            "key": 2,
+            "item": "b",
+            "tag": "job",
+            "rids": good,
+            "body": {"statements": ["UPSERT row:2;"], "params": {}}
+        });
+        let parsed = super::item_from(&row).expect("item_from accepts valid rids");
+        assert_eq!(parsed.rids, good);
     }
 
     fn sample_item(n: i64) -> super::Item {
