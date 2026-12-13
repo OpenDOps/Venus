@@ -536,6 +536,10 @@ struct SetRt {
     /// A rederive of the head reached no copy, so the head may name an lsn no
     /// copy holds (review M4). The next write, `gap`, or catch-up runs it again.
     rederive: bool,
+    /// `ack > 1` set whose majority did not answer within `config.down` during
+    /// claim (D11, H9). No head is chosen yet; writes gate on completing the
+    /// majority read and fence before issuing an lsn.
+    quorum_pending: bool,
 }
 
 enum Job {
@@ -753,6 +757,8 @@ pub struct Writer {
     /// waiters are not polling every 20 ms.
     #[cfg(feature = "fault")]
     gate_waits: Arc<AtomicU64>,
+    /// Serialises `resolve_quorum` between background resolution and `write`.
+    quorum_lock: Mutex<()>,
 }
 
 pub(crate) fn transport(err: &anyhow::Error) -> bool {
@@ -951,6 +957,7 @@ impl Writer {
             swept: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "fault")]
             gate_waits: Arc::new(AtomicU64::new(0)),
+            quorum_lock: Mutex::new(()),
         };
         writer.load_set(set).await?;
         Ok(writer)
@@ -975,13 +982,71 @@ impl Writer {
     async fn load_set(&self, set: SetRow) -> anyhow::Result<()> {
         let set_id = set.set_id.clone();
         let copies = store::load_copies(self.cluster.pool(), &set_id).await?;
-        let (read, gone) = if copies.is_empty() {
-            (Vec::new(), HashSet::new())
+        let (read, gone, quorum_pending) = if copies.is_empty() {
+            (Vec::new(), HashSet::new(), false)
         } else {
-            self.fence_read_set(&set, &copies).await?
+            self.fence_read_set(&set, &copies, true).await?
         };
         let shard = crate::layout::is_shard_set(self.cluster.pool(), &set_id).await?;
         let commit = crate::layout::is_commit_set(self.cluster.pool(), &set_id).await?;
+        if quorum_pending {
+            let mut copy_rt = HashMap::new();
+            for copy in &copies {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let inflight = Arc::new(AtomicU32::new(0));
+                let peak = Arc::new(AtomicU32::new(0));
+                let database = Arc::new(std::sync::Mutex::new(copy.database.clone()));
+                spawn_lane(
+                    self.cluster.clone(),
+                    set.namespace.clone(),
+                    Arc::clone(&database),
+                    copy.node_id.clone(),
+                    copy.url.clone(),
+                    copy_slot(&set_id, &copy.node_id),
+                    rx,
+                    Arc::clone(&self.sends),
+                    inflight,
+                    Arc::clone(&peak),
+                    Arc::clone(&self.mover.applied),
+                );
+                copy_rt.insert(
+                    copy.node_id.clone(),
+                    CopyRt {
+                        url: copy.url.clone(),
+                        database,
+                        applied: copy.applied_lsn,
+                        state: copy.state.clone(),
+                        catching: false,
+                        behind_since: None,
+                        tx,
+                        peak,
+                        common: None,
+                    },
+                );
+            }
+            self.sets.lock().await.insert(
+                set_id,
+                SetRt {
+                    row: set,
+                    head: 0,
+                    head_fence: 0,
+                    trimmed: 0,
+                    commit_trimmed: 0,
+                    log_alerted: false,
+                    occupied: BTreeMap::new(),
+                    unsettled: BTreeSet::new(),
+                    copies: copy_rt,
+                    unseen: HashSet::new(),
+                    unseen_since: Instant::now(),
+                    schema: Vec::new(),
+                    shard,
+                    commit,
+                    rederive: false,
+                    quorum_pending: true,
+                },
+            );
+            return Ok(());
+        }
         // The reference is chosen among the set's members (D15, review C2).
         let members = copies.iter().filter(|copy| quorum_member(copy)).count();
         let (reference, extras) = self
@@ -1079,6 +1144,7 @@ impl Writer {
                 shard,
                 commit,
                 rederive: false,
+                quorum_pending: false,
             },
         );
         // A copy at the chosen head is a live target again, even if the
@@ -2248,7 +2314,8 @@ impl Writer {
         &self,
         set: &SetRow,
         copies: &[store::CopyRow],
-    ) -> anyhow::Result<(Vec<Seen>, HashSet<String>)> {
+        allow_pending: bool,
+    ) -> anyhow::Result<(Vec<Seen>, HashSet<String>, bool)> {
         // `ack` > 1: the read must overlap every acked entry, so it needs
         // `copies − ack + 1` answers out of the set's configured copies, not out
         // of the copies on live nodes. With fewer live nodes than that, the
@@ -2285,7 +2352,7 @@ impl Writer {
                 .collect();
         }
         if live.is_empty() {
-            return Ok((Vec::new(), HashSet::new()));
+            return Ok((Vec::new(), HashSet::new(), false));
         }
         let mut misses: HashMap<String, u32> = HashMap::new();
         let mut moved_since: HashMap<String, Instant> = HashMap::new();
@@ -2325,7 +2392,7 @@ impl Writer {
             // wiped copies, the survivor on a `down` node): the claim waits,
             // it does not return the empties as the read set.
             if pending.is_empty() && (set.ack <= 1 || enough) {
-                return Ok((confirmed_in_order(&live, &confirmed), gone));
+                return Ok((confirmed_in_order(&live, &confirmed), gone, false));
             }
             let mut to_fence = Vec::new();
             for answer in self.read_copies(set, &pending).await {
@@ -2425,18 +2492,126 @@ impl Writer {
             // `ack` 1 needs every live copy, less the unreachable ones.
             let need = live.len().saturating_sub(unreachable);
             if !moved && !retry && (enough || (set.ack <= 1 && confirmed.len() >= need)) {
-                return Ok((confirmed_in_order(&live, &confirmed), gone));
+                return Ok((confirmed_in_order(&live, &confirmed), gone, false));
             }
-            // Nobody answered for `down`: the set's nodes are down. Open
-            // anyway, with every copy unseen, so each write waits on its own
-            // set instead of the claim waiting for all of them (review M3).
+            // Nobody answered for `down`: the set's nodes are down (or only
+            // empty members answered, leaving a silent survivor). Open anyway,
+            // with every copy unseen, so each write waits on its own set
+            // instead of the claim waiting for all of them (review M3, D8).
             if !any_answer && !retry && started.elapsed() >= down {
-                return Ok((Vec::new(), gone));
+                return Ok((Vec::new(), gone, false));
+            }
+            // `ack > 1` and a majority did not answer within `down` while at
+            // least one populated copy answered: finish the claim with
+            // `quorum_pending` so `Layout::open` does not block reads, probes,
+            // or other workspaces; writes gate on completing the majority read
+            // and fence before issuing an lsn (D11, H9).
+            if allow_pending && set.ack > 1 && !enough && !retry && started.elapsed() >= down {
+                return Ok((Vec::new(), gone, true));
             }
             if !moved {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+
+    pub(crate) async fn is_quorum_pending(&self, set_id: &str) -> bool {
+        self.sets
+            .lock()
+            .await
+            .get(set_id)
+            .is_some_and(|set| set.quorum_pending)
+    }
+
+    /// Complete the majority read, fence, reference election, and initial catch-up
+    /// for a set that opened with `quorum_pending` (D11, H9). Blocks until a
+    /// majority answers or the writer is stopped.
+    pub(crate) async fn resolve_quorum(&self, set_id: &str) -> anyhow::Result<()> {
+        let _guard = self.quorum_lock.lock().await;
+        let (set, shard) = {
+            let sets = self.sets.lock().await;
+            let Some(rt) = sets.get(set_id) else {
+                anyhow::bail!("set is not on this writer");
+            };
+            if !rt.quorum_pending {
+                return Ok(());
+            }
+            (rt.row.clone(), rt.shard)
+        };
+        let copies = store::load_copies(self.cluster.pool(), set_id).await?;
+        let (read, _gone, _) = self.fence_read_set(&set, &copies, false).await?;
+        let members = copies.iter().filter(|copy| quorum_member(copy)).count();
+        let (reference, extras) = self
+            .elect_reference(&set, members.max(1), &read, shard)
+            .await;
+        let (head, head_fence) = reference
+            .map(|row| (row.applied, row.applied_fence))
+            .unwrap_or((0, 0));
+        {
+            let mut sets = self.sets.lock().await;
+            let Some(rt) = sets.get_mut(set_id) else {
+                anyhow::bail!("set is not on this writer");
+            };
+            if !rt.quorum_pending {
+                return Ok(());
+            }
+            rt.head = head;
+            rt.head_fence = head_fence;
+            for row in &read {
+                if let Some(copy) = rt.copies.get_mut(&row.node) {
+                    copy.applied = row.applied;
+                }
+            }
+        }
+        self.promote_at_head(set_id, &read, head, head_fence).await;
+        self.quarantine_divergent_tips(set_id, &read, head, head_fence)
+            .await;
+        for (node, common) in &extras {
+            self.fail_copy_at(set_id, node, Some(*common)).await;
+        }
+        if !shard {
+            let jobs = extras
+                .iter()
+                .map(|(node, _)| (node.clone(), Inherited::Rebuild))
+                .collect();
+            self.queue_repairs(set_id, false, jobs);
+        }
+        let ack = usize::try_from(set.ack.max(1)).unwrap_or(1);
+        let mut at_head = 0_usize;
+        for row in &read {
+            let state = self.copy_state(set_id, &row.node).await.unwrap_or_default();
+            if row.applied == head
+                && row.applied_fence == head_fence
+                && !refused_or_failed(&row.pg_state)
+                && !refused_or_failed(&state)
+            {
+                at_head += 1;
+            }
+        }
+        for row in &read {
+            if row.applied >= head || refused_or_failed(&row.pg_state) {
+                continue;
+            }
+            let state = self.copy_state(set_id, &row.node).await.unwrap_or_default();
+            if refused_or_failed(&state) {
+                continue;
+            }
+            if !shard && at_head >= ack {
+                let from =
+                    reference.map(|seen| (seen.node.clone(), seen.url.clone(), seen.applied));
+                self.mover.fill_in_background(set_id, &row.node, from);
+                continue;
+            }
+            let from = reference.map(|seen| (seen.node.clone(), seen.url.clone(), seen.applied));
+            if self.catch_up_copy(set_id, &row.node, from).await.is_ok() {
+                at_head += 1;
+            }
+        }
+        if let Some(rt) = self.sets.lock().await.get_mut(set_id) {
+            rt.quorum_pending = false;
+        }
+        self.mover.gate.notify_waiters();
+        Ok(())
     }
 
     /// One parallel pass of `_repl:state` reads.
@@ -3402,6 +3577,11 @@ impl Writer {
             if self.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
             }
+            // `ack > 1` set that opened without a majority waits here before
+            // issuing an lsn (D11, H9).
+            if self.is_quorum_pending(set_id).await {
+                self.resolve_quorum(set_id).await?;
+            }
             // A shard copy that missed the claim answers here, or the write
             // stays queued. The lsn is not issued while it is still unseen (H5).
             if self.has_unseen(set_id).await {
@@ -3412,6 +3592,10 @@ impl Writer {
             let wait = self.mover.gate.notified();
             let mut sets = self.sets.lock().await;
             let set = sets.get_mut(set_id).context("set is not on this writer")?;
+            if set.quorum_pending {
+                drop(sets);
+                continue;
+            }
             if !set.unseen.is_empty() {
                 drop(sets);
                 anyhow::bail!("unseen copy");
@@ -3714,12 +3898,14 @@ impl Writer {
             let mut sets = self.sets.lock().await;
             if let Some(set) = sets.get_mut(set_id) {
                 set.occupied.insert(entry.lsn, digest);
-                // Copies out of the live stream that may still take the entry.
+                // Copies out of the live stream that may still take the entry
+                // (including an `in_sync` copy skipped because `down` was stale,
+                // e.g. right after `resolve_quorum` promoted a returning copy).
                 for (node, copy) in &set.copies {
                     let known = committed.contains(node)
                         || resend.contains(node)
                         || refusing.iter().any(|(n, _)| n == node);
-                    if !known && copy.state == "lagging" {
+                    if !known && (copy.state == "lagging" || copy.state == "in_sync") {
                         resend.push(node.clone());
                     }
                 }
@@ -5478,6 +5664,9 @@ impl Mover {
         let (to, write_lagging, pin_from) = {
             let mut sets = self.sets.lock().await;
             let set = sets.get_mut(set_id).context("set is not on this writer")?;
+            if set.quorum_pending && from.is_none() {
+                anyhow::bail!("quorum pending");
+            }
             if set.unseen.contains(node) {
                 anyhow::bail!("unseen copy");
             }
@@ -7879,6 +8068,7 @@ mod tests {
             shard: false,
             commit: false,
             rederive: false,
+            quorum_pending: false,
         }
     }
 
