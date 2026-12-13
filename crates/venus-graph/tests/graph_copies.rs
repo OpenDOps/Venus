@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use surrealastic::{Cluster, Config, Fault, Health, Layout, Monitor, Router, SnapshotStage};
 use venus_graph::{
     commit_set_id, db_id, ensure_wiki, graph_database, lease_name, migrate_allocation,
-    open_writer_with, project, set_graph_copies, set_node_url, Doc, GraphOwner,
+    open_writer_with, project, search, serve, set_graph_copies, set_node_url, Doc, GraphOwner,
 };
 
 const MENTION: &str = "11111111-1111-4111-8111-111111111111";
@@ -66,7 +66,7 @@ async fn graph_copies_live() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn divergent_reply_does_not_block_write() {
     let _guard = TEST_LOCK.lock().await;
-    let env = build_env_with("h19").await;
+    let env = build_env_with("h19", true).await;
     let set = commit_set_id(&env.ws);
     let head = position(&env, G0).await.0;
 
@@ -154,11 +154,162 @@ async fn divergent_reply_does_not_block_write() {
     .await;
 }
 
-async fn build_env() -> Env {
-    build_env_with("").await
+/// H9 (D10): `serve(a)` then `serve(b)` for one workspace; drop A and expire
+/// the lease; within 15 s `repl_lease.holder` is B and `project` on B's layout
+/// commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn serve_reclaims_writer_lease() {
+    let _guard = TEST_LOCK.lock().await;
+    let world = world();
+    wait_sql(&world.pg).await;
+    migrate_allocation(&world.pg).await.expect("migrate");
+    set_node_url(&world.pg, "0", "http://127.0.0.1:28730")
+        .await
+        .expect("graph url");
+    let ws = format!("h9reclaim{}", std::process::id());
+    let list = vec![ws.clone()];
+    let a = serve(&world.pg, &list, "h9-holder-a", config())
+        .await
+        .expect("serve a");
+    assert!(a.layouts[0].is_some(), "H9: A holds the writer lease");
+
+    let mut b = serve(&world.pg, &list, "h9-holder-b", config())
+        .await
+        .expect("serve b");
+    assert!(b.layouts[0].is_none(), "H9: B starts as standby");
+
+    drop(a);
+    let cluster = Cluster::connect(&world.pg, config())
+        .await
+        .expect("cluster");
+    cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+
+    let pool = sqlx::PgPool::connect(&world.pg).await.expect("pool");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        b.reconcile_layouts().await;
+        if b.layouts[0].is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "H9: B did not reclaim writer lease within 15 s"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let holder: String = sqlx::query_scalar("SELECT holder FROM repl_lease WHERE name = $1")
+        .bind(lease_name(&ws))
+        .fetch_one(&pool)
+        .await
+        .expect("lease row");
+    assert_eq!(holder, "h9-holder-b", "H9: repl_lease.holder must be B");
+
+    let docs = docs_for("h9-reclaimed-write", &["h9doc1".to_string()]);
+    let lsn = project(b.layouts[0].as_ref().unwrap(), "job-h9-reclaim", &docs)
+        .await
+        .expect("H9: project on B's layout commits");
+    assert!(lsn >= 1, "H9: committed lsn >= 1");
 }
 
-async fn build_env_with(tag: &str) -> Env {
+/// H9 (D11): with only one of three graph copies reachable, `serve` returns
+/// and `search` answers within one lease while the graph quorum is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn serve_returns_and_search_answers_without_graph_quorum() {
+    let _guard = TEST_LOCK.lock().await;
+    // Earlier tests in the same binary (`graph_copies_live`) intentionally leave
+    // failed copies on their own workspaces, so check this workspace's 3 copies
+    // rather than whole-pool health.
+    let env = build_env_with("h9q", false).await;
+    let lsn = write(&env, "h9quorumword").await;
+    wait_for(
+        "H9: search sees seed before outage",
+        Duration::from_secs(30),
+        || async {
+            search(
+                &env.router,
+                None,
+                &env.ws,
+                "h9quorumword",
+                10,
+                0,
+                None,
+                Some(lsn),
+                None,
+            )
+            .await
+            .map(|out| !out.hits.is_empty())
+            .unwrap_or(false)
+        },
+    )
+    .await;
+
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    let stopped = stop(&[G4.2, G5.2]);
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("expire lease");
+
+    let cfg = config();
+    let lease_budget = cfg.lease;
+    let started = Instant::now();
+    let served = tokio::time::timeout(
+        lease_budget,
+        serve(
+            &world().pg,
+            std::slice::from_ref(&env.ws),
+            "h9-quorum-holder",
+            cfg,
+        ),
+    )
+    .await
+    .expect("H9: serve must return within one lease when graph quorum is out")
+    .expect("H9: serve ok");
+    assert!(
+        served.layouts[0].is_some(),
+        "H9: serve must open the workspace layout with quorum_pending"
+    );
+
+    let out = tokio::time::timeout(
+        lease_budget
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(2)),
+        search(
+            &served.router,
+            None,
+            &env.ws,
+            "h9quorumword",
+            10,
+            0,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("H9: search timed out while graph quorum is out")
+    .expect("H9: search ok");
+    assert!(
+        !out.hits.is_empty(),
+        "H9: search must answer from surviving copies while graph quorum is out"
+    );
+
+    drop(served);
+    drop(stopped);
+    wait_port(G4.1);
+    wait_port(G5.1);
+}
+
+async fn build_env() -> Env {
+    build_env_with("", true).await
+}
+
+async fn build_env_with(tag: &str, check_pool_health: bool) -> Env {
     let world = world();
     let ws = format!("gcp{}{tag}", std::process::id());
     wait_sql(&world.pg).await;
@@ -200,7 +351,9 @@ async fn build_env_with(tag: &str) -> Env {
         graph_states(&env).await == vec!["in_sync"; 3]
     })
     .await;
-    wait_health(&env, "graph", Health::Green, Duration::from_secs(10)).await;
+    if check_pool_health {
+        wait_health(&env, "graph", Health::Green, Duration::from_secs(10)).await;
+    }
     write(&env, "joined").await;
     env
 }
@@ -542,8 +695,9 @@ async fn divergent(env: &Env) {
 }
 
 /// Quorum wait: :28734 is ahead of :28730 (an entry acked on :28734 and
-/// :28735). With only :28730 reachable, a new writer's takeover waits. When
-/// :28734 returns, the takeover picks it, the higher of the two.
+/// :28735). With only :28730 reachable, a new writer's takeover returns with
+/// `quorum_pending` so reads continue, while the first write waits. When
+/// :28734 returns, the write completes using :28734's head, the higher of the two.
 async fn quorum_wait(env: &Env) {
     let set = commit_set_id(&env.ws);
     env.cluster.set_fault(&set, G0.0, Some(Fault::DropConnection));
@@ -557,33 +711,66 @@ async fn quorum_wait(env: &Env) {
         .expire_lease(&lease_name(&env.ws))
         .await
         .expect("expire lease");
-    let claim = tokio::spawn({
-        let cluster = env.cluster.clone();
-        let ws = env.ws.clone();
-        let owner = Arc::new(GraphOwner::with_rerun(env.rerun_tx.clone()));
-        async move { open_writer_with(&cluster, &ws, "graph-writer-quorum", owner).await }
-    });
+    let owner = Arc::new(GraphOwner::with_rerun(env.rerun_tx.clone()));
+    let layout = tokio::time::timeout(
+        Duration::from_secs(15),
+        open_writer_with(&env.cluster, &env.ws, "graph-writer-quorum", owner),
+    )
+    .await
+    .expect("Quorum wait: open_writer_with must return with quorum_pending (D11)")
+    .expect("Quorum wait: open")
+    .expect("Quorum wait: lease");
+    *env.layout.lock().await = Some(layout);
+
+    // Reads continue while the graph quorum is out.
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        search(&env.router, None, &env.ws, SHARED, 10, 0, None, None, None),
+    )
+    .await
+    .expect("Quorum wait: read timed out")
+    .expect("Quorum wait: read ok");
+    assert!(
+        !read.hits.is_empty(),
+        "Quorum wait: reads must succeed without graph quorum"
+    );
+
+    // The first write waits until a majority of graph copies answers.
+    let job = format!(
+        "job-quorum-{}",
+        env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let docs = docs_for("after-quorum", &next_ids(env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let pending_write = {
+        let layout = env.layout.lock().await;
+        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        tokio::spawn(async move { project(layout, &job, &docs).await })
+    };
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(!claim.is_finished(), "Quorum wait: the takeover chose a reference from one copy");
+    assert!(
+        !pending_write.is_finished(),
+        "Quorum wait: the first write chose a reference from one copy"
+    );
+
     let mut stopped = stopped;
     let g4 = stopped.0.remove(0);
     let _ = docker(&["start", &g4]);
     wait_port(G4.1);
-    let layout = tokio::time::timeout(Duration::from_secs(60), claim)
+    let next = tokio::time::timeout(Duration::from_secs(60), pending_write)
         .await
-        .expect("Quorum wait: the takeover never returned")
+        .expect("Quorum wait: the pending write never returned")
         .unwrap()
-        .expect("Quorum wait: open")
-        .expect("Quorum wait: lease");
-    wait_for("Quorum wait: :28730 filled from :28734", Duration::from_secs(30), || async {
-        position(env, G0).await.0 >= lsn
-    })
+        .expect("Quorum wait: write ok");
+    assert_eq!(next, lsn + 1, "Quorum wait: the head is not :28734's");
+    wait_for(
+        "Quorum wait: :28730 filled from :28734",
+        Duration::from_secs(30),
+        || async { position(env, G0).await.0 >= next },
+    )
     .await;
-    *env.layout.lock().await = Some(layout);
     drop(stopped);
     wait_port(G5.1);
-    let next = write(env, "after-quorum").await;
-    assert_eq!(next, lsn + 1, "Quorum wait: the head is not :28734's");
     wait_for("Quorum wait: all in_sync", Duration::from_secs(60), || async {
         graph_states(env).await == vec!["in_sync"; 3]
     })

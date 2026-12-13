@@ -233,6 +233,7 @@ impl Served {
     /// workspaces, at most once per `renew` interval per workspace (D10, C3).
     pub async fn reconcile_layouts(&mut self) {
         let backoff = self.cluster.config().renew;
+        let mut opening = tokio::task::JoinSet::new();
         for (i, slot) in self.layouts.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(Layout::is_stopped) {
                 *slot = None;
@@ -245,12 +246,21 @@ impl Served {
                 continue;
             }
             self.last_attempt[i] = Some(std::time::Instant::now());
-            let ws = &self.workspaces[i];
+            let cluster = self.cluster.clone();
+            let ws = self.workspaces[i].clone();
+            let holder = self.holder.clone();
             let owner = Arc::new(GraphOwner::with_jobs(self.jobs.clone()));
-            match open_writer_with(&self.cluster, ws, &self.holder, owner).await {
-                Ok(Some(layout)) => *slot = Some(layout),
-                Ok(None) => {}
-                Err(err) => eprintln!("venus-graph serve: reclaim {ws}: {err:#}"),
+            opening.spawn(async move {
+                let res = open_writer_with(&cluster, &ws, &holder, owner).await;
+                (i, ws, res)
+            });
+        }
+        while let Some(joined) = opening.join_next().await {
+            match joined {
+                Ok((i, _ws, Ok(Some(layout)))) => self.layouts[i] = Some(layout),
+                Ok((_, _ws, Ok(None))) => {}
+                Ok((_, ws, Err(err))) => eprintln!("venus-graph serve: reclaim {ws}: {err:#}"),
+                Err(err) => eprintln!("venus-graph serve: reclaim task: {err:#}"),
             }
         }
     }
@@ -285,22 +295,36 @@ pub async fn serve(
         .context("graph_jobs postgres")?;
     // The table the claim loop reads, once here: not on every claim (review M6).
     crate::jobs::ensure_graph_jobs(&jobs).await?;
-    let mut held = Vec::new();
-    let mut last_attempt = Vec::with_capacity(workspaces.len());
-    for ws in workspaces {
-        let owner = Arc::new(GraphOwner::with_jobs(jobs.clone()));
-        let layout = open_writer_with(&cluster, ws, holder, owner).await?;
-        last_attempt.push(if layout.is_none() {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        });
-        held.push(layout);
-    }
+    // Start the monitor and router before opening workspaces so reads and
+    // health probes are live even if one workspace is waiting on quorum (D11, H9).
     let monitor = Monitor::start(cluster.clone(), holder)
         .await
         .context("monitor")?;
-    let router = Router::start(cluster.clone()).await.context("search router")?;
+    let router = Router::start(cluster.clone())
+        .await
+        .context("search router")?;
+    let mut opening = tokio::task::JoinSet::new();
+    for (i, ws) in workspaces.iter().enumerate() {
+        let cluster = cluster.clone();
+        let ws = ws.clone();
+        let holder = holder.to_string();
+        let owner = Arc::new(GraphOwner::with_jobs(jobs.clone()));
+        opening.spawn(async move {
+            let layout = open_writer_with(&cluster, &ws, &holder, owner).await?;
+            Ok::<_, anyhow::Error>((i, layout))
+        });
+    }
+    let mut held: Vec<Option<Layout>> = std::iter::repeat_with(|| None)
+        .take(workspaces.len())
+        .collect();
+    let mut last_attempt: Vec<Option<std::time::Instant>> = vec![None; workspaces.len()];
+    while let Some(joined) = opening.join_next().await {
+        let (i, layout) = joined.context("open workspace task")??;
+        if layout.is_none() {
+            last_attempt[i] = Some(std::time::Instant::now());
+        }
+        held[i] = layout;
+    }
     Ok(Served {
         layouts: held,
         router,

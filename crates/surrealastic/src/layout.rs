@@ -548,11 +548,15 @@ impl Layout {
             let stop = Arc::clone(&stop);
             tokio::spawn(async move { watch_nodes(inner, stop).await })
         };
-        Ok(Self {
-            inner,
-            stop,
-            tasks: vec![pump, probe, sweep, place, watch],
-        })
+        let mut tasks = vec![pump, probe, sweep, place, watch];
+        let commit_set = inner.db.lock().await.commit_set.clone();
+        if inner.writer.is_quorum_pending(&commit_set).await {
+            let inner = Arc::clone(&inner);
+            tasks.push(tokio::spawn(async move {
+                let _ = inner.writer.resolve_quorum(&commit_set).await;
+            }));
+        }
+        Ok(Self { inner, stop, tasks })
     }
 
     /// `true` once the writer has lost its lease or been fenced.
@@ -1157,7 +1161,7 @@ impl Inner {
     /// are not at the head. No TCP, no Postgres. Catch-up is queued on the
     /// lane and not awaited; `finish` records backoff.
     async fn probe_set(&self, set_id: &str) {
-        if self.writer.is_stopped() {
+        if self.writer.is_stopped() || self.writer.is_quorum_pending(set_id).await {
             return;
         }
         if let Some((_, _, shard)) = shard_set_parts(set_id) {
@@ -1224,6 +1228,9 @@ impl Inner {
             sets.push(shard_set_id(&db.db_id, db.epoch, shard));
         }
         for set_id in sets {
+            if self.writer.is_quorum_pending(&set_id).await {
+                continue;
+            }
             if let Err(err) = self.writer.verify_rows(&set_id).await {
                 eprintln!("surrealastic: row check {set_id}: {err:#}");
             }
