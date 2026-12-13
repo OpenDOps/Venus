@@ -47,7 +47,7 @@ This step changes how that catch-up runs, not whether it runs:
 - **Only `_repl_log`.** Remove `remembered` and `trim_remembered`. Catch-up reads `_repl_log` after the copy's `applied_lsn` from an in-sync copy of that set, at most `REPL_CATCHUP_BATCH` (500) entries per range read, and sends each slice before reading the next instead of holding the whole range in memory.
 - **Also on `gap at N`.** A live write that gets `gap at N` starts catch-up from N on the set's queue, without waiting for the next probe tick. The write path still does not dial ([issue 4](./steps-1-9-issues.md#4-the-write-path-dials-and-reconnects)): catch-up for a copy that does not answer stays on the probe.
 
-Each entry is replayed as a guarded write, in `lsn` order. It keeps its own fence, and the current writer's fence is checked ([scale.md — guarded write](../scale.md#guarded-write)). At the head the copy becomes `in_sync` and rejoins the live stream. A wiped volume whose log still starts at 1 is replayed from 1.
+Each entry is replayed as a guarded write, in `lsn` order. It keeps its own fence, and the current writer's fence is checked ([scale.md — guarded write](../scale.md#guarded-write)). At the head the copy becomes `in_sync` and rejoins the live stream. A wiped volume whose source is at most `REPL_CATCHUP_BATCH` ahead is replayed from 1, even while the log still starts at 1. Above that batch it is snapshotted and then caught up from `L0`, and a `joining` copy is snapshotted whenever the source is past 0 (audit D13).
 
 #### Done
 
@@ -57,7 +57,7 @@ Catch-up moved from the layout into the writer (`crates/surrealastic/src/writer.
 - **While catching up.** A copy whose catch-up is queued stays `lagging` in `repl_copy`, so routers do not read it, but the writer keeps it as a write target. The lag limit does not apply to it. When the job reaches its head, the copy is `in_sync`: every later entry is already behind it on the lane. The writer now queues each live entry on its lanes under the same lock that issues the `lsn`, so lanes receive entries in `lsn` order.
 - **Triggers.** A `gap` reply on a live write, including one that arrives after the ack, starts the copy's catch-up at once without dialing. The layout's probe catches up `lagging` copies that answer again, with issue 7's backoff. `Writer::catch_up(set)` and `Layout::catch_up(set)` start it on request.
 - **Source.** The source is an in-sync copy first, otherwise the most advanced other copy. An entry the writer issued but the source has not committed yet is waited for (up to 8 s). An entry the source has already applied but whose log row is missing is not waited for: the job fails, because replay cannot help (the log was trimmed or the source wiped; that is a snapshot or a refill).
-- **Copy at 0.** A new or wiped copy gets the replication tables (`ensure`) and replays from 1.
+- **Copy at 0.** A new or wiped copy gets the replication tables (`ensure`) and the owner schema. It replays from 1 when it is not `joining` and the source is at most `REPL_CATCHUP_BATCH` ahead. Otherwise it is snapshotted and caught up from `L0` (audit D13).
 - **Two fences.** The guard checks the sending writer's fence (`$wfence`) against `_repl:state.fence`. The entry keeps its own fence on the log row and in `applied_fence` ([scale.md — guarded write](../scale.md#guarded-write)). A live write sends both equal.
 - **Removed.** `remembered`, `trim_remembered`, `note_caught_up`, `replay_copy`, `fetch_log`, and `recover_copy`, which dropped the socket before every recovery. A copy's in-memory position only moves forward.
 
@@ -72,7 +72,7 @@ Deviations from the scenarios:
 
 - Let one copy connect to another.
 - Run catch-up and live writes for one set on different queues.
-- Snapshot a copy whose missing entries are still in the log.
+- Snapshot a copy that already holds a log prefix while the rows it still needs are in the log. An empty copy past `REPL_CATCHUP_BATCH`, and a `joining` copy whose source is past 0, are snapshotted even while lsn 1 is retained (audit D13).
 
 #### Test scenarios
 
@@ -96,7 +96,7 @@ Deviations from the scenarios:
 
 #### Adds
 
-Used when a copy is new, empty, or behind the oldest retained entry, and for a divergent copy of a set that is not a layout shard. A divergent shard copy is refilled instead (step [8](#8-shard-repair)).
+Used when an empty copy's source is more than `REPL_CATCHUP_BATCH` ahead, when a `joining` copy's source is past 0, when a copy is behind the oldest retained entry, and for a divergent copy of a set that is not a layout shard. An empty copy that is not `joining`, and whose source is at most one batch ahead, is replayed from 1 (audit D13). A divergent shard copy is refilled instead (step [8](#8-shard-repair)).
 
 1. On an in-sync source, read `L0 = applied_lsn` and its `applied_fence`.
 2. `GET /export` from the source.
@@ -108,7 +108,7 @@ Writes may continue during the export. Replaying after `L0` covers that tail, be
 
 #### Done
 
-- **Where.** Snapshot is part of the catch-up job on the copy's lane (`LaneCopy::snapshot` in `writer.rs`), so live entries still queue behind it. Catch-up reads the source's `_repl_log`. When the source has already applied the entry the copy needs but its log has no row for it (trimmed, or a new copy and the log no longer starts at 1), the job snapshots and then keeps catching up from `L0`. A copy whose missing entries are still in the log is replayed, never snapshotted. One snapshot per job at most.
+- **Where.** Snapshot is part of the catch-up job on the copy's lane (`LaneCopy::snapshot` in `writer.rs`), so live entries still queue behind it. Catch-up reads the source's `_repl_log`. When the source has already applied the entry the copy needs but its log has no row for it (trimmed, or a new copy and the log no longer starts at 1), the job snapshots and then keeps catching up from `L0`. An empty copy more than `REPL_CATCHUP_BATCH` behind, and a `joining` copy whose source is past 0, are snapshotted the same way even while lsn 1 is retained (audit D13). A copy that already holds a prefix, and whose missing entries are still in the log, is replayed, never snapshotted. One snapshot per job at most.
 - **Steps.** Take a build slot on the target node; read `L0` and its `applied_fence` on the source's live database; `GET /export` from that database; create a second database on the target node and `POST /import` into it (never import over rows); set `_repl:state` there to `applied_lsn = L0`, `applied_fence` from the source, `fence` = the writer's fence; switch `repl_copy.database` to that name only while this process holds the lease fence, then remove the previous database on that node. A switch that matches no lease row drops the new database and leaves the live one.
 - **Never backwards.** The writer's memory of the source can be stale (the source was wiped too). If the source's real `L0` is below the entry the copy needs, the snapshot is refused before the target is touched. Plan step 5's `refill_applies_commits_after_l0` wipes both copies of a shard and caught a first version that did not check this.
 - **HTTP.** `src/http.rs` is a minimal HTTP/1.0 client for these two endpoints: `surreal-ns` / `surreal-db` headers, Basic auth, body read to EOF, `rustls` for `https://` / `wss://` nodes. The SDK's WebSocket engine has no export or import, and enabling its HTTP engine would add `reqwest` and change the client pin step 1 of the plan checks.
