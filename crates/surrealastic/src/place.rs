@@ -27,12 +27,21 @@ impl NodeState {
     /// The `repl_node.state` text. Unknown text is `Down`: it is kept as a
     /// member, and nothing is placed on it.
     pub fn parse(state: &str) -> Self {
+        let (parsed, known) = Self::parse_checked(state);
+        if !known {
+            eprintln!("surrealastic: unrecognized repl_node.state {state:?}; treating as down");
+        }
+        parsed
+    }
+
+    fn parse_checked(state: &str) -> (Self, bool) {
         match state {
-            "up" => NodeState::Up,
-            "suspect" => NodeState::Suspect,
-            "draining" => NodeState::Draining,
-            "removed" => NodeState::Removed,
-            _ => NodeState::Down,
+            "up" => (NodeState::Up, true),
+            "suspect" => (NodeState::Suspect, true),
+            "down" => (NodeState::Down, true),
+            "draining" => (NodeState::Draining, true),
+            "removed" => (NodeState::Removed, true),
+            _ => (NodeState::Down, false),
         }
     }
 
@@ -109,4 +118,33 @@ fn score(set_id: &str, node_id: &str, weight: i32) -> f64 {
     let u = u.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
     let weight = if weight <= 0 { 1.0 } else { weight as f64 };
     -weight / u.ln()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeState;
+
+    #[test]
+    fn node_state_parse_distinguishes_down_from_unknown() {
+        assert_eq!(NodeState::parse_checked("up"), (NodeState::Up, true));
+        assert_eq!(
+            NodeState::parse_checked("suspect"),
+            (NodeState::Suspect, true)
+        );
+        assert_eq!(NodeState::parse_checked("down"), (NodeState::Down, true));
+        assert_eq!(
+            NodeState::parse_checked("draining"),
+            (NodeState::Draining, true)
+        );
+        assert_eq!(
+            NodeState::parse_checked("removed"),
+            (NodeState::Removed, true)
+        );
+        assert_eq!(
+            NodeState::parse_checked("future_state"),
+            (NodeState::Down, false)
+        );
+        assert_eq!(NodeState::parse("down"), NodeState::Down);
+        assert_eq!(NodeState::parse("future_state"), NodeState::Down);
+    }
 }
