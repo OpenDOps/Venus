@@ -358,7 +358,8 @@ impl Layout {
             // old history, so the shards move to a new epoch, empty, and the
             // rebuilt commits fill them (review H7). A new layout also starts
             // empty: its shards hold no history, so it does not move.
-            if writer.restarted(&row.commit_set) && shard_history(&cluster, &row).await != Some(false)
+            if writer.restarted(&row.commit_set)
+                && shard_history(&cluster, &row).await != Some(false)
             {
                 row = flip_epoch(&cluster, &row).await?;
             }
@@ -1117,7 +1118,10 @@ impl Inner {
                 continue;
             };
             {
-                let mut reach = self.reach_since.lock().unwrap_or_else(|err| err.into_inner());
+                let mut reach = self
+                    .reach_since
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
                 if ready {
                     let now = std::time::Instant::now();
                     reach.entry(node.clone()).or_insert((now, now)).1 = now;
@@ -1312,7 +1316,8 @@ impl Inner {
             return Ok(());
         }
         let row = |id: &str| nodes.iter().find(|node| node.node_id == id);
-        let replaced = |id: &str| row(id).is_some_and(|node| node.state == "down" && node.age >= delay);
+        let replaced =
+            |id: &str| row(id).is_some_and(|node| node.state == "down" && node.age >= delay);
         let ranked = crate::place::ranking(set_id, members);
         let homes = crate::place::homes_from_ranking(set.copies.max(0) as u32, &ranked);
         let mut wanted = homes.clone();
@@ -1428,7 +1433,10 @@ impl Inner {
             }
             changed = true;
             self.writer.remove_copy(set_id, &copy.node_id).await;
-            eprintln!("surrealastic: placement {set_id}: removed copy on {}", copy.node_id);
+            eprintln!(
+                "surrealastic: placement {set_id}: removed copy on {}",
+                copy.node_id
+            );
             // Drop databases off the placement loop, holding copy_build and
             // bounding dial/drop with PROBE_DIAL (C3, H16). Only databases
             // built under fences <= this writer's fence are dropped.
@@ -1587,7 +1595,10 @@ impl Inner {
         let mut nodes_changed = false;
         {
             let mut states = self.node_states.lock().await;
-            let mut since = self.down_since.lock().unwrap_or_else(|err| err.into_inner());
+            let mut since = self
+                .down_since
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             let prev_len = states.len();
             for (node, state, age) in nodes {
                 let (node, state) = (node.clone(), state.clone());
@@ -1979,8 +1990,9 @@ impl Inner {
                     Ok(one) => built.push(one),
                     Err(err) => {
                         for one in &built {
-                            let _ = crate::writer::drop_database(&one.conn, &set.namespace, &one.built)
-                                .await;
+                            let _ =
+                                crate::writer::drop_database(&one.conn, &set.namespace, &one.built)
+                                    .await;
                         }
                         return Err(err);
                     }
@@ -1998,7 +2010,9 @@ impl Inner {
             }
             Err(err) => {
                 for copy in &copies {
-                    self.writer.set_catching(&set_id, &copy.node_id, false).await;
+                    self.writer
+                        .set_catching(&set_id, &copy.node_id, false)
+                        .await;
                 }
                 Err(err)
             }
@@ -2049,7 +2063,8 @@ impl Inner {
     /// The commit copy this writer's refills and replays read (review H5).
     async fn commit_source(&self, commit: &store::SetRow) -> anyhow::Result<CommitSource> {
         for (node, url, database) in self.writer.copies_at_head(&commit.set_id).await {
-            let Ok(Ok(conn)) = tokio::time::timeout(PROBE_DIAL, self.cluster.maint_conn(&node, &url)).await
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(PROBE_DIAL, self.cluster.maint_conn(&node, &url)).await
             else {
                 continue;
             };
@@ -2070,7 +2085,10 @@ impl Inner {
                 fence,
             });
         }
-        anyhow::bail!("{}: no in-sync commit copy at the head answers", commit.set_id)
+        anyhow::bail!(
+            "{}: no in-sync commit copy at the head answers",
+            commit.set_id
+        )
     }
 
     /// What a refill of `shard` writes: the item table as of `L0`, read page
@@ -2133,7 +2151,10 @@ impl Inner {
         // copy is filled: a refill of the next copy locks it without holding
         // this slot (review M8).
         let _slot = self.cluster.build_slot(&target.node_id).await;
-        let conn = self.cluster.maint_conn(&target.node_id, &target.url).await?;
+        let conn = self
+            .cluster
+            .maint_conn(&target.node_id, &target.url)
+            .await?;
         let current = self
             .cluster
             .copies(&set.set_id)
@@ -2272,7 +2293,9 @@ impl Inner {
             #[cfg(feature = "fault")]
             self.cluster
                 .clear_rejected_entry(&crate::writer::copy_slot(&set.set_id, &one.node));
-            self.writer.retarget(&set.set_id, &one.node, &one.built).await;
+            self.writer
+                .retarget(&set.set_id, &one.node, &one.built)
+                .await;
             let behind = self
                 .writer
                 .align_copy(&set.set_id, &one.node, applied, applied_fence)
@@ -2409,9 +2432,11 @@ impl Inner {
                 {
                     continue;
                 }
-                let Ok(Ok(conn)) =
-                    tokio::time::timeout(PROBE_DIAL, self.cluster.maint_conn(&copy.node_id, &copy.url))
-                        .await
+                let Ok(Ok(conn)) = tokio::time::timeout(
+                    PROBE_DIAL,
+                    self.cluster.maint_conn(&copy.node_id, &copy.url),
+                )
+                .await
                 else {
                     continue;
                 };
@@ -2557,6 +2582,9 @@ fn group_items(
 }
 
 fn push_manifest(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
+    // The item body stays on the `_layout_item` upsert inside this same entry.
+    // The queue row names the commit; a refill reads the body back from
+    // `_repl_log` at this lsn (audit D7).
     let listed: Vec<Value> = items
         .iter()
         .map(|item| {
@@ -2565,7 +2593,6 @@ fn push_manifest(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
                 "item": item.item,
                 "tag": item.tag,
                 "rids": item.rids,
-                "body": item.body.logged(),
                 "delete": item.delete,
             })
         })
@@ -2707,6 +2734,7 @@ fn commit_chunks(
 /// Conservative byte size of one item in a commit chunk (`push_item` +
 /// `push_manifest`), computed once per item so `commit_chunks` sizes chunks
 /// incrementally instead of rebuilding the body per item (review H15).
+/// The manifest does not carry the body (audit D7); `push_item` does, once.
 fn chunk_item_bytes(item: &Item) -> u32 {
     let logged_len = serde_json::to_vec(&item.body.logged())
         .map(|b| b.len())
@@ -2714,9 +2742,9 @@ fn chunk_item_bytes(item: &Item) -> u32 {
     let rids_len: usize = item.rids.iter().map(|r| r.len() + 3).sum();
     let meta_len = item.item.len() + item.tag.len() + rids_len;
     let total = if item.delete {
-        180 + meta_len + logged_len
+        180 + meta_len
     } else {
-        400 + 2 * (meta_len + logged_len)
+        480 + meta_len + logged_len
     };
     total.min(u32::MAX as usize) as u32
 }
@@ -2887,7 +2915,10 @@ fn shard_body(items: &[Item], commit: i64, fence: i64, cursor: bool) -> anyhow::
     if cursor {
         // `(commit, fence)`: a commit a later writer discards and reissues at
         // the same lsn is a different commit (review H5, D5).
-        body = body.upsert("_layout:cursor", json!({ "commit": commit, "fence": fence }));
+        body = body.upsert(
+            "_layout:cursor",
+            json!({ "commit": commit, "fence": fence }),
+        );
     }
     Ok(body)
 }
@@ -3090,9 +3121,8 @@ async fn read_commits(
     let mut next = from;
     while next <= to {
         let end = next.saturating_add(batch - 1).min(to);
-        let sql = format!(
-            "SELECT items, fence, <string> id AS id FROM _layout_commit:{next}..={end};"
-        );
+        let sql =
+            format!("SELECT items, fence, <string> id AS id FROM _layout_commit:{next}..={end};");
         let value =
             crate::link::query_logged(&conn, &source.namespace, &source.database, &sql).await?;
         let rows = match value {
@@ -3100,13 +3130,41 @@ async fn read_commits(
             Value::Null => Vec::new(),
             other => vec![other],
         };
+        let mut page = Vec::new();
+        let mut needs_log = false;
         for row in rows {
             if let Some(lsn) = record_key(row.get("id")) {
                 let fence = json_i64(&row, "fence").unwrap_or(0);
                 let items = items_from(row.get("items"))
                     .with_context(|| format!("_layout_commit:{lsn} does not parse"))?;
-                out.insert(lsn, (fence, items));
+                let omitted = omitted_body_keys(row.get("items"));
+                if !omitted.is_empty() {
+                    needs_log = true;
+                }
+                page.push((lsn, fence, items, omitted));
             }
+        }
+        let logged = if needs_log {
+            log_entries(&conn, source, next, end).await?
+        } else {
+            BTreeMap::new()
+        };
+        for (lsn, fence, mut items, omitted) in page {
+            if !omitted.is_empty() {
+                let entry = logged
+                    .get(&lsn)
+                    .with_context(|| format!("_repl_log:{lsn} has no body for the commit queue"))?;
+                let bodies = item_bodies_from_entry(entry)?;
+                for item in &mut items {
+                    if !omitted.contains(&item.key) {
+                        continue;
+                    }
+                    item.body = bodies.get(&item.key).cloned().with_context(|| {
+                        format!("_repl_log:{lsn} has no body for item {}", item.key)
+                    })?;
+                }
+            }
+            out.insert(lsn, (fence, items));
         }
         if end == i64::MAX {
             break;
@@ -3196,12 +3254,105 @@ fn items_from(value: Option<&Value>) -> anyhow::Result<Vec<Item>> {
         .collect()
 }
 
+/// Keys whose queue element has no `body`. A refill fills those from
+/// `_repl_log` at the commit lsn (audit D7). A delete has no shard body.
+/// A row that still stores `body` (a writer from before D7) is not listed.
+fn omitted_body_keys(value: Option<&Value>) -> Vec<i64> {
+    let Some(Value::Array(rows)) = value else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|row| match row.get("body") {
+            None | Some(Value::Null) => true,
+            Some(_) => false,
+        })
+        .filter(|row| !row.get("delete").and_then(|v| v.as_bool()).unwrap_or(false))
+        .filter_map(|row| json_i64(row, "key"))
+        .collect()
+}
+
+/// `_repl_log` bodies for `from..=to`, one range read. A body that does not
+/// parse fails the read, naming the lsn (review H3).
+async fn log_entries(
+    conn: &crate::link::Conn,
+    source: &CommitSource,
+    from: i64,
+    to: i64,
+) -> anyhow::Result<BTreeMap<i64, Body>> {
+    let sql =
+        format!("SELECT body, digest, tag, fence, <string> id AS id FROM _repl_log:{from}..={to};");
+    let value = crate::link::query_logged(conn, &source.namespace, &source.database, &sql).await?;
+    let mut out = BTreeMap::new();
+    for row in log_rows(&value)? {
+        if let Some(entry) = entry_from_log(&row, 0)? {
+            out.insert(entry.lsn, entry.body);
+        }
+    }
+    Ok(out)
+}
+
+/// Item bodies bound by this commit entry's `_layout_item` upserts. The
+/// queue row no longer stores them (audit D7).
+fn item_bodies_from_entry(entry: &Body) -> anyhow::Result<HashMap<i64, Body>> {
+    let mut found = HashMap::new();
+    for statement in entry.statements() {
+        let Some(key) = layout_item_upsert_key(statement) else {
+            continue;
+        };
+        let Some(name) = body_param_name(statement) else {
+            continue;
+        };
+        let value = entry.params().get(name).with_context(|| {
+            format!("logged body of item {key} is missing from the commit entry")
+        })?;
+        let body = Body::from_logged(value)
+            .with_context(|| format!("logged body of item {key} does not parse"))?;
+        crate::body::reject_reserved_tables(&body.sql())
+            .with_context(|| format!("logged body of item {key}"))?;
+        found.insert(key, body);
+    }
+    Ok(found)
+}
+
+fn layout_item_upsert_key(statement: &str) -> Option<i64> {
+    let marker = "UPSERT _layout_item:";
+    let start = statement.find(marker)? + marker.len();
+    let rest = &statement[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
+fn body_param_name(statement: &str) -> Option<&str> {
+    let marker = "body: $";
+    let start = statement.find(marker)? + marker.len();
+    let rest = &statement[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    if end == 0 {
+        None
+    } else {
+        Some(&rest[..end])
+    }
+}
+
 fn item_from(row: &Value) -> anyhow::Result<Item> {
     let key = json_i64(row, "key").context("key")?;
-    let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null))
-        .with_context(|| format!("logged body of item {key} does not parse"))?;
-    crate::body::reject_reserved_tables(&body.sql())
-        .with_context(|| format!("logged body of item {key}"))?;
+    let body = match row.get("body") {
+        None | Some(Value::Null) => Body::new(),
+        Some(value) => {
+            let body = Body::from_logged(value)
+                .with_context(|| format!("logged body of item {key} does not parse"))?;
+            crate::body::reject_reserved_tables(&body.sql())
+                .with_context(|| format!("logged body of item {key}"))?;
+            body
+        }
+    };
     let rids: Vec<String> = row
         .get("rids")
         .and_then(|v| v.as_array())
@@ -3325,7 +3476,12 @@ impl ItemPages {
             self.done = true;
         }
         // Ids are integers: the next page starts at the key after the last one.
-        match page.last().map(|item| item.key).context("item page")?.checked_add(1) {
+        match page
+            .last()
+            .map(|item| item.key)
+            .context("item page")?
+            .checked_add(1)
+        {
             Some(next) => self.from = Some(next),
             None => self.done = true,
         }
@@ -3431,15 +3587,14 @@ pub async fn built_databases(
     set_database: &str,
 ) -> anyhow::Result<Vec<String>> {
     let conn = cluster.maint_conn(node_id, url).await?;
-    let mut names: Vec<String> =
-        crate::writer::namespace_databases(&conn, namespace, set_database)
-            .await?
-            .into_iter()
-            .filter(|name| {
-                name != set_database
-                    && crate::writer::built_fence(set_database, node_id, name).is_some()
-            })
-            .collect();
+    let mut names: Vec<String> = crate::writer::namespace_databases(&conn, namespace, set_database)
+        .await?
+        .into_iter()
+        .filter(|name| {
+            name != set_database
+                && crate::writer::built_fence(set_database, node_id, name).is_some()
+        })
+        .collect();
     names.sort();
     Ok(names)
 }
@@ -3522,7 +3677,9 @@ async fn flip_epoch(cluster: &Cluster, row: &LayoutRow) -> anyhow::Result<Layout
             })
             .await?;
         for copy in copies {
-            cluster.upsert_copy(&set_id, &copy.node_id, "in_sync").await?;
+            cluster
+                .upsert_copy(&set_id, &copy.node_id, "in_sync")
+                .await?;
         }
     }
     if !store::set_layout_epoch(cluster.pool(), &row.db_id, row.epoch, next).await? {
@@ -3559,18 +3716,20 @@ async fn drop_old_epochs(cluster: &Cluster, row: &LayoutRow) {
         };
         for copy in copies {
             let Ok(Ok(conn)) =
-                tokio::time::timeout(PROBE_DIAL, cluster.maint_conn(&copy.node_id, &copy.url)).await
+                tokio::time::timeout(PROBE_DIAL, cluster.maint_conn(&copy.node_id, &copy.url))
+                    .await
             else {
                 continue;
             };
-            let mut names = crate::writer::namespace_databases(&conn, &set.namespace, &copy.database)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|name| {
-                    crate::writer::built_fence(&set.database, &copy.node_id, name).is_some()
-                })
-                .collect::<Vec<_>>();
+            let mut names =
+                crate::writer::namespace_databases(&conn, &set.namespace, &copy.database)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|name| {
+                        crate::writer::built_fence(&set.database, &copy.node_id, name).is_some()
+                    })
+                    .collect::<Vec<_>>();
             if !names.contains(&copy.database) {
                 names.push(copy.database.clone());
             }
@@ -3599,7 +3758,9 @@ async fn watch_nodes(inner: Arc<Inner>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
         let snap = snaps.borrow_and_update().clone();
         if !snap.rows.is_empty() {
-            inner.apply_nodes(&snap.rows, snap.at, snap.map_changed).await;
+            inner
+                .apply_nodes(&snap.rows, snap.at, snap.map_changed)
+                .await;
         }
         if snaps.changed().await.is_err() {
             break;
@@ -4080,6 +4241,35 @@ mod tests {
         assert!(super::items_from(Some(&serde_json::json!([])))
             .unwrap()
             .is_empty());
+    }
+
+    /// audit D7: the queue element names the item and the log entry keeps the
+    /// body, on the `_layout_item` upsert of that same commit.
+    #[test]
+    fn a_commit_queue_row_omits_the_body_and_the_log_still_has_it() {
+        let item = sample_item(7);
+        let mut deleted = sample_item(8);
+        deleted.delete = true;
+        let entry = super::finish_chunk(super::Body::new(), &[item.clone(), deleted]).unwrap();
+        let listed = entry
+            .params()
+            .values()
+            .find(|value| {
+                value
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row.get("key").is_some()))
+            })
+            .expect("manifest");
+        for row in listed.as_array().unwrap() {
+            assert!(row.get("body").is_none(), "{row}");
+        }
+        assert_eq!(super::omitted_body_keys(Some(listed)), vec![7]);
+        let bodies = super::item_bodies_from_entry(&entry).unwrap();
+        assert_eq!(bodies.get(&7), Some(&item.body));
+        assert!(bodies.get(&8).is_none(), "a delete has no shard body");
+        let parsed = super::item_from(&listed.as_array().unwrap()[0]).unwrap();
+        assert!(parsed.body.is_empty());
+        assert_eq!(parsed.key, 7);
     }
 
     /// review M4: `rids` entries must be valid record ids and must not name a

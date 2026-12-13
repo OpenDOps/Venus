@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use surrealastic::{
-    built_databases, log_ids, raw, remove_database, shard_set_id, Body, BoxFut, Cluster, Config, Fault, Health,
-    Item, Layout, LayoutRow, Monitor, Owner, SetRow,
+    built_databases, log_ids, raw, remove_database, shard_set_id, Body, BoxFut, Cluster, Config,
+    Fault, Health, Item, Layout, LayoutRow, Monitor, Owner, SetRow,
 };
 use tokio::task::JoinHandle;
 
@@ -1236,7 +1236,10 @@ async fn a_shard_prefix_is_the_whole_shorter_log() {
         .expect("claim");
     let deadline = Instant::now() + Duration::from_secs(20);
     while !cluster.switch_waiting() {
-        assert!(Instant::now() < deadline, "the divergent copy was not refilled");
+        assert!(
+            Instant::now() < deadline,
+            "the divergent copy was not refilled"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
@@ -1276,7 +1279,10 @@ async fn a_shard_prefix_is_the_whole_shorter_log() {
     .await;
     let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
     for key in 0..4 {
-        assert!(rows.contains(&format!("row:{key}")), ":28732 lacks row:{key}: {rows}");
+        assert!(
+            rows.contains(&format!("row:{key}")),
+            ":28732 lacks row:{key}: {rows}"
+        );
     }
     assert_eq!(logs(&cluster, "n28731", &database).await, vec![1, 2, 3, 4]);
     layout
@@ -1578,7 +1584,10 @@ async fn a_reference_gone_before_the_recheck_abandons_the_tip() {
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     while !cluster.recheck_waiting() {
-        assert!(Instant::now() < deadline, "the claim never reached its recheck");
+        assert!(
+            Instant::now() < deadline,
+            "the claim never reached its recheck"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let killed = Killed::search_1();
@@ -1599,7 +1608,11 @@ async fn a_reference_gone_before_the_recheck_abandons_the_tip() {
             .state
             .clone()
     };
-    assert_eq!(state_of("n28732"), "failed", "the abandoned tip was not quarantined");
+    assert_eq!(
+        state_of("n28732"),
+        "failed",
+        "the abandoned tip was not quarantined"
+    );
     assert_eq!(state_of("n28731"), "in_sync");
     let lsn = next
         .write(
@@ -2020,9 +2033,16 @@ async fn refused_shard_copy_is_refilled() {
     })
     .await;
     assert_eq!(cluster.refills(), refills + 1, "refilled more than once");
-    assert_eq!(cluster.snapshots(), snapshots, "a shard copy was snapshotted");
+    assert_eq!(
+        cluster.snapshots(),
+        snapshots,
+        "a shard copy was snapshotted"
+    );
     let schema = q(&cluster, "n28732", &database, "INFO FOR TABLE row;").await;
-    assert!(!schema.contains("< 100"), "the assertion survived the refill: {schema}");
+    assert!(
+        !schema.contains("< 100"),
+        "the assertion survived the refill: {schema}"
+    );
 
     let ok = layout
         .write(Body::new(), vec![row_item(2, "k2")])
@@ -2047,7 +2067,11 @@ async fn refused_shard_copy_is_refilled() {
         async move { cluster.health(&set).await.ok() == Some(Health::Green) }
     })
     .await;
-    assert_eq!(cluster.refills(), refills + 1, "a later write refilled again");
+    assert_eq!(
+        cluster.refills(),
+        refills + 1,
+        "a later write refilled again"
+    );
     finish(&cluster, &scratch).await;
 }
 
@@ -2113,7 +2137,10 @@ async fn a_commit_during_a_refill_reaches_the_refilled_copy() {
         .expect("claim");
     let deadline = Instant::now() + Duration::from_secs(20);
     while !cluster.switch_waiting() {
-        assert!(Instant::now() < deadline, "the claim's refill never reached its switch");
+        assert!(
+            Instant::now() < deadline,
+            "the claim's refill never reached its switch"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut late = row_item(2, "k2");
@@ -2133,29 +2160,32 @@ async fn a_commit_during_a_refill_reaches_the_refilled_copy() {
     })
     .await;
     cluster.hold_switch(false);
-    until(":28732 catches up the commit made during its refill", || {
-        let cluster = &cluster;
-        let set = set.clone();
-        let database = database.clone();
-        async move {
-            let in_sync = cluster
-                .copies(&set)
-                .await
-                .map(|copies| {
-                    copies
-                        .iter()
-                        .any(|c| c.node_id == "n28732" && c.state == "in_sync")
-                })
-                .unwrap_or(false);
-            let a = logs(cluster, "n28731", &database).await;
-            let b = logs(cluster, "n28732", &database).await;
-            in_sync
-                && a.last() == b.last()
-                && q(cluster, "n28732", &database, "SELECT VALUE n FROM row:2;")
+    until(
+        ":28732 catches up the commit made during its refill",
+        || {
+            let cluster = &cluster;
+            let set = set.clone();
+            let database = database.clone();
+            async move {
+                let in_sync = cluster
+                    .copies(&set)
                     .await
-                    .contains("22")
-        }
-    })
+                    .map(|copies| {
+                        copies
+                            .iter()
+                            .any(|c| c.node_id == "n28732" && c.state == "in_sync")
+                    })
+                    .unwrap_or(false);
+                let a = logs(cluster, "n28731", &database).await;
+                let b = logs(cluster, "n28732", &database).await;
+                in_sync
+                    && a.last() == b.last()
+                    && q(cluster, "n28732", &database, "SELECT VALUE n FROM row:2;")
+                        .await
+                        .contains("22")
+            }
+        },
+    )
     .await;
     assert_eq!(cluster.refills(), refills + 1, "refilled more than once");
     finish(&cluster, &scratch).await;
@@ -2191,7 +2221,10 @@ async fn an_inherited_divergent_shard_copy_is_refilled() {
         .await
         .unwrap();
     q(&cluster, "n28732", &database, "DELETE row;").await;
-    cluster.mark_failed(&set, "n28732", "divergent").await.unwrap();
+    cluster
+        .mark_failed(&set, "n28732", "divergent")
+        .await
+        .unwrap();
     let refills = cluster.refills();
     let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
         .await
@@ -2205,13 +2238,16 @@ async fn an_inherited_divergent_shard_copy_is_refilled() {
                 .copies(&set)
                 .await
                 .map(|copies| {
-                    copies
-                        .iter()
-                        .any(|c| c.node_id == "n28732" && c.state == "in_sync" && c.reason.is_none())
+                    copies.iter().any(|c| {
+                        c.node_id == "n28732" && c.state == "in_sync" && c.reason.is_none()
+                    })
                 })
                 .unwrap_or(false);
             let rows = q(cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
-            in_sync && ["row:0", "row:2", "row:4"].iter().all(|id| rows.contains(id))
+            in_sync
+                && ["row:0", "row:2", "row:4"]
+                    .iter()
+                    .all(|id| rows.contains(id))
         }
     })
     .await;
@@ -2249,7 +2285,10 @@ async fn two_rebuilds_of_one_copy_take_turns() {
     let second = async {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !cluster.switch_waiting() {
-            assert!(Instant::now() < deadline, "the first refill never reached its switch");
+            assert!(
+                Instant::now() < deadline,
+                "the first refill never reached its switch"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         layout.refill_copy_now(&set, "n28732").await
@@ -2274,11 +2313,18 @@ async fn two_rebuilds_of_one_copy_take_turns() {
     second.expect("second refill");
     assert_eq!(cluster.copy_builds_peak(&set, "n28732"), 1);
     let live = cluster.live_database("n28732", &database).await;
-    assert!(live.ends_with('b'), "the second refill did not take the other name: {live}");
+    assert!(
+        live.ends_with('b'),
+        "the second refill did not take the other name: {live}"
+    );
     let names = built_databases(&cluster, "n28732", node_url("n28732"), NS, &database)
         .await
         .unwrap();
-    assert_eq!(names, vec![live.clone()], "a previous database was left behind");
+    assert_eq!(
+        names,
+        vec![live.clone()],
+        "a previous database was left behind"
+    );
     let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
     for id in ["row:0", "row:2", "row:4"] {
         assert!(rows.contains(id), ":28732 lacks {id}: {rows}");
@@ -2312,7 +2358,13 @@ async fn open_after_a_postgres_restore_raises_its_fence() {
         .unwrap();
     let database = scratch.shards[0].database.clone();
     for node in ["n28731", "n28732"] {
-        q(&cluster, node, &database, "UPDATE _repl:state SET fence = 40;").await;
+        q(
+            &cluster,
+            node,
+            &database,
+            "UPDATE _repl:state SET fence = 40;",
+        )
+        .await;
     }
     let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
         .await
@@ -2325,7 +2377,13 @@ async fn open_after_a_postgres_restore_raises_its_fence() {
         let cluster = &cluster;
         let database = database.clone();
         async move {
-            let fence = q(cluster, "n28731", &database, "SELECT VALUE fence FROM ONLY _repl:state;").await;
+            let fence = q(
+                cluster,
+                "n28731",
+                &database,
+                "SELECT VALUE fence FROM ONLY _repl:state;",
+            )
+            .await;
             fence
                 .trim()
                 .trim_matches(|c: char| !c.is_ascii_digit())
@@ -2366,7 +2424,10 @@ async fn open_while_the_search_pool_is_down() {
         .await
         .unwrap();
     for node in ["n28731", "n28732"] {
-        cluster.hold_state(node, node_url(node), true).await.unwrap();
+        cluster
+            .hold_state(node, node_url(node), true)
+            .await
+            .unwrap();
     }
     let layout = tokio::time::timeout(
         Duration::from_secs(20),
@@ -2382,7 +2443,10 @@ async fn open_while_the_search_pool_is_down() {
         .await
         .expect("the commit acks while the search pool is silent");
     for node in ["n28731", "n28732"] {
-        cluster.hold_state(node, node_url(node), false).await.unwrap();
+        cluster
+            .hold_state(node, node_url(node), false)
+            .await
+            .unwrap();
     }
     let database = scratch.shards[0].database.clone();
     until("both shard copies take the queued commit", || {
@@ -2442,21 +2506,39 @@ async fn a_restarted_commit_set_moves_the_shards_to_a_new_epoch() {
         .expect("open after the commit set restarted");
     for (index, shard) in scratch.shards.iter().enumerate() {
         let next = shard_set_id(&scratch.db_id, 2, index as i32);
-        assert_eq!(cluster.copies(&next).await.unwrap().len(), 2, "{next} has no copies");
+        assert_eq!(
+            cluster.copies(&next).await.unwrap().len(),
+            2,
+            "{next} has no copies"
+        );
         assert!(
             cluster.copies(&shard.set_id).await.unwrap().is_empty(),
             "the old epoch's {} stayed",
             shard.set_id
         );
         for node in &shard.nodes {
-            let old = raw(&cluster, node, node_url(node), NS, &shard.database, "SELECT * FROM row;")
-                .await
-                .unwrap_or_default();
-            assert!(!old.contains("row:"), "{node} kept {}: {old}", shard.database);
+            let old = raw(
+                &cluster,
+                node,
+                node_url(node),
+                NS,
+                &shard.database,
+                "SELECT * FROM row;",
+            )
+            .await
+            .unwrap_or_default();
+            assert!(
+                !old.contains("row:"),
+                "{node} kept {}: {old}",
+                shard.database
+            );
         }
     }
     let after = layout.read("SELECT * FROM row", None).await.unwrap();
-    assert!(!after.rows.contains("row:"), "old rows are still searchable: {after:?}");
+    assert!(
+        !after.rows.contains("row:"),
+        "old rows are still searchable: {after:?}"
+    );
     let stale = layout.read("SELECT * FROM row", Some(last)).await.unwrap();
     assert!(
         stale.partial.iter().any(|p| p.reason == "behind"),
@@ -2520,9 +2602,14 @@ async fn a_fresh_read_past_the_cursor_is_behind() {
         async move {
             let mut all = true;
             for node in ["n28731", "n28732"] {
-                all &= q(cluster, node, &database, "SELECT VALUE commit FROM _layout:cursor;")
-                    .await
-                    .contains(&last_s);
+                all &= q(
+                    cluster,
+                    node,
+                    &database,
+                    "SELECT VALUE commit FROM _layout:cursor;",
+                )
+                .await
+                .contains(&last_s);
             }
             all
         }
@@ -2530,19 +2617,41 @@ async fn a_fresh_read_past_the_cursor_is_behind() {
     .await;
     let fresh = layout.read("SELECT * FROM row", Some(last)).await.unwrap();
     assert!(fresh.partial.is_empty(), "{fresh:?}");
-    let ahead = layout.read("SELECT * FROM row", Some(last + 10)).await.unwrap();
+    let ahead = layout
+        .read("SELECT * FROM row", Some(last + 10))
+        .await
+        .unwrap();
     assert!(
-        ahead.partial.iter().any(|p| p.shard == 0 && p.reason == "behind"),
+        ahead
+            .partial
+            .iter()
+            .any(|p| p.shard == 0 && p.reason == "behind"),
         "a read past the cursor passed: {ahead:?}"
     );
     let router = surrealastic::Router::start(cluster.clone()).await.unwrap();
     let set = scratch.shards[0].set_id.clone();
     let routed = router
-        .read_set(&set, "SELECT * FROM row", Some(last + 10), None, Duration::from_secs(2))
+        .read_set(
+            &set,
+            "SELECT * FROM row",
+            Some(last + 10),
+            None,
+            Duration::from_secs(2),
+        )
         .await;
-    assert_eq!(routed, Err("behind".to_string()), "the router passed a read past the cursor");
+    assert_eq!(
+        routed,
+        Err("behind".to_string()),
+        "the router passed a read past the cursor"
+    );
     let routed = router
-        .read_set(&set, "SELECT * FROM row", Some(last), None, Duration::from_secs(2))
+        .read_set(
+            &set,
+            "SELECT * FROM row",
+            Some(last),
+            None,
+            Duration::from_secs(2),
+        )
         .await;
     assert!(routed.is_ok_and(|rows| rows.contains("row:0")));
     finish(&cluster, &scratch).await;
@@ -2569,7 +2678,13 @@ fn search_down(cluster: &Cluster, scratch: &Scratch, down: bool) {
 
 /// Commit lsns `_layout_commit` still holds on the commit set.
 async fn queue_rows(cluster: &Cluster, scratch: &Scratch) -> String {
-    q(cluster, "g8000", &scratch.commit_db, "SELECT VALUE id FROM _layout_commit;").await
+    q(
+        cluster,
+        "g8000",
+        &scratch.commit_db,
+        "SELECT VALUE id FROM _layout_commit;",
+    )
+    .await
 }
 
 /// Both copies of every shard hold `row:{key}`.
@@ -2601,7 +2716,9 @@ async fn until_rows(cluster: &Cluster, scratch: &Scratch, keys: &[i64]) {
 #[tokio::test]
 async fn a_short_search_outage_keeps_the_queue() {
     let _guard = gate().await;
-    let cluster = Cluster::connect(&world().pg, trimming()).await.expect("cluster");
+    let cluster = Cluster::connect(&world().pg, trimming())
+        .await
+        .expect("cluster");
     let (layout, scratch) = scratch(
         &cluster,
         &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
@@ -2609,11 +2726,19 @@ async fn a_short_search_outage_keeps_the_queue() {
         None,
     )
     .await;
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     search_down(&cluster, &scratch, true);
     let mut missed = Vec::new();
     for key in 1..=3_i64 {
-        missed.push(layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap());
+        missed.push(
+            layout
+                .write(Body::new(), vec![row_item(key, "b")])
+                .await
+                .unwrap(),
+        );
     }
     layout.retain().await.unwrap();
     let rows = queue_rows(&cluster, &scratch).await;
@@ -2626,7 +2751,11 @@ async fn a_short_search_outage_keeps_the_queue() {
     let refills = cluster.refills();
     search_down(&cluster, &scratch, false);
     until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
-    assert_eq!(cluster.refills(), refills, "a short outage refilled a shard");
+    assert_eq!(
+        cluster.refills(),
+        refills,
+        "a short outage refilled a shard"
+    );
     finish(&cluster, &scratch).await;
     drop(layout);
 }
@@ -2648,11 +2777,19 @@ async fn a_shard_past_the_retain_limit_is_refilled() {
         None,
     )
     .await;
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     search_down(&cluster, &scratch, true);
     let mut missed = Vec::new();
     for key in 1..=3_i64 {
-        missed.push(layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap());
+        missed.push(
+            layout
+                .write(Body::new(), vec![row_item(key, "b")])
+                .await
+                .unwrap(),
+        );
     }
     layout.retain().await.unwrap();
     let rows = queue_rows(&cluster, &scratch).await;
@@ -2663,7 +2800,10 @@ async fn a_shard_past_the_retain_limit_is_refilled() {
     let refills = cluster.refills();
     search_down(&cluster, &scratch, false);
     until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
-    assert!(cluster.refills() > refills, "a shard past the limit was not refilled");
+    assert!(
+        cluster.refills() > refills,
+        "a shard past the limit was not refilled"
+    );
     finish(&cluster, &scratch).await;
     drop(layout);
 }
@@ -2675,7 +2815,9 @@ async fn a_shard_past_the_retain_limit_is_refilled() {
 #[tokio::test]
 async fn a_writer_restart_during_a_search_outage_replays_the_queue() {
     let _guard = gate().await;
-    let cluster = Cluster::connect(&world().pg, trimming()).await.expect("cluster");
+    let cluster = Cluster::connect(&world().pg, trimming())
+        .await
+        .expect("cluster");
     let (layout, scratch) = scratch(
         &cluster,
         &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
@@ -2683,11 +2825,19 @@ async fn a_writer_restart_during_a_search_outage_replays_the_queue() {
         None,
     )
     .await;
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     search_down(&cluster, &scratch, true);
     let mut missed = Vec::new();
     for key in 1..=3_i64 {
-        missed.push(layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap());
+        missed.push(
+            layout
+                .write(Body::new(), vec![row_item(key, "b")])
+                .await
+                .unwrap(),
+        );
     }
     drop(layout);
     cluster
@@ -2707,7 +2857,11 @@ async fn a_writer_restart_during_a_search_outage_replays_the_queue() {
         );
     }
     until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
-    assert_eq!(cluster.refills(), refills, "a writer restart refilled a shard");
+    assert_eq!(
+        cluster.refills(),
+        refills,
+        "a writer restart refilled a shard"
+    );
     finish(&cluster, &scratch).await;
     drop(layout);
 }
@@ -2728,7 +2882,10 @@ async fn a_behind_shard_copy_past_the_log_is_snapshotted() {
     let set = scratch.shards[0].set_id.clone();
     let database = scratch.shards[0].database.clone();
     for key in 0..2_i64 {
-        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+        layout
+            .write(Body::new(), vec![row_item(key, "a")])
+            .await
+            .unwrap();
     }
     until("both copies hold the first entries", || {
         let cluster = &cluster;
@@ -2741,7 +2898,10 @@ async fn a_behind_shard_copy_past_the_log_is_snapshotted() {
     .await;
     cluster.set_fault(&set, "n28732", Some(Fault::DropConnection));
     for key in 2..8_i64 {
-        layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap();
+        layout
+            .write(Body::new(), vec![row_item(key, "b")])
+            .await
+            .unwrap();
     }
     layout.retain_set(&set).await.unwrap();
     let behind = logs(&cluster, "n28732", &database).await;
@@ -2769,10 +2929,30 @@ async fn a_behind_shard_copy_past_the_log_is_snapshotted() {
         }
     })
     .await;
-    assert_eq!(cluster.snapshots(), snapshots + 1, "not snapshotted from its other copy");
-    assert_eq!(cluster.refills(), refills, "a behind shard copy was refilled");
-    let rows_a = q(&cluster, "n28731", &database, "SELECT VALUE id FROM row ORDER BY id;").await;
-    let rows_b = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row ORDER BY id;").await;
+    assert_eq!(
+        cluster.snapshots(),
+        snapshots + 1,
+        "not snapshotted from its other copy"
+    );
+    assert_eq!(
+        cluster.refills(),
+        refills,
+        "a behind shard copy was refilled"
+    );
+    let rows_a = q(
+        &cluster,
+        "n28731",
+        &database,
+        "SELECT VALUE id FROM row ORDER BY id;",
+    )
+    .await;
+    let rows_b = q(
+        &cluster,
+        "n28732",
+        &database,
+        "SELECT VALUE id FROM row ORDER BY id;",
+    )
+    .await;
     assert_eq!(rows_a, rows_b);
     finish(&cluster, &scratch).await;
     drop(layout);
@@ -2796,7 +2976,10 @@ async fn a_slow_maintenance_read_keeps_the_write_socket() {
     )
     .await;
     for key in 0..3_i64 {
-        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+        layout
+            .write(Body::new(), vec![row_item(key, "a")])
+            .await
+            .unwrap();
     }
     layout.retain().await.unwrap();
     let dials = cluster.dials();
@@ -2850,7 +3033,10 @@ async fn a_cursor_past_the_head_is_refilled() {
     let database = scratch.shards[0].database.clone();
     let mut head = 0;
     for key in 0..3_i64 {
-        head = layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+        head = layout
+            .write(Body::new(), vec![row_item(key, "a")])
+            .await
+            .unwrap();
     }
     until_rows(&cluster, &scratch, &[0, 1, 2]).await;
     drop(layout);
@@ -2863,11 +3049,27 @@ async fn a_cursor_past_the_head_is_refilled() {
     let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
         .await
         .expect("open");
-    assert_eq!(cluster.refills(), refills + 1, "the copy past the head was not refilled");
+    assert_eq!(
+        cluster.refills(),
+        refills + 1,
+        "the copy past the head was not refilled"
+    );
     let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
-    assert!(!rows.contains("row:77"), "the discarded commit's row stayed: {rows}");
-    let cursor = q(&cluster, "n28732", &database, "SELECT VALUE commit FROM _layout:cursor;").await;
-    assert!(cursor.contains(&head.to_string()), "cursor {cursor}, head {head}");
+    assert!(
+        !rows.contains("row:77"),
+        "the discarded commit's row stayed: {rows}"
+    );
+    let cursor = q(
+        &cluster,
+        "n28732",
+        &database,
+        "SELECT VALUE commit FROM _layout:cursor;",
+    )
+    .await;
+    assert!(
+        cursor.contains(&head.to_string()),
+        "cursor {cursor}, head {head}"
+    );
     until_rows(&cluster, &scratch, &[0, 1, 2]).await;
     finish(&cluster, &scratch).await;
     drop(layout);
@@ -2884,13 +3086,32 @@ async fn a_cursor_with_another_fence_is_refilled() {
     let database = scratch.shards[0].database.clone();
     let mut head = 0;
     for key in 0..3_i64 {
-        head = layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+        head = layout
+            .write(Body::new(), vec![row_item(key, "a")])
+            .await
+            .unwrap();
     }
     until_rows(&cluster, &scratch, &[0, 1, 2]).await;
     // Every cursor names the commit's fence, as `_layout_commit` holds it.
-    let held = q(&cluster, "g8000", &scratch.commit_db, &format!("SELECT VALUE fence FROM _layout_commit:{head};")).await;
-    let named = q(&cluster, "n28731", &database, "SELECT VALUE fence FROM _layout:cursor;").await;
-    assert_eq!(named.trim(), held.trim(), "the cursor does not name the commit's fence");
+    let held = q(
+        &cluster,
+        "g8000",
+        &scratch.commit_db,
+        &format!("SELECT VALUE fence FROM _layout_commit:{head};"),
+    )
+    .await;
+    let named = q(
+        &cluster,
+        "n28731",
+        &database,
+        "SELECT VALUE fence FROM _layout:cursor;",
+    )
+    .await;
+    assert_eq!(
+        named.trim(),
+        held.trim(),
+        "the cursor does not name the commit's fence"
+    );
     drop(layout);
     cluster
         .expire_lease(&format!("writer:{}", scratch.db_id))
@@ -2901,9 +3122,16 @@ async fn a_cursor_with_another_fence_is_refilled() {
     let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
         .await
         .expect("open");
-    assert_eq!(cluster.refills(), refills + 1, "a reissued commit passed as the same one");
+    assert_eq!(
+        cluster.refills(),
+        refills + 1,
+        "a reissued commit passed as the same one"
+    );
     let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
-    assert!(!rows.contains("row:77"), "the discarded commit's row stayed: {rows}");
+    assert!(
+        !rows.contains("row:77"),
+        "the discarded commit's row stayed: {rows}"
+    );
     finish(&cluster, &scratch).await;
     drop(layout);
 }
@@ -2929,17 +3157,29 @@ async fn a_refill_reads_one_commit_copy_at_the_head() {
     let commit_set = format!("{}:commit", scratch.db_id);
     let set = scratch.shards[0].set_id.clone();
     let database = scratch.shards[0].database.clone();
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     until_rows(&cluster, &scratch, &[0]).await;
     cluster.set_fault(&commit_set, "n28731", Some(Fault::HoldSend));
     for key in 1..4_i64 {
-        layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap();
+        layout
+            .write(Body::new(), vec![row_item(key, "b")])
+            .await
+            .unwrap();
     }
     until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
-    layout.refill_copy_now(&set, "n28732").await.expect("refill");
+    layout
+        .refill_copy_now(&set, "n28732")
+        .await
+        .expect("refill");
     let rows = q(&cluster, "n28732", &database, "SELECT VALUE id FROM row;").await;
     for key in 0..4 {
-        assert!(rows.contains(&format!("row:{key}")), "the refill lost row:{key}: {rows}");
+        assert!(
+            rows.contains(&format!("row:{key}")),
+            "the refill lost row:{key}: {rows}"
+        );
     }
     cluster.set_fault(&commit_set, "n28731", None);
     finish(&cluster, &scratch).await;
@@ -2971,7 +3211,9 @@ async fn replay_skips_a_failed_copy() {
         let cluster = &cluster;
         let database = database.clone();
         async move {
-            q(cluster, "n28731", &database, "SELECT * FROM row:1;").await.contains("row:1")
+            q(cluster, "n28731", &database, "SELECT * FROM row:1;")
+                .await
+                .contains("row:1")
                 && q(cluster, "n28732", &database, "SELECT * FROM row:1;")
                     .await
                     .contains("row:1")
@@ -2991,7 +3233,10 @@ async fn replay_skips_a_failed_copy() {
     cluster.set_fault(&set, "n28732", None);
     for node in ["n28731", "n28732"] {
         let n = q(&cluster, node, &database, "SELECT VALUE n FROM row:1;").await;
-        assert!(!n.contains("77"), "{node} took the commit before the replay: {n}");
+        assert!(
+            !n.contains("77"),
+            "{node} took the commit before the replay: {n}"
+        );
     }
     cluster.upsert_copy(&set, "n28732", "failed").await.unwrap();
     let layout = Layout::open(cluster.clone(), &db_id, "holder", None)
@@ -3009,7 +3254,10 @@ async fn replay_skips_a_failed_copy() {
     .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let failed = q(&cluster, "n28732", &database, "SELECT VALUE n FROM row:1;").await;
-    assert!(!failed.contains("77"), "a failed copy took the replay: {failed}");
+    assert!(
+        !failed.contains("77"),
+        "a failed copy took the replay: {failed}"
+    );
     finish(&cluster, &scratch).await;
     drop(layout);
 }
@@ -3895,10 +4143,20 @@ async fn refill_switches_every_copy_together() {
                 database,
                 "{node} switched before every copy was built"
             );
-            let live = raw(&cluster, node, node_url(node), NS, &database, "SELECT * FROM row;")
-                .await
-                .unwrap();
-            assert!(!live.contains("k0"), "{node} live database was filled in place: {live}");
+            let live = raw(
+                &cluster,
+                node,
+                node_url(node),
+                NS,
+                &database,
+                "SELECT * FROM row;",
+            )
+            .await
+            .unwrap();
+            assert!(
+                !live.contains("k0"),
+                "{node} live database was filled in place: {live}"
+            );
             let built = built_databases(&cluster, node, node_url(node), NS, &database)
                 .await
                 .unwrap()
@@ -3909,10 +4167,20 @@ async fn refill_switches_every_copy_together() {
                 built.starts_with(&format!("{database}__{node}__f")),
                 "{node} built {built}: the name carries no fence"
             );
-            let side = raw(&cluster, node, node_url(node), NS, &built, "SELECT * FROM row;")
-                .await
-                .unwrap();
-            assert!(side.contains("row:0"), "{node} second database is not filled: {side}");
+            let side = raw(
+                &cluster,
+                node,
+                node_url(node),
+                NS,
+                &built,
+                "SELECT * FROM row;",
+            )
+            .await
+            .unwrap();
+            assert!(
+                side.contains("row:0"),
+                "{node} second database is not filled: {side}"
+            );
         }
         layout.hold_switch(false);
     };
@@ -3926,9 +4194,26 @@ async fn refill_switches_every_copy_together() {
         );
         let rows = q(&cluster, node, &database, "SELECT * FROM row;").await;
         assert!(rows.contains("row:0"), "{node} {rows}");
-        let cursor = q(&cluster, node, &database, "SELECT VALUE commit FROM _layout:cursor;").await;
-        assert!(!cursor.trim_matches(|c| c == '[' || c == ']').is_empty(), "{node} cursor {cursor}");
-        let gone = raw(&cluster, node, node_url(node), NS, &database, "INFO FOR DB;").await;
+        let cursor = q(
+            &cluster,
+            node,
+            &database,
+            "SELECT VALUE commit FROM _layout:cursor;",
+        )
+        .await;
+        assert!(
+            !cursor.trim_matches(|c| c == '[' || c == ']').is_empty(),
+            "{node} cursor {cursor}"
+        );
+        let gone = raw(
+            &cluster,
+            node,
+            node_url(node),
+            NS,
+            &database,
+            "INFO FOR DB;",
+        )
+        .await;
         assert!(
             gone.is_err() || !gone.as_deref().unwrap_or("").contains("row"),
             "{node} previous database stayed: {gone:?}"
@@ -4096,7 +4381,10 @@ async fn the_monitor_probe_keeps_its_own_socket() {
     until("monitor holds the lease", || async { monitor.holds() }).await;
     let probes = monitor.probes();
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert!(monitor.probes() >= probes + 5, "the monitor stopped probing");
+    assert!(
+        monitor.probes() >= probes + 5,
+        "the monitor stopped probing"
+    );
     let nodes = cluster.nodes().await.unwrap();
     let state = nodes
         .iter()
@@ -4131,7 +4419,10 @@ async fn the_sweep_reads_at_once_and_skips_down_nodes() {
     )
     .await;
     for key in 0..4_i64 {
-        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+        layout
+            .write(Body::new(), vec![row_item(key, "a")])
+            .await
+            .unwrap();
     }
     // The first sweep reads every copy; the slow ones come after it.
     layout.sweep_now().await.unwrap();
@@ -4176,7 +4467,13 @@ fn copy_state_of(copies: &[surrealastic::CopyRow], node: &str) -> String {
 }
 
 async fn shard_position(cluster: &Cluster, node: &str, database: &str) -> i64 {
-    let text = q(cluster, node, database, "SELECT VALUE applied_lsn FROM _repl:state;").await;
+    let text = q(
+        cluster,
+        node,
+        database,
+        "SELECT VALUE applied_lsn FROM _repl:state;",
+    )
+    .await;
     text.trim_matches(|c: char| !c.is_ascii_digit())
         .parse()
         .unwrap_or(0)
@@ -4196,10 +4493,16 @@ async fn a_catch_up_stops_when_its_node_goes_down() {
     let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
     let layout = Arc::new(layout);
     let shard = &scratch.shards[0];
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     cluster.set_fault(&shard.set_id, "n28732", Some(Fault::DropConnection));
     for key in 1..5_i64 {
-        layout.write(Body::new(), vec![row_item(key, "a")]).await.unwrap();
+        layout
+            .write(Body::new(), vec![row_item(key, "a")])
+            .await
+            .unwrap();
     }
     until(":28732 lagging", || async {
         copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "lagging"
@@ -4226,9 +4529,14 @@ async fn a_catch_up_stops_when_its_node_goes_down() {
         layout.down_for("n28732").is_some()
     })
     .await;
-    layout.write(Body::new(), vec![row_item(9, "b")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(9, "b")])
+        .await
+        .unwrap();
     cluster.set_fault(&shard.set_id, "n28732", None);
-    let _ = tokio::time::timeout(Duration::from_secs(10), job).await.expect("job ended");
+    let _ = tokio::time::timeout(Duration::from_secs(10), job)
+        .await
+        .expect("job ended");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let reached = shard_position(&cluster, "n28732", &shard.database).await;
     let head = shard_position(&cluster, "n28731", &shard.database).await;
@@ -4272,7 +4580,10 @@ async fn a_stale_down_row_gives_way_to_the_layout_probe() {
     let cluster = Cluster::connect(&world().pg, fast).await.expect("cluster");
     let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
     let shard = &scratch.shards[0];
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     // The probe has reached :28732 for longer than `REPL_DOWN_MS` before the
     // row changes. That reach does not count: the new `down` still holds.
     tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -4285,7 +4596,10 @@ async fn a_stale_down_row_gives_way_to_the_layout_probe() {
     })
     .await;
     let marked = Instant::now();
-    layout.write(Body::new(), vec![row_item(1, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(1, "a")])
+        .await
+        .unwrap();
     until(":28732 back in sync", || async {
         copy_state_of(&cluster.copies(&shard.set_id).await.unwrap(), "n28732") == "in_sync"
     })
@@ -4366,7 +4680,10 @@ async fn a_held_probe_round_does_not_delay_a_down() {
     let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
     let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
     let shard = &scratch.shards[0];
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     cluster
         .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "suspect")
         .await
@@ -4377,7 +4694,10 @@ async fn a_held_probe_round_does_not_delay_a_down() {
         .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
         .await
         .unwrap();
-    until("the up woke the probe task", || async { layout.probe_waiting() }).await;
+    until("the up woke the probe task", || async {
+        layout.probe_waiting()
+    })
+    .await;
     cluster
         .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "down")
         .await
@@ -4419,8 +4739,13 @@ async fn layouts_share_one_listener() {
     let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
     let (first, one) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
     let (second, two) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
-    let router = surrealastic::Router::start(cluster.clone()).await.expect("router");
-    until("the listener is up", || async { cluster.map_listens() >= 1 }).await;
+    let router = surrealastic::Router::start(cluster.clone())
+        .await
+        .expect("router");
+    until("the listener is up", || async {
+        cluster.map_listens() >= 1
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(cluster.map_listens(), 1, "more than one listener");
     let loads = cluster.node_loads();
@@ -4467,7 +4792,10 @@ async fn the_sweep_forgets_copies_it_no_longer_sweeps() {
     quiet.sweep = Duration::ZERO;
     let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
     let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     layout.sweep_now().await.unwrap();
     // The commit set on g8000, and the shard on both search nodes.
     assert_eq!(layout.swept_copies(), 3);
@@ -4480,7 +4808,11 @@ async fn the_sweep_forgets_copies_it_no_longer_sweeps() {
     })
     .await;
     layout.sweep_now().await.unwrap();
-    assert_eq!(layout.swept_copies(), 2, "a skipped copy stayed in the sweep");
+    assert_eq!(
+        layout.swept_copies(),
+        2,
+        "a skipped copy stayed in the sweep"
+    );
     cluster
         .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
         .await
@@ -4507,7 +4839,10 @@ async fn the_sweep_stores_a_written_copy_without_reading_it() {
     let cluster = Cluster::connect(&world().pg, quiet).await.expect("cluster");
     let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
     let shard = &scratch.shards[0];
-    layout.write(Body::new(), vec![row_item(0, "a")]).await.unwrap();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
     layout.sweep_now().await.unwrap();
     let stored = |cluster: Cluster, set_id: String| async move {
         cluster
@@ -4520,10 +4855,16 @@ async fn the_sweep_stores_a_written_copy_without_reading_it() {
             .unwrap()
     };
     let before = stored(cluster.clone(), shard.set_id.clone()).await;
-    assert_eq!(before, shard_position(&cluster, "n28731", &shard.database).await);
+    assert_eq!(
+        before,
+        shard_position(&cluster, "n28731", &shard.database).await
+    );
     cluster.slow_maintenance("n28731", Some(Duration::from_secs(2)));
     for key in 1..4_i64 {
-        layout.write(Body::new(), vec![row_item(key, "b")]).await.unwrap();
+        layout
+            .write(Body::new(), vec![row_item(key, "b")])
+            .await
+            .unwrap();
     }
     // A write returns once one copy acks, so this copy's last reply can land
     // just after a sweep; the next sweep stores it. Every sweep here reads
@@ -4540,7 +4881,10 @@ async fn the_sweep_stores_a_written_copy_without_reading_it() {
         after = stored(cluster.clone(), shard.set_id.clone()).await;
     }
     cluster.slow_maintenance("n28731", None);
-    assert_eq!(after, shard_position(&cluster, "n28731", &shard.database).await);
+    assert_eq!(
+        after,
+        shard_position(&cluster, "n28731", &shard.database).await
+    );
     finish(&cluster, &scratch).await;
     drop(layout);
 }
@@ -4551,7 +4895,9 @@ async fn the_sweep_stores_a_written_copy_without_reading_it() {
 #[tokio::test]
 async fn degenerate_map_rows_are_refused() {
     let _guard = gate().await;
-    let cluster = Cluster::connect(&world().pg, config()).await.expect("cluster");
+    let cluster = Cluster::connect(&world().pg, config())
+        .await
+        .expect("cluster");
     let pool = sqlx::PgPool::connect(&world().pg).await.expect("pg");
     let (layout, scratch) = scratch(&cluster, &[vec!["n28731"]], None, None).await;
     let commit_set = format!("{}:commit", scratch.db_id);
@@ -4571,7 +4917,10 @@ async fn degenerate_map_rows_are_refused() {
         .await
         .expect_err("upsert_set must refuse ack = 0")
         .to_string();
-    assert!(err.contains(&bad_set.set_id) && err.contains("ack 0"), "{err}");
+    assert!(
+        err.contains(&bad_set.set_id) && err.contains("ack 0"),
+        "{err}"
+    );
 
     // DDL CHECK constraints reject `ack = 0` and `shard_count = 0`.
     let err = sqlx::query("UPDATE repl_set SET ack = 0 WHERE set_id = $1")

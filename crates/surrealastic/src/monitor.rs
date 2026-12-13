@@ -95,7 +95,11 @@ impl Monitor {
             probes: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         });
-        let task = tokio::spawn(run(cluster.clone(), holder.to_string(), Arc::clone(&shared)));
+        let task = tokio::spawn(run(
+            cluster.clone(),
+            holder.to_string(),
+            Arc::clone(&shared),
+        ));
         Ok(Self {
             shared,
             task: Some(task),
@@ -123,7 +127,8 @@ impl Monitor {
         }
         if self.shared.held.load(Ordering::Relaxed) {
             let fence = self.shared.fence.load(Ordering::Relaxed);
-            let _ = store::release_lease(self.cluster.pool(), MONITOR_LEASE, &self.holder, fence).await;
+            let _ =
+                store::release_lease(self.cluster.pool(), MONITOR_LEASE, &self.holder, fence).await;
         }
     }
 }
@@ -138,9 +143,18 @@ async fn run(cluster: Cluster, holder: String, shared: Arc<Shared>) {
         // two monitors never run at once.
         let due = renewed.map_or(true, |at| at.elapsed() >= config.renew);
         if due {
-            match store::claim_lease(cluster.pool(), MONITOR_LEASE, &holder, config.lease.as_secs_f64()).await {
+            match store::claim_lease(
+                cluster.pool(),
+                MONITOR_LEASE,
+                &holder,
+                config.lease.as_secs_f64(),
+            )
+            .await
+            {
                 Ok(Some((fence, _))) => {
-                    if !shared.held.swap(true, Ordering::Relaxed) || shared.fence.load(Ordering::Relaxed) != fence {
+                    if !shared.held.swap(true, Ordering::Relaxed)
+                        || shared.fence.load(Ordering::Relaxed) != fence
+                    {
                         // A fresh hold: every node starts with a good probe now.
                         seen.clear();
                     }
@@ -175,7 +189,17 @@ async fn tick(
     // A drained node holds nothing: it is `removed`, and its row stays so the
     // id is never reused (step 12). Only while this monitor holds the lease.
     for node in store::drained_nodes(cluster.pool()).await? {
-        if store::set_node_state(cluster.pool(), &node, "draining", "removed", MONITOR_LEASE, holder, fence).await? {
+        if store::set_node_state(
+            cluster.pool(),
+            &node,
+            "draining",
+            "removed",
+            MONITOR_LEASE,
+            holder,
+            fence,
+        )
+        .await?
+        {
             eprintln!("surrealastic: monitor: node {node} draining -> removed");
         }
     }
@@ -210,7 +234,17 @@ async fn tick(
         let Some(to) = next_state(&state, good, entry.missed, entry.good_at.elapsed(), down) else {
             continue;
         };
-        if store::set_node_state(cluster.pool(), &node, &state, to, MONITOR_LEASE, holder, fence).await? {
+        if store::set_node_state(
+            cluster.pool(),
+            &node,
+            &state,
+            to,
+            MONITOR_LEASE,
+            holder,
+            fence,
+        )
+        .await?
+        {
             eprintln!("surrealastic: monitor: node {node} {state} -> {to}");
         }
     }
@@ -242,7 +276,12 @@ async fn probe_node(cluster: &Cluster, conns: &Conns, node: &str, url: &str) -> 
     };
     let read = tokio::time::timeout(
         PROBE_READ,
-        crate::link::query_json(&conn, &namespace, &database, "SELECT VALUE applied_lsn FROM _repl:state;"),
+        crate::link::query_json(
+            &conn,
+            &namespace,
+            &database,
+            "SELECT VALUE applied_lsn FROM _repl:state;",
+        ),
     )
     .await;
     let good = match read {

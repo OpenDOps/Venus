@@ -243,6 +243,10 @@ impl Body {
         self.statements.is_empty()
     }
 
+    pub(crate) fn statements(&self) -> &[String] {
+        &self.statements
+    }
+
     pub(crate) fn byte_len(&self) -> u32 {
         let sql: usize = self.statements.iter().map(String::len).sum();
         let params = serde_json::to_vec(&self.params)

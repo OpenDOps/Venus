@@ -698,14 +698,22 @@ mod tests {
         let ok = r#"[{"result":null,"status":"OK","time":"1µs"}]"#;
         assert!(!super::import_failed(ok));
         let element = r#"[{"result":null,"status":"OK","time":"1µs"},{"result":"The field 'rids[*]' already exists","status":"ERR","time":"1µs"}]"#;
-        assert!(!super::import_failed(element), "SurrealDB's own re-declared element field");
+        assert!(
+            !super::import_failed(element),
+            "SurrealDB's own re-declared element field"
+        );
         let edges = r#"[{"result":"The field 'in' already exists","status":"ERR","time":"1µs"},{"result":"The field 'out' already exists","status":"ERR","time":"1µs"}]"#;
-        assert!(!super::import_failed(edges), "a relation table's own in and out (step 13)");
+        assert!(
+            !super::import_failed(edges),
+            "a relation table's own in and out (step 13)"
+        );
         let field = r#"[{"result":"The field 'rids' already exists","status":"ERR","time":"1µs"}]"#;
         assert!(super::import_failed(field));
-        let inner = r#"[{"result":"The field 'inbound' already exists","status":"ERR","time":"1µs"}]"#;
+        let inner =
+            r#"[{"result":"The field 'inbound' already exists","status":"ERR","time":"1µs"}]"#;
         assert!(super::import_failed(inner));
-        let data = r#"[{"result":"Database record `row:1` already exists","status":"ERR","time":"1µs"}]"#;
+        let data =
+            r#"[{"result":"Database record `row:1` already exists","status":"ERR","time":"1µs"}]"#;
         assert!(super::import_failed(data));
         assert!(super::import_failed(r#"not json "status":"ERR""#));
     }
@@ -750,8 +758,16 @@ mod tests {
     #[test]
     fn request_parses_bracketed_ipv6_authority() {
         let config = Config::from_env();
-        let req = Request::new(&config, "http://[::1]:8000", "GET", "/version", "search", "main", None)
-            .expect("bracketed IPv6 URL");
+        let req = Request::new(
+            &config,
+            "http://[::1]:8000",
+            "GET",
+            "/version",
+            "search",
+            "main",
+            None,
+        )
+        .expect("bracketed IPv6 URL");
         assert_eq!(req.host, "::1");
         assert_eq!(req.port, 8000);
         assert!(

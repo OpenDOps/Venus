@@ -489,7 +489,11 @@ impl Cluster {
         // A held slot is renewed every third of this, so it can be short: a
         // slot whose holder crashed, or whose release did not run because its
         // runtime was shutting down, frees itself within 10 s.
-        let ttl = self.inner.config.lease.min(std::time::Duration::from_secs(10));
+        let ttl = self
+            .inner
+            .config
+            .lease
+            .min(std::time::Duration::from_secs(10));
         let holder = format!("pid-{}", std::process::id());
         let token = i64::try_from(
             std::time::SystemTime::now()
@@ -502,14 +506,25 @@ impl Cluster {
             ^ i64::from(std::process::id());
         let mut wait = std::time::Duration::from_millis(100);
         let slot = loop {
-            match store::take_build_slot(self.pool(), node, slots, &holder, token, ttl.as_secs_f64()).await {
+            match store::take_build_slot(
+                self.pool(),
+                node,
+                slots,
+                &holder,
+                token,
+                ttl.as_secs_f64(),
+            )
+            .await
+            {
                 Ok(Some(slot)) => break slot,
                 Ok(None) => {
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(std::time::Duration::from_secs(2));
                 }
                 Err(err) => {
-                    eprintln!("surrealastic: build slot {node}: {err:#}; building on this process's cap");
+                    eprintln!(
+                        "surrealastic: build slot {node}: {err:#}; building on this process's cap"
+                    );
                     return None;
                 }
             }
@@ -519,13 +534,16 @@ impl Cluster {
         let renew = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(ttl / 3).await;
-                match store::renew_build_slot(&pool, &node_id, slot, token, ttl.as_secs_f64()).await {
+                match store::renew_build_slot(&pool, &node_id, slot, token, ttl.as_secs_f64()).await
+                {
                     Ok(true) => {}
                     Ok(false) => {
                         eprintln!("surrealastic: build slot {node_id}/{slot} expired while held");
                         return;
                     }
-                    Err(err) => eprintln!("surrealastic: renew build slot {node_id}/{slot}: {err:#}"),
+                    Err(err) => {
+                        eprintln!("surrealastic: renew build slot {node_id}/{slot}: {err:#}")
+                    }
                 }
             }
         });
@@ -768,7 +786,12 @@ impl Cluster {
     /// Test hook: leave a copy `failed` with `reason` (`divergent`, `version`,
     /// `refused_again`), as a previous writer would.
     #[cfg(feature = "fault")]
-    pub async fn mark_failed(&self, set_id: &str, node_id: &str, reason: &str) -> anyhow::Result<()> {
+    pub async fn mark_failed(
+        &self,
+        set_id: &str,
+        node_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
         let reason = match reason {
             "divergent" => store::FailReason::Divergent,
             "version" => store::FailReason::Version,
@@ -819,13 +842,17 @@ impl Cluster {
     /// Test hook: row checks that found a copy differing.
     #[cfg(feature = "fault")]
     pub fn row_mismatches(&self) -> u64 {
-        self.inner.row_mismatches.load(std::sync::atomic::Ordering::Relaxed)
+        self.inner
+            .row_mismatches
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test hook: log size alerts logged.
     #[cfg(feature = "fault")]
     pub fn log_alerts(&self) -> u64 {
-        self.inner.log_alerts.load(std::sync::atomic::Ordering::Relaxed)
+        self.inner
+            .log_alerts
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test hook point: a refill holds `rows` items of one page.
@@ -1212,10 +1239,10 @@ impl Cluster {
             match tokio::time::timeout(crate::layout::PROBE_DIAL, self.maint_conn(node_id, url))
                 .await
             {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => return Err(err),
-            Err(_) => anyhow::bail!("maintenance read on {node_id} timed out"),
-        };
+                Ok(Ok(conn)) => conn,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => anyhow::bail!("maintenance read on {node_id} timed out"),
+            };
         let run = async {
             #[cfg(feature = "fault")]
             if sql == "INFO FOR DB;" {
@@ -1261,10 +1288,10 @@ impl Cluster {
             match tokio::time::timeout(crate::layout::PROBE_DIAL, self.maint_conn(node_id, url))
                 .await
             {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => return Err(err),
-            Err(_) => anyhow::bail!("maintenance statement on {node_id} timed out"),
-        };
+                Ok(Ok(conn)) => conn,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => anyhow::bail!("maintenance statement on {node_id} timed out"),
+            };
         let run = async {
             #[cfg(feature = "fault")]
             {
@@ -1329,7 +1356,9 @@ impl Cluster {
     /// Test hook: dials of maintenance connections.
     #[cfg(feature = "fault")]
     pub fn maint_dials(&self) -> u64 {
-        self.inner.maint_dials.load(std::sync::atomic::Ordering::Relaxed)
+        self.inner
+            .maint_dials
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test hook: make `maint_json(..., "INFO FOR DB;")` on `node_id` return
@@ -1595,7 +1624,13 @@ impl Cluster {
     /// Join a node (step 12). Its id is the next free value of
     /// `repl_node_seq`; ids are never reused. Every writer places copies on it
     /// where it is now a home.
-    pub async fn join_node(&self, pool_name: &str, url: &str, zone: &str, weight: i32) -> anyhow::Result<String> {
+    pub async fn join_node(
+        &self,
+        pool_name: &str,
+        url: &str,
+        zone: &str,
+        weight: i32,
+    ) -> anyhow::Result<String> {
         store::join_node(self.pool(), pool_name, url, zone, weight).await
     }
 

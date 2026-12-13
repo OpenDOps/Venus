@@ -385,7 +385,12 @@ pub async fn renew_build_slot(
 }
 
 /// Free a build slot this holder still has.
-pub async fn release_build_slot(pool: &PgPool, node_id: &str, slot: i32, token: i64) -> anyhow::Result<()> {
+pub async fn release_build_slot(
+    pool: &PgPool,
+    node_id: &str,
+    slot: i32,
+    token: i64,
+) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM repl_build WHERE node_id = $1 AND slot = $2 AND token = $3")
         .bind(node_id)
         .bind(slot)
@@ -399,7 +404,12 @@ pub async fn release_build_slot(pool: &PgPool, node_id: &str, slot: i32, token: 
 /// Give the lease up at once: this holder took it back with a fence it does
 /// not use (another holder had it in between). Only while it still holds
 /// that fence.
-pub async fn release_lease(pool: &PgPool, name: &str, holder: &str, fence: i64) -> anyhow::Result<()> {
+pub async fn release_lease(
+    pool: &PgPool,
+    name: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE repl_lease SET lease_until = now() - interval '1 second'
           WHERE name = $1 AND holder = $2 AND fence = $3",
@@ -703,7 +713,10 @@ pub async fn load_node_ages(pool: &PgPool) -> anyhow::Result<Vec<(String, String
 
 /// `(namespace, database)` of one copy on `node_id`: the database the monitor
 /// reads `_repl:state` from. `None` when the node holds no copy.
-pub async fn node_database(pool: &PgPool, node_id: &str) -> anyhow::Result<Option<(String, String)>> {
+pub async fn node_database(
+    pool: &PgPool,
+    node_id: &str,
+) -> anyhow::Result<Option<(String, String)>> {
     sqlx::query_as::<_, (String, String)>(
         "SELECT s.namespace, COALESCE(c.database, s.database)
            FROM repl_copy c JOIN repl_set s ON s.set_id = c.set_id
@@ -838,18 +851,21 @@ pub async fn pool_health(pool: &PgPool, pool_name: &str) -> anyhow::Result<Healt
     .fetch_all(pool)
     .await
     .context("pool health")?;
-    Ok(worst_health(rows.into_iter().map(|(copies, ack, in_sync_on_up)| {
-        crate::place::set_health(copies as u32, ack as u32, in_sync_on_up as u32)
-    })))
+    Ok(worst_health(rows.into_iter().map(
+        |(copies, ack, in_sync_on_up)| {
+            crate::place::set_health(copies as u32, ack as u32, in_sync_on_up as u32)
+        },
+    )))
 }
 
 /// Red over yellow over green. Green for none.
 pub(crate) fn worst_health(all: impl IntoIterator<Item = Health>) -> Health {
-    all.into_iter().fold(Health::Green, |worst, health| match (worst, health) {
-        (Health::Red, _) | (_, Health::Red) => Health::Red,
-        (Health::Yellow, _) | (_, Health::Yellow) => Health::Yellow,
-        _ => Health::Green,
-    })
+    all.into_iter()
+        .fold(Health::Green, |worst, health| match (worst, health) {
+            (Health::Red, _) | (_, Health::Red) => Health::Red,
+            (Health::Yellow, _) | (_, Health::Yellow) => Health::Yellow,
+            _ => Health::Green,
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -1124,16 +1140,15 @@ pub async fn switch_copy_databases(
     }
     let mut changed = 0;
     for (node_id, database) in targets {
-        changed += sqlx::query(
-            "UPDATE repl_copy SET database = $3 WHERE set_id = $1 AND node_id = $2",
-        )
-        .bind(set_id)
-        .bind(node_id)
-        .bind(database)
-        .execute(&mut *tx)
-        .await
-        .context("switch copy database")?
-        .rows_affected();
+        changed +=
+            sqlx::query("UPDATE repl_copy SET database = $3 WHERE set_id = $1 AND node_id = $2")
+                .bind(set_id)
+                .bind(node_id)
+                .bind(database)
+                .execute(&mut *tx)
+                .await
+                .context("switch copy database")?
+                .rows_affected();
     }
     if changed != targets.len() as u64 {
         tx.rollback().await.ok();
@@ -1261,7 +1276,12 @@ pub async fn upsert_layout(pool: &PgPool, row: &LayoutRow) -> anyhow::Result<()>
 }
 
 /// Move the layout to epoch `to`, only while it is still at `from` (review H7).
-pub async fn set_layout_epoch(pool: &PgPool, db_id: &str, from: i32, to: i32) -> anyhow::Result<bool> {
+pub async fn set_layout_epoch(
+    pool: &PgPool,
+    db_id: &str,
+    from: i32,
+    to: i32,
+) -> anyhow::Result<bool> {
     let changed = sqlx::query("UPDATE layout_db SET epoch = $3 WHERE db_id = $1 AND epoch = $2")
         .bind(db_id)
         .bind(from)
@@ -1359,8 +1379,14 @@ mod health_tests {
     fn worst_wins() {
         assert_eq!(worst_health([]), Health::Green);
         assert_eq!(worst_health([Health::Green, Health::Green]), Health::Green);
-        assert_eq!(worst_health([Health::Green, Health::Yellow]), Health::Yellow);
-        assert_eq!(worst_health([Health::Red, Health::Yellow, Health::Green]), Health::Red);
+        assert_eq!(
+            worst_health([Health::Green, Health::Yellow]),
+            Health::Yellow
+        );
+        assert_eq!(
+            worst_health([Health::Red, Health::Yellow, Health::Green]),
+            Health::Red
+        );
         assert_eq!(worst_health([Health::Yellow, Health::Red]), Health::Red);
     }
 

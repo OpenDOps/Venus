@@ -1185,7 +1185,15 @@ async fn body_error_with_guard_word_does_not_fence_writer() {
         at: "2026-12-12T00:00:00Z".into(),
         body: Body::new().upsert("typed:1", serde_json::json!({ "level": "fenced" })),
     };
-    let res = apply(&cluster, &copy.node_id, &copy.url, "search", &database, &bad_type).await;
+    let res = apply(
+        &cluster,
+        &copy.node_id,
+        &copy.url,
+        "search",
+        &database,
+        &bad_type,
+    )
+    .await;
     assert!(
         res.is_err(),
         "E3a: type error echoing `fenced` must return Err, got: {res:?}"

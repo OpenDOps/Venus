@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 
 use surrealastic::{
     apply, built_database, built_databases, log_ids, raw, remove_database, repl_state_row,
-    shard_set_id, ApplyStatus, Body, BoxFut,
-    Cluster, Config, Entry, Fault, Health, Item, Layout, LayoutRow, Owner, SetRow, SnapshotStage,
-    Writer, BASE_TAG, HOLE_TAG,
+    shard_set_id, ApplyStatus, Body, BoxFut, Cluster, Config, Entry, Fault, Health, Item, Layout,
+    LayoutRow, Owner, SetRow, SnapshotStage, Writer, BASE_TAG, HOLE_TAG,
 };
 
 const A: (&str, &str) = ("n28731", "http://127.0.0.1:28731");
@@ -1129,7 +1128,10 @@ async fn a_stale_rebuild_does_not_remove_the_new_database() {
         .await
         .expect("mark lagging");
     let result = stale.catch_up(&set_id).await;
-    assert!(result.is_err(), "a writer without the lease finished a rebuild");
+    assert!(
+        result.is_err(),
+        "a writer without the lease finished a rebuild"
+    );
     assert!(
         cluster.snapshots() > shots,
         "the old writer never reached its snapshot"
@@ -2008,7 +2010,9 @@ async fn an_inherited_refused_copy_is_repaired() {
         B.1,
         NS,
         &live_b,
-        &format!("DELETE _repl_log:3; UPDATE _repl:state SET applied_lsn = 2, applied_fence = {fence2};"),
+        &format!(
+            "DELETE _repl_log:3; UPDATE _repl:state SET applied_lsn = 2, applied_fence = {fence2};"
+        ),
     )
     .await
     .unwrap();
@@ -2044,13 +2048,22 @@ async fn an_inherited_divergent_copy_is_rebuilt() {
         .unwrap();
     // Its rows no longer match: only a rebuild brings them back.
     let live_b = live(&cluster, B.0, &database).await;
-    raw(&cluster, B.0, B.1, NS, &live_b, "DELETE item;").await.unwrap();
-    cluster.mark_failed(&set_id, B.0, "divergent").await.unwrap();
+    raw(&cluster, B.0, B.1, NS, &live_b, "DELETE item;")
+        .await
+        .unwrap();
+    cluster
+        .mark_failed(&set_id, B.0, "divergent")
+        .await
+        .unwrap();
     let shots = cluster.snapshots();
     let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
     until_in_sync(&cluster, &set_id, &database, 5).await;
     copies_agree(&cluster, &set_id, &database, 5).await;
-    assert_eq!(cluster.snapshots(), shots + 1, "rebuilt more than once, or not by snapshot");
+    assert_eq!(
+        cluster.snapshots(),
+        shots + 1,
+        "rebuilt more than once, or not by snapshot"
+    );
     drop(next);
     drop_set(&cluster, &database).await;
 }
@@ -2080,9 +2093,20 @@ async fn an_inherited_version_failure_is_left() {
     write_n(&next, &set_id, 4, 5).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(state(&cluster, &set_id, B.0).await, "failed");
-    assert_eq!(reason(&cluster, &set_id, B.0).await.as_deref(), Some("version"));
-    assert_eq!(cluster.snapshots(), shots, "a version failure was snapshotted");
-    assert_eq!(cluster.sends_to(&set_id, B.0), sent, "a version failure was sent entries");
+    assert_eq!(
+        reason(&cluster, &set_id, B.0).await.as_deref(),
+        Some("version")
+    );
+    assert_eq!(
+        cluster.snapshots(),
+        shots,
+        "a version failure was snapshotted"
+    );
+    assert_eq!(
+        cluster.sends_to(&set_id, B.0),
+        sent,
+        "a version failure was sent entries"
+    );
     drop(next);
     drop_set(&cluster, &database).await;
 }
@@ -2168,7 +2192,10 @@ async fn a_renew_after_another_holder_stops_and_releases() {
     cluster.fail_renews(0);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !writer.is_stopped() {
-        assert!(Instant::now() < deadline, "a renew with a newer fence did not stop the writer");
+        assert!(
+            Instant::now() < deadline,
+            "a renew with a newer fence did not stop the writer"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let next = cluster
@@ -3007,16 +3034,27 @@ async fn a_claim_after_a_postgres_restore_raises_its_fence() {
     // The copies remember a fence the restored lease row has never handed out.
     for node in [A, B] {
         let live = live(&cluster, node.0, &database).await;
-        raw(&cluster, node.0, node.1, NS, &live, "UPDATE _repl:state SET fence = 40;")
-            .await
-            .unwrap();
+        raw(
+            &cluster,
+            node.0,
+            node.1,
+            NS,
+            &live,
+            "UPDATE _repl:state SET fence = 40;",
+        )
+        .await
+        .unwrap();
     }
     let next = cluster
         .claim(&set_id, "w2")
         .await
         .expect("a claim after a restore")
         .expect("lease");
-    assert!(next.fence() > 40, "fence {} did not pass the stored 40", next.fence());
+    assert!(
+        next.fence() > 40,
+        "fence {} did not pass the stored 40",
+        next.fence()
+    );
     assert_eq!(timeout_write(&next, &set_id, 4).await.unwrap(), 4);
     assert_eq!(
         state_number(&cluster, A, &database, "fence").await,
@@ -3142,7 +3180,11 @@ async fn a_swept_position_does_not_stand_in_for_a_wiped_copy() {
             .map(|copy| copy.applied_lsn)
             .unwrap()
     };
-    assert_eq!(stored(cluster.clone(), set_id.clone()).await, 3, "the sweep did not store :28732");
+    assert_eq!(
+        stored(cluster.clone(), set_id.clone()).await,
+        3,
+        "the sweep did not store :28732"
+    );
     first.stop_renew();
     drop(first);
     cluster
@@ -3167,7 +3209,11 @@ async fn a_swept_position_does_not_stand_in_for_a_wiped_copy() {
         "the wiped copy was replayed from its stored position, not rebuilt"
     );
     next.sweep_positions().await.expect("sweep");
-    assert_eq!(stored(cluster.clone(), set_id.clone()).await, 4, "the sweep did not store :28732 again");
+    assert_eq!(
+        stored(cluster.clone(), set_id.clone()).await,
+        4,
+        "the sweep did not store :28732 again"
+    );
     drop(next);
     drop_set(&cluster, &database).await;
 }
@@ -3263,7 +3309,13 @@ async fn the_build_cap_holds_across_processes() {
     let (first_set, first_db) = plain_set(&first_process, 1).await;
     let (second_set, second_db) = plain_set(&second_process, 1).await;
     let first = std::sync::Arc::new(first_process.claim(&first_set, "w").await.unwrap().unwrap());
-    let second = std::sync::Arc::new(second_process.claim(&second_set, "w").await.unwrap().unwrap());
+    let second = std::sync::Arc::new(
+        second_process
+            .claim(&second_set, "w")
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     trimmed_and_wiped(&first_process, &first, &first_set, &first_db).await;
     trimmed_and_wiped(&second_process, &second, &second_set, &second_db).await;
     first_process.hold_snapshot_at(Some(SnapshotStage::L0));
@@ -3381,7 +3433,11 @@ async fn the_log_size_byte_alert() {
     write_n(&writer, &set_id, 2, 8).await;
     writer.retain(&set_id).await.unwrap();
     writer.retain(&set_id).await.unwrap();
-    assert_eq!(cluster.log_alerts(), 1, "the byte alert was not logged once");
+    assert_eq!(
+        cluster.log_alerts(),
+        1,
+        "the byte alert was not logged once"
+    );
     drop(writer);
     drop_set(&cluster, &database).await;
 }
@@ -3397,11 +3453,26 @@ async fn rows_that_differ_are_found_and_rebuilt() {
     let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
     write_n(&writer, &set_id, 1, 5).await;
     until_in_sync(&cluster, &set_id, &database, 5).await;
-    assert!(writer.verify_rows(&set_id).await.unwrap().is_empty(), "matching rows were flagged");
+    assert!(
+        writer.verify_rows(&set_id).await.unwrap().is_empty(),
+        "matching rows were flagged"
+    );
     let live_b = live(&cluster, B.0, &database).await;
-    raw(&cluster, B.0, B.1, NS, &live_b, "UPDATE item:1 SET n = 999;").await.unwrap();
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &live_b,
+        "UPDATE item:1 SET n = 999;",
+    )
+    .await
+    .unwrap();
     let shots = cluster.snapshots();
-    assert_eq!(writer.verify_rows(&set_id).await.unwrap(), vec![B.0.to_string()]);
+    assert_eq!(
+        writer.verify_rows(&set_id).await.unwrap(),
+        vec![B.0.to_string()]
+    );
     assert_eq!(cluster.row_mismatches(), 1);
     let deadline = Instant::now() + Duration::from_secs(30);
     while cluster.snapshots() == shots || state(&cluster, &set_id, B.0).await != "in_sync" {
@@ -5736,7 +5807,14 @@ async fn node_ids_sort_numerically() {
         .await
         .unwrap();
     cluster
-        .upsert_node("n_alpha", &pool_name, "http://127.0.0.1:28733", "z3", 1, "up")
+        .upsert_node(
+            "n_alpha",
+            &pool_name,
+            "http://127.0.0.1:28733",
+            "z3",
+            1,
+            "up",
+        )
         .await
         .unwrap();
     cluster
@@ -5752,10 +5830,7 @@ async fn node_ids_sort_numerically() {
         .await
         .unwrap();
     for node in ["10", "2", "n_alpha"] {
-        cluster
-            .upsert_copy(&set_id, node, "in_sync")
-            .await
-            .unwrap();
+        cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
     }
 
     let copy_ids: Vec<String> = cluster
@@ -5938,8 +6013,13 @@ async fn ensure_does_not_recreate_old_database_after_switch() {
         .await
         .unwrap();
     let live_b_before = live(&cluster, B.0, &database).await;
-    raw(&cluster, B.0, B.1, NS, &live_b_before, "DELETE item;").await.unwrap();
-    cluster.mark_failed(&set_id, B.0, "divergent").await.unwrap();
+    raw(&cluster, B.0, B.1, NS, &live_b_before, "DELETE item;")
+        .await
+        .unwrap();
+    cluster
+        .mark_failed(&set_id, B.0, "divergent")
+        .await
+        .unwrap();
     let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
     until_in_sync(&cluster, &set_id, &database, 5).await;
 

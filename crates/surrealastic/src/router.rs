@@ -1095,7 +1095,19 @@ async fn load_map(pool: &sqlx::PgPool) -> anyhow::Result<MapSnap> {
     .fetch_all(pool)
     .await
     .context("load sets")?;
-    let copies = sqlx::query_as::<_, (String, String, String, String, String, i64, String, Option<String>)>(
+    let copies = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+        ),
+    >(
         "SELECT c.set_id, c.node_id, n.url, n.state, c.state, c.applied_lsn,
                 COALESCE(c.database, s.database), c.reason
          FROM repl_copy c

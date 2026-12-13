@@ -193,7 +193,10 @@ fn age_retention_reads_the_copys_clock() {
         "the age cutoff must be the copy's time::now()"
     );
     for clock in ["SystemTime", "iso_secs(", "epoch()"] {
-        assert!(!aged.contains(clock), "the age cutoff reads the writer's clock: {clock}");
+        assert!(
+            !aged.contains(clock),
+            "the age cutoff reads the writer's clock: {clock}"
+        );
     }
 }
 

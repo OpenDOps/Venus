@@ -199,7 +199,9 @@ mod tests {
             None
         );
         assert_eq!(
-            classify("Found 'divergent' for field `level`, with record `doc:1`, but expected a int"),
+            classify(
+                "Found 'divergent' for field `level`, with record `doc:1`, but expected a int"
+            ),
             None
         );
         assert_eq!(
@@ -226,10 +228,7 @@ mod tests {
             classify("An error occurred: __repl_divergent__"),
             Some(ApplyStatus::Divergent)
         );
-        assert_eq!(
-            classify("__repl_gap__ 5"),
-            Some(ApplyStatus::Gap { at: 5 })
-        );
+        assert_eq!(classify("__repl_gap__ 5"), Some(ApplyStatus::Gap { at: 5 }));
         assert_eq!(
             classify("An error occurred: __repl_gap__ 0"),
             Some(ApplyStatus::Gap { at: 0 })

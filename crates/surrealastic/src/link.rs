@@ -795,12 +795,7 @@ pub(crate) async fn advance_fence_bounded(
         Ok(Err(err)) => return Some(Err(anyhow::Error::from(err).context("store fence"))),
         Err(_) => return None,
     };
-    Some(
-        response
-            .check()
-            .context("store fence failed")
-            .map(|_| ()),
-    )
+    Some(response.check().context("store fence failed").map(|_| ()))
 }
 
 /// `(lsn, fence)` of `_repl_log` from `from` through `to`, one range read.
@@ -1387,7 +1382,10 @@ mod tests {
             "Found 500 for field `n`, with record `row:0`, but field must conform to: $value < 100",
             "Couldn't coerce value for field `n`",
         ] {
-            assert!(matches!(SendError::from_query(msg), SendError::Body(_)), "{msg}");
+            assert!(
+                matches!(SendError::from_query(msg), SendError::Body(_)),
+                "{msg}"
+            );
         }
     }
 
