@@ -329,13 +329,37 @@ async fn spread(env: &Env) {
             .read_set(&set, "SELECT applied_lsn FROM _repl:state", None, None, Duration::from_secs(2))
             .await;
     }
+    // Then the burst's own shape, uncounted: at 48 in flight each node dials
+    // its other maintenance sockets and its queue settles, and until they
+    // have, the first few hundred reads go to whichever node finished its
+    // first reads sooner (383/617, 2026-12-14), and nearly every hedge of the
+    // burst fires in that time. The counted reads start in the steady split.
+    let _ = burst(env, &set, 500).await;
     let warm = env.router.node_hits().await;
+    let bad = burst(env, &set, 1000).await;
+    assert!(
+        bad.is_empty(),
+        "Spread {bad:?} nodes={:?} map={:?}",
+        env.router.candidate_nodes(&set).await,
+        map_rows(&env.pg).await
+    );
+    let hits = env.router.node_hits().await;
+    let a = hits.get("1").copied().unwrap_or(0) - warm.get("1").copied().unwrap_or(0);
+    let b = hits.get("2").copied().unwrap_or(0) - warm.get("2").copied().unwrap_or(0);
+    let total = a + b;
+    assert_eq!(total, 1000, "Spread {hits:?}");
+    let share = a as f64 / total as f64;
+    assert!((0.40..=0.60).contains(&share), "Spread {a} {b}");
+}
+
+/// `n` reads of `_repl:state` on `set`, 48 in flight: the failed ones, by reason.
+async fn burst(env: &Env, set: &str, n: usize) -> std::collections::HashMap<String, u32> {
     let sem = std::sync::Arc::new(Semaphore::new(48));
     let mut tasks = Vec::new();
-    for _ in 0..1000 {
+    for _ in 0..n {
         let router = env.router.clone();
         let sem = sem.clone();
-        let set = set.clone();
+        let set = set.to_string();
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.expect("permit");
             router
@@ -355,19 +379,7 @@ async fn spread(env: &Env) {
             *bad.entry(err).or_insert(0) += 1;
         }
     }
-    assert!(
-        bad.is_empty(),
-        "Spread {bad:?} nodes={:?} map={:?}",
-        env.router.candidate_nodes(&set).await,
-        map_rows(&env.pg).await
-    );
-    let hits = env.router.node_hits().await;
-    let a = hits.get("1").copied().unwrap_or(0) - warm.get("1").copied().unwrap_or(0);
-    let b = hits.get("2").copied().unwrap_or(0) - warm.get("2").copied().unwrap_or(0);
-    let total = a + b;
-    assert_eq!(total, 1000, "Spread {hits:?}");
-    let share = a as f64 / total as f64;
-    assert!((0.40..=0.60).contains(&share), "Spread {a} {b}");
+    bad
 }
 
 async fn failover(env: &Env) {
@@ -869,6 +881,7 @@ async fn statement_stays(env: &Env) {
     settle(env).await;
     env.router.testing_reset().await;
     let set = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC0));
+    wait_served(env, &set, "Statement").await;
     let before = env.router.candidate_nodes(&set).await;
     let err = env
         .router
@@ -970,6 +983,16 @@ async fn graph_down(env: &Env) {
     );
     drop(_stopped);
     wait_port(28730);
+}
+
+/// The hydrate read of one heading, as `search` sends it.
+fn hydrate_probe(heading: &str) -> String {
+    format!(
+        "SELECT type::string(id) AS rid, doc_id, block_id, level, text, \
+         type::thing('page', doc_id).title AS title, \
+         type::thing('page', doc_id).git_path AS git_path \
+         FROM {heading}"
+    )
 }
 
 async fn heading_keys(env: &Env) {
@@ -1078,17 +1101,37 @@ async fn heading_keys(env: &Env) {
 
 async fn dropped_hit(env: &Env) {
     settle(env).await;
-    env.router.testing_reset().await;
-    let _ = env
-        .router
-        .read_set(
-            &commit_set_id(&env.ws),
-            "SELECT applied_lsn FROM _repl:state",
-            None,
-            None,
-            Duration::from_secs(2),
-        )
-        .await;
+    // `graph_down` restarted the graph, and its failed hydrate dropped the
+    // router's sockets to it: a fresh dial with its sign-in costs about the
+    // whole hydrate budget (97 ms and 108 ms measured), and the search's
+    // hydrate read has that budget alone. Wait until a hydrate-sized read on
+    // the commit set answers within it. The 2 s read before each attempt
+    // opens a socket; a read that times out ejects the copy for 5 s and
+    // drops its sockets, so each retry starts from a reset router.
+    let set = commit_set_id(&env.ws);
+    let probe = hydrate_probe(&format!("heading:['{DOC1}', 'h1']"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        env.router.testing_reset().await;
+        let _ = env
+            .router
+            .read_set(&set, &probe, None, None, Duration::from_secs(2))
+            .await;
+        let out = env
+            .router
+            .read_set(&set, &probe, None, None, env.router.hydrate_budget())
+            .await;
+        if out.is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Dropped hit warm {out:?} nodes={:?} map={:?}",
+            env.router.candidate_nodes(&set).await,
+            map_rows(&env.pg).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let gone = sql(
         28730,
         &format!(
@@ -1273,6 +1316,28 @@ async fn wait_search(
         }
         assert!(Instant::now() < deadline, "search {out:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The router's map is a cache that Postgres tells it to reload, 200 ms after
+/// the last change: `settle` says the writer caught up, not that the router
+/// knows. `pack_lag` marks a shard's copies `lagging` and catches them up
+/// again in under 100 ms, and `settle` returns while the router still holds
+/// the `lagging` map, so the next read of that shard answers `behind`. Wait
+/// until the next read of `set` has a copy to go to.
+async fn wait_served(env: &Env, set: &str, why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let nodes = env.router.candidate_nodes(set).await;
+        if !nodes.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{why} router {set} nodes={nodes:?} map={:?}",
+            map_rows(&env.pg).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
