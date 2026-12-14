@@ -2417,6 +2417,149 @@ async fn schema_drift() {
     drop_set(&cluster, &database).await;
 }
 
+/// scale-audit M9: :28732 misses entry 4 and, before it catches up, its `n`
+/// field gets an `ASSERT` the replay cannot pass. One refused replay is not a
+/// refusal: the copy is `lagging`, for the next job. Refused again at the same
+/// lsn, it is `refused` and the ladder runs as for a live refusal: `ensure`
+/// changes nothing, the snapshot from :28731 removes the drift, and the resend
+/// applies. `in_sync` after two refused replays, not the same replay refused
+/// for good.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_catch_up_refusal_is_refused_on_the_second_replay() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    // Down for the writer when entry 4 lands: the send fails as a transport
+    // error, the copy is `lagging`, and the entry is not on its lane.
+    cluster.set_fault(&set_id, B.0, Some(Fault::DropConnection));
+    assert_eq!(writer.write(&set_id, doc(4), "t").await.unwrap(), 4);
+    until_state(&cluster, &set_id, B.0, "lagging").await;
+    cluster.set_fault(&set_id, B.0, None);
+    // Schema drift on the copy that is behind, before it catches up.
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "DEFINE TABLE IF NOT EXISTS item SCHEMALESS;
+         DEFINE FIELD OVERWRITE n ON item TYPE int ASSERT $value > 1000;",
+    )
+    .await
+    .unwrap();
+    let shots = cluster.snapshots();
+    // The first refused replay: `lagging`, for the next job. Not `refused`.
+    let err = writer
+        .catch_up(&set_id)
+        .await
+        .expect_err("the replay of 4 is refused");
+    assert!(
+        format!("{err:#}").contains("catch-up refused at lsn 4"),
+        "{err:#}"
+    );
+    assert_eq!(state(&cluster, &set_id, B.0).await, "lagging");
+    assert_eq!(writer.rejected_replays(), 1);
+    assert_eq!(applied(&cluster, B, &database).await, 3);
+    // The second refusal of the same lsn: `refused`, and the ladder's rebuild
+    // waits here, so the state is seen before the resend repairs the copy.
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    let err = writer
+        .catch_up(&set_id)
+        .await
+        .expect_err("the replay of 4 is refused again");
+    assert!(
+        format!("{err:#}").contains("catch-up refused at lsn 4"),
+        "{err:#}"
+    );
+    assert_eq!(writer.rejected_replays(), 2);
+    until_state(&cluster, &set_id, B.0, "refused").await;
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    assert_eq!(state(&cluster, &set_id, B.0).await, "refused");
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        3,
+        "the refused entry was replayed again"
+    );
+    cluster.hold_snapshot_at(None);
+    until_in_sync(&cluster, &set_id, &database, 4).await;
+    same_copies(&cluster, &set_id, &database, 4).await;
+    assert_eq!(
+        writer.rejected_replays(),
+        2,
+        "the same replay was refused again"
+    );
+    assert_eq!(
+        cluster.snapshots(),
+        shots + 1,
+        "the repair did not run exactly one snapshot"
+    );
+    drop_set(&cluster, &database).await;
+}
+
+/// scale-audit M9, the trade-off: one refused replay is not a refusal. The
+/// drift is gone before the next job, whose replay applies: the copy is
+/// `in_sync`, was never `refused`, and no repair ran.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_one_off_catch_up_refusal_is_not_a_refusal() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 3).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::DropConnection));
+    assert_eq!(writer.write(&set_id, doc(4), "t").await.unwrap(), 4);
+    until_state(&cluster, &set_id, B.0, "lagging").await;
+    cluster.set_fault(&set_id, B.0, None);
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "DEFINE TABLE IF NOT EXISTS item SCHEMALESS;
+         DEFINE FIELD OVERWRITE n ON item TYPE int ASSERT $value > 1000;",
+    )
+    .await
+    .unwrap();
+    let shots = cluster.snapshots();
+    let err = writer
+        .catch_up(&set_id)
+        .await
+        .expect_err("the replay of 4 is refused");
+    assert!(
+        format!("{err:#}").contains("catch-up refused at lsn 4"),
+        "{err:#}"
+    );
+    assert_eq!(state(&cluster, &set_id, B.0).await, "lagging");
+    assert_eq!(writer.rejected_replays(), 1);
+    // The drift is gone before the next job.
+    raw(
+        &cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        "DEFINE FIELD OVERWRITE n ON item TYPE int;",
+    )
+    .await
+    .unwrap();
+    writer
+        .catch_up(&set_id)
+        .await
+        .expect("the replay of 4 applies now");
+    assert_eq!(writer.rejected_replays(), 1);
+    until_in_sync(&cluster, &set_id, &database, 4).await;
+    same_copies(&cluster, &set_id, &database, 4).await;
+    assert_eq!(cluster.snapshots(), shots, "a one-off refusal was repaired");
+    drop_set(&cluster, &database).await;
+}
+
 /// Schema already matches. The body fails once and `ensure` changes nothing,
 /// so there is no resend. The snapshot's `empty` and `state` stops match the
 /// committed copy. The call returns that lsn. `lost` is not called.

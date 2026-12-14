@@ -486,6 +486,9 @@ struct CopyRt {
     /// after this lsn (divergence.md step 4).
     #[cfg_attr(not(feature = "fault"), allow(dead_code))]
     common: Option<i64>,
+    /// The lsn this copy's last catch-up job was refused at. A job refused
+    /// at the same lsn again makes the copy `refused` (scale-audit M9).
+    refused_replay: Option<i64>,
 }
 
 impl CopyRt {
@@ -1064,6 +1067,7 @@ impl Writer {
                         tx,
                         peak,
                         common: None,
+                        refused_replay: None,
                     },
                 );
             }
@@ -1159,6 +1163,7 @@ impl Writer {
                     tx,
                     peak,
                     common: None,
+                    refused_replay: None,
                 },
             );
         }
@@ -3076,6 +3081,7 @@ impl Writer {
                 tx,
                 peak,
                 common: None,
+                refused_replay: None,
             },
         );
         Ok(())
@@ -3519,7 +3525,7 @@ impl Writer {
 
     /// Catch-up sends refused with an error that is not a guard reply.
     #[cfg(feature = "fault")]
-    pub(crate) fn rejected_replays(&self) -> u64 {
+    pub fn rejected_replays(&self) -> u64 {
         self.mover.rejected.load(Ordering::Relaxed)
     }
 
@@ -6420,8 +6426,10 @@ impl Mover {
 
     /// The job ended. At `to` the copy is `in_sync` again: every entry after
     /// `to` is already queued behind the job on its lane. On error it stays
-    /// `lagging` for the probe. `refused` stays refused. A `failed` copy that
-    /// reached `to` was rebuilt and is a live target again.
+    /// `lagging` for the probe, save a copy that refused the same replayed
+    /// entry twice: `refused`, for the repair ladder (scale-audit M9).
+    /// `refused` stays refused. A `failed` copy that reached `to` was rebuilt
+    /// and is a live target again.
     ///
     /// The copy's position is where the job found it (`reached`), never the
     /// job's `to`. A copy found above the head the writer issued holds
@@ -6453,6 +6461,7 @@ impl Mover {
                         .and_then(|set| set.copies.get_mut(node))
                     {
                         copy.catching = false;
+                        copy.refused_replay = None;
                         copy.applied = copy.applied.max(reached);
                         // `refused` stays out until its own repair. A `failed`
                         // copy that reached `to` was rebuilt from the reference
@@ -6559,6 +6568,40 @@ impl Mover {
                     spawn_repair(self.clone(), set_id.to_string(), node.to_string(), kind);
                     return Err(err);
                 }
+                if let Some(lsn) = catch_up_refused(&err) {
+                    let again = {
+                        let mut sets = self.sets.lock().await;
+                        match sets
+                            .get_mut(set_id)
+                            .and_then(|set| set.copies.get_mut(node))
+                        {
+                            Some(copy) => {
+                                let again = copy.refused_replay == Some(lsn);
+                                copy.refused_replay = if again { None } else { Some(lsn) };
+                                again
+                            }
+                            None => false,
+                        }
+                    };
+                    if again {
+                        // The copy refused the same replayed entry twice: as
+                        // a body refused again on the live path's resend, that
+                        // is a refusal. The repair loop owns the copy from
+                        // here and runs the ladder (version, `ensure` and one
+                        // resend, a rebuild or a refill; scale-audit M9). One
+                        // refusal leaves it `lagging` for the next job: a
+                        // transient error is not a refusal.
+                        eprintln!("surrealastic: {set_id} {node}: replay refused twice at {lsn}");
+                        self.mark_refused(set_id, node).await;
+                        spawn_repair(
+                            self.clone(),
+                            set_id.to_string(),
+                            node.to_string(),
+                            Inherited::Refused,
+                        );
+                        return Err(err);
+                    }
+                }
                 {
                     let mut sets = self.sets.lock().await;
                     if let Some(copy) = sets
@@ -6644,6 +6687,9 @@ async fn mark_lagging(
 /// with this, then the common lsn.
 const CATCH_UP_DIVERGENT: &str = "catch-up divergent, common ";
 
+/// A catch-up whose copy refused a replayed body ends with this, then the lsn.
+const CATCH_UP_REFUSED: &str = "catch-up refused at lsn ";
+
 /// Start of a catch-up's error when its copy answered with data and is a
 /// recorded survivor of the restarted history (review D8, C2).
 const CATCH_UP_SURVIVOR: &str = "catch-up refused: survivor of the restarted history at lsn ";
@@ -6654,8 +6700,18 @@ fn catch_up_survivor(err: &anyhow::Error) -> bool {
 
 /// The common lsn from a catch-up that found the target divergent.
 fn catch_up_divergent(err: &anyhow::Error) -> Option<i64> {
+    catch_up_lsn(err, CATCH_UP_DIVERGENT)
+}
+
+/// The lsn a catch-up was refused at, when its copy refused a replayed body.
+fn catch_up_refused(err: &anyhow::Error) -> Option<i64> {
+    catch_up_lsn(err, CATCH_UP_REFUSED)
+}
+
+/// The number that follows `marker` at the start of the catch-up's error.
+fn catch_up_lsn(err: &anyhow::Error, marker: &str) -> Option<i64> {
     let text = format!("{err:#}");
-    let rest = text.split(CATCH_UP_DIVERGENT).nth(1)?;
+    let rest = text.split(marker).nth(1)?;
     rest.chars()
         .take_while(|c| c.is_ascii_digit())
         .collect::<String>()
@@ -7370,8 +7426,10 @@ impl LaneCopy {
                         }
                         Err(err) => {
                             job.rejected.fetch_add(1, Ordering::Relaxed);
+                            // `finish` tells the second refusal of one lsn by
+                            // this marker (scale-audit M9).
                             return Err(anyhow::Error::from(err)
-                                .context(format!("catch-up refused at lsn {}", entry.lsn)));
+                                .context(format!("{CATCH_UP_REFUSED}{}", entry.lsn)));
                         }
                     }
                 }
