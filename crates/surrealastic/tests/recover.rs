@@ -3900,7 +3900,9 @@ async fn hole_replays_in_catch_up() {
         let _stopped = Stopped::search_1();
         cluster.disconnect(B.0).await;
         write_n(&writer, &set_id, 3, 3).await;
-        assert_eq!(state(&cluster, &set_id, B.0).await, "lagging");
+        // `ack = 1` returns as soon as A commits while B's transport failure
+        // marks `lagging` on `settle_late`'s background task.
+        until_state(&cluster, &set_id, B.0, "lagging").await;
         cluster.set_fault(&set_id, A.0, Some(Fault::RejectBodySlowOnce));
         let older = spawn_write(&writer, &set_id, 4);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -6223,5 +6225,50 @@ async fn claim_on_large_history_checks_tip_first() {
         "claim took {elapsed:?}, expected < 300ms"
     );
     drop(w2);
+    drop_set(&cluster, &database).await;
+}
+
+/// review H13 (E4): 20 entries of ~3.9 MiB each (total ~78 MiB, over the 64 MiB
+/// WebSocket message cap) with B lagging. `catch_up` pages by bytes under
+/// `REPL_CATCHUP_BYTES` so B reaches `in_sync` within 30 s instead of resetting
+/// the source connection.
+#[tokio::test]
+async fn catch_up_pages_large_entries_by_bytes() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    writer.force_lagging(&set_id, B.0).await.unwrap();
+
+    let pad = "x".repeat(3_900_000);
+    for i in 1..=20 {
+        let body = Body::new().upsert(
+            &format!("item:{i}"),
+            serde_json::json!({ "n": i, "pad": &pad }),
+        );
+        writer
+            .write(&set_id, body, &format!("big-{i}"))
+            .await
+            .unwrap();
+    }
+    until_applied(&cluster, A, &database, 20).await;
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(30), writer.catch_up(&set_id))
+        .await
+        .expect("catch_up timed out after 30 s")
+        .expect("catch_up failed on large entries");
+    let elapsed = started.elapsed();
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    assert_eq!(applied(&cluster, B, &database).await, 20);
+    let reads = writer.catch_up_reads(&set_id).await;
+    assert!(
+        reads.len() > 1,
+        "expected byte-paged catch-up reads, got {reads:?}"
+    );
+    eprintln!(
+        "H13 catch_up_pages_large_entries_by_bytes: elapsed = {elapsed:?}, reads = {reads:?}"
+    );
+    drop(writer);
     drop_set(&cluster, &database).await;
 }

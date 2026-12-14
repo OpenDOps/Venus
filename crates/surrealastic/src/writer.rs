@@ -6549,6 +6549,55 @@ pub const HOLE_TAG: &str = "hole";
 /// does not receive the tag.
 pub const BASE_TAG: &str = "base";
 
+/// Partition the contiguous prefix of `sizes` starting at `from` into
+/// `(start, end)` windows whose body sizes sum to at most `budget` bytes.
+/// Always includes at least one entry in a window so a single entry larger
+/// than `REPL_CATCHUP_BYTES` still advances catch-up (review H13).
+fn byte_windows(sizes: &[(i64, u64)], from: i64, budget: u64) -> Vec<(i64, i64)> {
+    let mut windows = Vec::new();
+    let mut expected = from;
+    let mut cur: Option<(i64, i64, u64)> = None;
+    for &(lsn, bytes) in sizes {
+        if lsn < from {
+            continue;
+        }
+        if lsn != expected {
+            break;
+        }
+        expected = lsn.saturating_add(1);
+        match cur {
+            None => cur = Some((lsn, lsn, bytes)),
+            Some((start, _, acc)) if acc.saturating_add(bytes) <= budget => {
+                cur = Some((start, lsn, acc.saturating_add(bytes)));
+            }
+            Some((start, end, _)) => {
+                windows.push((start, end));
+                cur = Some((lsn, lsn, bytes));
+            }
+        }
+    }
+    if let Some((start, end, _)) = cur {
+        windows.push((start, end));
+    }
+    windows
+}
+
+/// Consume a `_repl_log` JSON reply into owned rows sorted in descending lsn
+/// order so the caller can `pop()` ascending entries and drop each raw row as
+/// soon as its entry is parsed (review H13).
+fn take_log_rows_rev(value: serde_json::Value) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut rows = match value {
+        serde_json::Value::Array(rows) => rows,
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        serde_json::Value::Null => Vec::new(),
+        _ => anyhow::bail!("the log range did not return rows"),
+    };
+    rows.sort_by_key(|row| {
+        std::cmp::Reverse(crate::link::log_row_lsn(row.get("id")).unwrap_or(i64::MAX))
+    });
+    Ok(rows)
+}
+
 /// Removes an lsn from its set's `unsettled` when the write that issued it ends,
 /// on any path, including a caller that stops waiting.
 struct Unsettle {
@@ -7014,6 +7063,7 @@ impl LaneCopy {
             Err(err) => return Err(err.context("catch-up source")),
         };
         let batch = i64::from(self.cluster.config().catchup_batch.max(1));
+        let max_bytes = self.cluster.config().catchup_bytes.max(1);
         let mut waiting_since: Option<Instant> = None;
         let mut snapshotted = false;
         let mut to = job.to;
@@ -7053,59 +7103,90 @@ impl LaneCopy {
             }
             let from = applied + 1;
             let end = applied.saturating_add(batch).min(to);
-            #[cfg(feature = "fault")]
-            job.reads
-                .lock()
+            // Size the count-page first on the maintenance socket without
+            // transferring bodies, then fetch bodies in windows under
+            // `REPL_CATCHUP_BYTES` (review H13, D4).
+            let sizes = crate::link::log_sizes(&source, &self.namespace, &source_db, from, end)
                 .await
-                .entry(job.set_id.clone())
-                .or_default()
-                .push((from, end));
-            // The id as a string: a record id does not convert to JSON, and a
-            // row that still does not convert is an error, not text to parse.
-            let value = crate::link::query_logged(
-                &source,
-                &self.namespace,
-                &source_db,
-                &format!("SELECT *, <string> id AS id FROM _repl_log:{from}..={end};"),
-            )
-            .await
-            .context("catch-up source read")?;
+                .context("catch-up source read")?;
+            let windows = byte_windows(&sizes, from, max_bytes);
             let mut moved = false;
-            for row in crate::layout::log_rows(&value)? {
-                // A body that does not parse fails the job at its row, naming
-                // the lsn: the entries before it landed, and it is never
-                // replayed as an empty body (review H3).
-                let Some(entry) = crate::layout::entry_from_log(&row, fence)
-                    .with_context(|| format!("catch-up {} on {}", job.set_id, self.node_id))?
-                else {
-                    continue;
-                };
-                if entry.lsn != applied + 1 {
-                    break;
+            for (w_from, w_end) in windows {
+                if job.stopped.load(Ordering::Relaxed) {
+                    anyhow::bail!("writer stopped");
                 }
-                // A refill checkpoint anchors the fence comparison. It is not
-                // the body that was applied at this lsn, so it is not replayed.
-                if entry.tag == BASE_TAG {
-                    break;
+                if node_is_down(&job.down, &self.node_id) {
+                    anyhow::bail!("node {} is down", self.node_id);
                 }
-                let entry = Arc::new(entry);
-                match self.send(Arc::clone(&entry), job.writer_fence).await {
-                    Ok(reply) if matches!(reply.status, ApplyStatus::Ok | ApplyStatus::Already) => {
-                        applied = entry.lsn;
-                        fence = entry.fence;
-                        moved = true;
+                #[cfg(feature = "fault")]
+                job.reads
+                    .lock()
+                    .await
+                    .entry(job.set_id.clone())
+                    .or_default()
+                    .push((w_from, w_end));
+                // The id as a string: a record id does not convert to JSON, and
+                // a row that still does not convert is an error, not text to
+                // parse. Read on the maintenance socket (D4 / H10).
+                let value = crate::link::query_logged(
+                    &source,
+                    &self.namespace,
+                    &source_db,
+                    &format!("SELECT *, <string> id AS id FROM _repl_log:{w_from}..={w_end};"),
+                )
+                .await
+                .context("catch-up source read")?;
+                let mut rows = take_log_rows_rev(value)?;
+                while let Some(row) = rows.pop() {
+                    // Parse one entry at a time and drop the raw JSON row
+                    // before sending (review H13). A body that does not parse
+                    // fails the job at its row, naming the lsn: the entries
+                    // before it landed, and it is never replayed as an empty
+                    // body (review H3).
+                    let parsed = crate::layout::entry_from_log(&row, fence)
+                        .with_context(|| format!("catch-up {} on {}", job.set_id, self.node_id))?;
+                    drop(row);
+                    let Some(entry) = parsed else {
+                        continue;
+                    };
+                    if entry.lsn != applied + 1 {
+                        break;
                     }
-                    Ok(reply) => {
-                        anyhow::bail!("catch-up at lsn {} replied {:?}", entry.lsn, reply.status)
+                    // A refill checkpoint anchors the fence comparison. It is
+                    // not the body that was applied at this lsn, so it is not
+                    // replayed.
+                    if entry.tag == BASE_TAG {
+                        break;
                     }
-                    Err(err) if err.is_transport() || err.is_resource() => {
-                        return Err(anyhow::Error::from(err).context("catch-up send"));
+                    let entry = Arc::new(entry);
+                    match self.send(Arc::clone(&entry), job.writer_fence).await {
+                        Ok(reply)
+                            if matches!(reply.status, ApplyStatus::Ok | ApplyStatus::Already) =>
+                        {
+                            applied = entry.lsn;
+                            fence = entry.fence;
+                            moved = true;
+                        }
+                        Ok(reply) => {
+                            anyhow::bail!(
+                                "catch-up at lsn {} replied {:?}",
+                                entry.lsn,
+                                reply.status
+                            )
+                        }
+                        Err(err) if err.is_transport() || err.is_resource() => {
+                            return Err(anyhow::Error::from(err).context("catch-up send"));
+                        }
+                        Err(err) => {
+                            job.rejected.fetch_add(1, Ordering::Relaxed);
+                            return Err(anyhow::Error::from(err)
+                                .context(format!("catch-up refused at lsn {}", entry.lsn)));
+                        }
                     }
-                    Err(err) => {
-                        job.rejected.fetch_add(1, Ordering::Relaxed);
-                        return Err(anyhow::Error::from(err)
-                            .context(format!("catch-up refused at lsn {}", entry.lsn)));
-                    }
+                }
+                drop(rows);
+                if applied < w_end {
+                    break;
                 }
             }
             if moved {
@@ -8466,5 +8547,50 @@ mod tests {
             })),
             (3, 0)
         );
+    }
+
+    #[test]
+    fn byte_windows_pages_large_entries_by_bytes() {
+        let sizes: Vec<(i64, u64)> = (1..=20).map(|i| (i, 3_900_000)).collect();
+        assert_eq!(
+            byte_windows(&sizes, 1, 16 * 1024 * 1024),
+            vec![(1, 4), (5, 8), (9, 12), (13, 16), (17, 20)]
+        );
+    }
+
+    #[test]
+    fn byte_windows_advances_single_oversized_entry() {
+        let sizes = vec![(1, 4 * 1024 * 1024), (2, 4 * 1024 * 1024)];
+        assert_eq!(byte_windows(&sizes, 1, 1024 * 1024), vec![(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn byte_windows_keeps_small_batches_together() {
+        let sizes: Vec<(i64, u64)> = (2..=501).map(|i| (i, 100)).collect();
+        assert_eq!(byte_windows(&sizes, 2, 16 * 1024 * 1024), vec![(2, 501)]);
+    }
+
+    #[test]
+    fn byte_windows_reports_missing_and_stops_at_gap() {
+        let sizes = vec![(1, 100), (2, 100), (5, 100)];
+        assert_eq!(byte_windows(&sizes, 1, 16 * 1024 * 1024), vec![(1, 2)]);
+        assert!(byte_windows(&sizes, 3, 16 * 1024 * 1024).is_empty());
+        assert!(byte_windows(&[], 1, 16 * 1024 * 1024).is_empty());
+    }
+
+    #[test]
+    fn take_log_rows_rev_pops_ascending_lsn_and_rejects_non_rows() {
+        let mut rows = take_log_rows_rev(serde_json::json!([
+            {"id": "_repl_log:3"},
+            {"id": "_repl_log:1"},
+            {"id": "_repl_log:2"}
+        ]))
+        .unwrap();
+        let mut ids = Vec::new();
+        while let Some(row) = rows.pop() {
+            ids.push(row["id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(ids, vec!["_repl_log:1", "_repl_log:2", "_repl_log:3"]);
+        assert!(take_log_rows_rev(serde_json::json!("not rows")).is_err());
     }
 }
