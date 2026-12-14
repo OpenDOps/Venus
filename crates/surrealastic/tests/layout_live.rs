@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use surrealastic::{
-    built_databases, log_ids, raw, remove_database, shard_set_id, Body, BoxFut, Cluster, Config,
-    Fault, Health, Item, Layout, LayoutRow, Monitor, Owner, SetRow,
+    built_databases, homes, log_ids, raw, remove_database, shard_set_id, Body, BoxFut, Cluster,
+    Config, Fault, Health, Item, Layout, LayoutRow, Member, Monitor, NodeState, Owner, SetRow,
+    SnapshotStage,
 };
 use tokio::task::JoinHandle;
 
@@ -5557,4 +5558,569 @@ async fn a_refill_skips_a_parked_item_and_a_clean_refill_clears_the_park() {
     assert_eq!(hooks.lost.load(Ordering::SeqCst), 0);
 
     finish(&cluster, &scratch).await;
+}
+
+/// scale-audit M8: a rebuild whose switch is done but whose tail meets
+/// `node is down` leaves the copy `lagging`, not `failed`: the divergent
+/// database is gone, and only the tail is missing. The commit set has two
+/// copies. :28732's tip is planted above the head, so the next entry replies
+/// `divergent` there. Both sends of that entry are held; :28732's is released
+/// once the node's row says `down` (what the monitor writes past
+/// `REPL_DOWN_MS`), so the reply marks the copy `failed` and rebuilds it
+/// while the row is `down`. The rebuild's snapshot is held after its export
+/// while one more commit lands, so a tail is needed once the switch is done,
+/// and the tail loop meets `node is down`. The row goes `up`: the probe
+/// catches the copy up, and it is `in_sync` in Postgres and in the writer's
+/// memory, without a restart. The probe is held meanwhile: a probe round over
+/// the `down` row would run `mark_down`, which forces a `failed` copy
+/// `lagging` and would mask this.
+#[tokio::test]
+async fn a_rebuild_stopped_by_node_down_leaves_the_copy_lagging() {
+    let _guard = gate().await;
+    let mut fast = config();
+    fast.probe = Duration::from_millis(200);
+    let cluster = Cluster::connect(&world().pg, fast).await.expect("cluster");
+    let (layout, scratch) =
+        search_commit_scratch(&cluster, &["n28731", "n28732"], &[vec!["n28731", "n28732"]]).await;
+    let layout = Arc::new(layout);
+    let set = format!("{}:commit", scratch.db_id);
+    let database = scratch.commit_db.clone();
+    async fn same_logs(cluster: &Cluster, database: &str) -> bool {
+        let a = logs(cluster, "n28731", database).await;
+        !a.is_empty() && a == logs(cluster, "n28732", database).await
+    }
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    until("both copies hold the first entry", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move { same_logs(cluster, &database).await }
+    })
+    .await;
+    // :28732's tip is another history, above the head: the next entry is
+    // `divergent` there. Both copies' sends of it are held.
+    q(
+        &cluster,
+        "n28732",
+        &database,
+        "UPDATE _repl:state SET applied_lsn = 2, applied_fence = 0;",
+    )
+    .await;
+    cluster.set_fault(&set, "n28731", Some(Fault::HoldSend));
+    cluster.set_fault(&set, "n28732", Some(Fault::HoldSend));
+    let write = tokio::spawn({
+        let layout = Arc::clone(&layout);
+        async move { layout.write(Body::new(), vec![row_item(1, "b")]).await }
+    });
+    until("both sends are held", || async {
+        cluster.hold_sends(&set, "n28731") > 0 && cluster.hold_sends(&set, "n28732") > 0
+    })
+    .await;
+    // The monitor's `down` while both replies are still held.
+    layout.hold_probe(true);
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "down")
+        .await
+        .unwrap();
+    until("the layout saw :28732 down", || async {
+        layout.down_for("n28732").is_some()
+    })
+    .await;
+    // :28732's reply reaches the writer before ack, while the row still says
+    // `down`: the copy is `failed` and its rebuild starts.
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    cluster.set_fault(&set, "n28732", None);
+    until(
+        "the rebuild's snapshot is held after its export",
+        || async { cluster.snapshot_stage() == Some(SnapshotStage::Export) },
+    )
+    .await;
+    // :28731's reply completes the ack, then one more commit lands on
+    // :28731 while the snapshot is held: the tail is needed once the switch
+    // is done.
+    cluster.set_fault(&set, "n28731", None);
+    tokio::time::timeout(Duration::from_secs(20), write)
+        .await
+        .expect("the write ended")
+        .expect("the write task")
+        .expect("acked on :28731");
+    layout
+        .write(Body::new(), vec![row_item(2, "c")])
+        .await
+        .unwrap();
+    cluster.hold_snapshot_at(None);
+    // The rebuild was on the copy's lane (the snapshot was held there): it
+    // ended once the lane is free.
+    until("the rebuild ended", || {
+        let layout = Arc::clone(&layout);
+        let set = set.clone();
+        async move { !layout.is_catching(&set, "n28732").await }
+    })
+    .await;
+    // The switch is done: the divergent database is gone and the copy is
+    // merely behind, in Postgres and in memory.
+    let row = cluster
+        .copies(&set)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|copy| copy.node_id == "n28732")
+        .expect("copy");
+    assert_eq!(
+        (row.state.as_str(), row.reason.as_deref()),
+        ("lagging", None),
+        "after the switch the copy is {row:?}"
+    );
+    assert_eq!(
+        layout.copy_state(&set, "n28732").await.as_deref(),
+        Some("lagging"),
+        "after the switch the writer's memory"
+    );
+    cluster
+        .upsert_node("n28732", "search", node_url("n28732"), "z2", 1, "up")
+        .await
+        .unwrap();
+    layout.hold_probe(false);
+    until(":28732 is in_sync in Postgres and memory", || {
+        let cluster = &cluster;
+        let layout = Arc::clone(&layout);
+        let set = set.clone();
+        async move {
+            let pg = cluster
+                .copies(&set)
+                .await
+                .map(|copies| copy_state_of(&copies, "n28732") == "in_sync")
+                .unwrap_or(false);
+            pg && layout.copy_state(&set, "n28732").await.as_deref() == Some("in_sync")
+        }
+    })
+    .await;
+    until("both copies hold every entry", || {
+        let cluster = &cluster;
+        let database = database.clone();
+        async move { same_logs(cluster, &database).await }
+    })
+    .await;
+    assert_eq!(logs(&cluster, "n28731", &database).await, vec![1, 2, 3]);
+    finish(&cluster, &scratch).await;
+}
+
+/// A layout whose commit set has its copies in the `search` pool, so
+/// placement ranks the search nodes for it. The same shape as `scratch_with`.
+async fn search_commit_scratch(
+    cluster: &Cluster,
+    commit_nodes: &[&'static str],
+    homes: &[Vec<&'static str>],
+) -> (Layout, Scratch) {
+    for (node, url, pool, zone) in [
+        ("g8000", node_url("g8000"), "graph", "z0"),
+        ("n28731", "http://127.0.0.1:28731", "search", "z1"),
+        ("n28732", "http://127.0.0.1:28732", "search", "z2"),
+    ] {
+        cluster
+            .upsert_node(node, pool, url, zone, 1, "up")
+            .await
+            .unwrap();
+    }
+    let id = stamp();
+    let db_id = format!("db{id}");
+    let commit_set = format!("{db_id}:commit");
+    let commit_db = format!("c{id}");
+    let lease = format!("writer:{db_id}");
+    cluster
+        .upsert_set(&SetRow {
+            set_id: commit_set.clone(),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: commit_db.clone(),
+            copies: commit_nodes.len() as i32,
+            ack: 1,
+            lease: lease.clone(),
+        })
+        .await
+        .unwrap();
+    for node in commit_nodes {
+        cluster
+            .upsert_copy(&commit_set, node, "in_sync")
+            .await
+            .unwrap();
+    }
+    let mut shards = Vec::new();
+    for shard in 0..homes.len() as i32 {
+        let set_id = shard_set_id(&db_id, 1, shard);
+        let database = format!("s{id}{shard}");
+        let nodes = homes[shard as usize].clone();
+        cluster
+            .upsert_set(&SetRow {
+                set_id: set_id.clone(),
+                pool: "search".into(),
+                namespace: NS.into(),
+                database: database.clone(),
+                copies: nodes.len() as i32,
+                ack: 1,
+                lease: lease.clone(),
+            })
+            .await
+            .unwrap();
+        for node in &nodes {
+            cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
+        }
+        shards.push(ShardDb {
+            set_id,
+            database,
+            nodes,
+        });
+    }
+    cluster
+        .upsert_layout(&LayoutRow {
+            db_id: db_id.clone(),
+            commit_set,
+            epoch: 1,
+            shard_count: homes.len() as i32,
+            shard_count_next: None,
+            replica_count: 1,
+            shard_ack: 1,
+        })
+        .await
+        .unwrap();
+    let layout = Layout::open(cluster.clone(), &db_id, "holder", None)
+        .await
+        .expect("layout");
+    (
+        layout,
+        Scratch {
+            db_id,
+            commit_db,
+            shards,
+        },
+    )
+}
+
+/// scale-audit M8: a copy `failed` because it refused the same body again
+/// after its rebuild (`refused_again`) is not left for good. Once
+/// `REPL_REALLOCATE_DELAY_MS` passed, placement treats it as absent. The two
+/// search nodes are both homes, so there is no node to place a copy on: the
+/// copy is rebuilt in place, and leaves `failed` without a restart.
+#[tokio::test]
+async fn a_refused_again_copy_is_rebuilt_in_place_after_the_delay() {
+    let _guard = gate().await;
+    let delay = Duration::from_secs(2);
+    let mut cfg = config();
+    cfg.place = true;
+    cfg.probe = Duration::from_millis(200);
+    cfg.reallocate_delay = delay;
+    let cluster = Cluster::connect(&world().pg, cfg).await.expect("cluster");
+    let pool = sqlx::PgPool::connect(&world().pg).await.unwrap();
+    sqlx::query(
+        "UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id IN ('n28731', 'n28732')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (layout, scratch) =
+        search_commit_scratch(&cluster, &["n28731", "n28732"], &[vec!["n28731", "n28732"]]).await;
+    let commit_set = format!("{}:commit", scratch.db_id);
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    until_rows(&cluster, &scratch, &[0]).await;
+    async fn row_of(cluster: &Cluster, set: &str) -> Option<(String, Option<String>)> {
+        cluster
+            .copies(set)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|copy| copy.node_id == "n28732")
+            .map(|copy| (copy.state, copy.reason))
+    }
+    // :28732 refuses the body, and refuses it again after its rebuild.
+    cluster.set_fault(&commit_set, "n28732", Some(Fault::RejectBodyAlways));
+    let shots = cluster.snapshots();
+    layout
+        .write(Body::new(), vec![row_item(1, "b")])
+        .await
+        .expect("acked on :28731");
+    let refused_again = Some(("failed".to_string(), Some("refused_again".to_string())));
+    until(":28732 is failed{refused_again}", || async {
+        row_of(&cluster, &commit_set).await == refused_again
+    })
+    .await;
+    assert_eq!(
+        cluster.snapshots(),
+        shots + 1,
+        "one rebuild, then the refusal"
+    );
+    cluster.set_fault(&commit_set, "n28732", None);
+    let started = Instant::now();
+    until(":28732 left failed", || async {
+        row_of(&cluster, &commit_set)
+            .await
+            .is_some_and(|row| row.0 != "failed")
+    })
+    .await;
+    until(":28732 is in_sync", || async {
+        row_of(&cluster, &commit_set)
+            .await
+            .is_some_and(|row| row.0 == "in_sync")
+    })
+    .await;
+    assert!(
+        started.elapsed() < delay * 3 + Duration::from_secs(5),
+        "the copy left failed after {:?}",
+        started.elapsed()
+    );
+    until_rows(&cluster, &scratch, &[0, 1]).await;
+    // The commit set's copy on :28732 holds the history again, from the
+    // snapshot :28731 served.
+    let mine = logs(&cluster, "n28732", &scratch.commit_db).await;
+    assert_eq!(
+        mine,
+        logs(&cluster, "n28731", &scratch.commit_db).await,
+        "the commit copies' logs differ"
+    );
+    assert_eq!(mine, vec![1, 2], "one refusal, one rebuild");
+    // The repair's rebuild was the copy's second under this fence: the `b`
+    // name. A joining copy would have served the set's own name.
+    let fence = cluster
+        .lease_fence(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cluster.live_database("n28732", &scratch.commit_db).await,
+        format!("{}__n28732__f{fence}b", scratch.commit_db),
+        "rebuilt in place, not by a new joining copy"
+    );
+    let nodes: Vec<String> =
+        sqlx::query_scalar("SELECT node_id FROM repl_copy WHERE set_id = $1 ORDER BY node_id")
+            .bind(&commit_set)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(nodes, vec!["n28731", "n28732"], "placement moved the copy");
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// scale-audit M8, the other half of the `refused_again` rule: with a spare
+/// node, the copy is replaced, not rebuilt where it is. The third search node
+/// (:28733) joins the pool. Once a home's copy of the two-copy commit set is
+/// `failed{refused_again}` and `REPL_REALLOCATE_DELAY_MS` passed, placement
+/// places a `joining` copy on the next ranked node (the one that is no home,
+/// in the zone the homes do not use), and the `failed` copy goes once that one
+/// is `in_sync`. The refusing node is up, so it then gets a fresh copy and
+/// the replacement is removed: the homes are served again, all `in_sync`.
+#[tokio::test]
+async fn a_refused_again_copy_is_replaced_on_the_next_node_after_the_delay() {
+    let _guard = gate().await;
+    let delay = Duration::from_secs(2);
+    let mut cfg = config();
+    cfg.place = true;
+    cfg.probe = Duration::from_millis(200);
+    cfg.reallocate_delay = delay;
+    let cluster = Cluster::connect(&world().pg, cfg).await.expect("cluster");
+    let pool = sqlx::PgPool::connect(&world().pg).await.unwrap();
+    sqlx::query(
+        "UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id IN ('n28731', 'n28732')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let third = ("n28733", "http://127.0.0.1:28733");
+    let up = [
+        "compose",
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "300",
+        "surreal-search-2",
+    ];
+    for attempt in 0.. {
+        let out = docker(&up);
+        if out.status.success() {
+            break;
+        }
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            attempt < 15 && text.contains("is unhealthy"),
+            "docker {}\n{text}",
+            up.join(" ")
+        );
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    wait_port(28733);
+    cluster
+        .upsert_node(third.0, "search", third.1, "z3", 1, "up")
+        .await
+        .unwrap();
+    let (layout, scratch) =
+        search_commit_scratch(&cluster, &["n28731", "n28732"], &[vec!["n28731", "n28732"]]).await;
+    let commit_set = format!("{}:commit", scratch.db_id);
+    let shard_set = scratch.shards[0].set_id.clone();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    async fn members(pool: &sqlx::PgPool) -> Vec<Member> {
+        sqlx::query_as::<_, (String, String, i32, String)>(
+            "SELECT node_id, zone, weight, state FROM repl_node WHERE pool = 'search'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(node_id, zone, weight, state)| Member {
+            node_id,
+            zone,
+            weight,
+            state: NodeState::parse(&state),
+        })
+        .collect()
+    }
+    /// Node -> state, for the copies of `set`.
+    async fn copies_of(
+        pool: &sqlx::PgPool,
+        set: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT node_id, state FROM repl_copy WHERE set_id = $1 ORDER BY node_id",
+        )
+        .bind(set)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+    }
+    /// The set holds exactly its homes' copies, all `in_sync`.
+    async fn settled(pool: &sqlx::PgPool, set: &str) -> bool {
+        let mut want = homes(set, 2, &members(pool).await);
+        want.sort();
+        let held = copies_of(pool, set).await;
+        held.keys().cloned().collect::<Vec<_>>() == want
+            && held.values().all(|state| state == "in_sync")
+    }
+    until("placement settled on the three nodes", || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let shard_set = shard_set.clone();
+        async move { settled(pool, &commit_set).await && settled(pool, &shard_set).await }
+    })
+    .await;
+    // The home whose copy refuses is the first in node order; the replacement
+    // goes to the member that is no home (the zone the homes do not use).
+    let mut homes_now = homes(&commit_set, 2, &members(&pool).await);
+    homes_now.sort();
+    let home = homes_now[0].clone();
+    let spare = members(&pool)
+        .await
+        .into_iter()
+        .map(|member| member.node_id)
+        .find(|node| !homes_now.contains(node))
+        .expect("a member that is no home");
+    assert_ne!(spare, home);
+    cluster.set_fault(&commit_set, &home, Some(Fault::RejectBodyAlways));
+    layout
+        .write(Body::new(), vec![row_item(1, "b")])
+        .await
+        .expect("acked on the other copy");
+    async fn failed_again(pool: &sqlx::PgPool, set: &str, node: &str) -> bool {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT reason FROM repl_copy WHERE set_id = $1 AND node_id = $2 AND state = 'failed'",
+        )
+        .bind(set)
+        .bind(node)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+        .as_deref()
+            == Some("refused_again")
+    }
+    until("the copy is failed{refused_again}", || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let home = home.clone();
+        async move { failed_again(pool, &commit_set, &home).await }
+    })
+    .await;
+    cluster.set_fault(&commit_set, &home, None);
+    let started = Instant::now();
+    until(&format!("a joining copy on {spare}"), || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let spare = spare.clone();
+        async move { copies_of(pool, &commit_set).await.contains_key(&spare) }
+    })
+    .await;
+    assert!(
+        started.elapsed() < delay * 2 + Duration::from_secs(5),
+        "the replacement came after {:?}",
+        started.elapsed()
+    );
+    until("the homes are served again", || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        async move { settled(pool, &commit_set).await }
+    })
+    .await;
+    assert!(
+        started.elapsed() < delay * 3 + Duration::from_secs(5),
+        "the homes were served again after {:?}",
+        started.elapsed()
+    );
+    // The shard's copies, wherever placement put them, hold both rows.
+    for node in copies_of(&pool, &shard_set).await.keys() {
+        let database = scratch.shards[0].database.clone();
+        let node = node.clone();
+        let cluster = &cluster;
+        until(&format!("{node} has rows [0, 1]"), || {
+            let on = &cluster;
+            let database = database.clone();
+            let node = node.clone();
+            async move {
+                let url = if node == "n28733" {
+                    third.1
+                } else {
+                    node_url(&node)
+                };
+                let live = on.live_database(&node, &database).await;
+                let rows = raw(on, &node, url, NS, &live, "SELECT VALUE id FROM row;")
+                    .await
+                    .unwrap_or_default();
+                rows.contains("row:0") && rows.contains("row:1")
+            }
+        })
+        .await;
+    }
+    // The third node goes again, so the rest of this binary sees two nodes.
+    for node in ["n28731", "n28732", "n28733"] {
+        let url = if node == "n28733" {
+            third.1
+        } else {
+            node_url(node)
+        };
+        for database in [&scratch.commit_db, &scratch.shards[0].database] {
+            let _ = remove_database(&cluster, node, url, NS, database).await;
+            for name in built_databases(&cluster, node, url, NS, database)
+                .await
+                .unwrap_or_default()
+            {
+                let _ = remove_database(&cluster, node, url, NS, &name).await;
+            }
+        }
+    }
+    cluster.remove_node(third.0).await.unwrap();
+    finish(&cluster, &scratch).await;
+    drop(layout);
 }

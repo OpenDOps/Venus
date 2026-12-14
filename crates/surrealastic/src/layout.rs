@@ -138,6 +138,11 @@ struct Inner {
     /// Per-set steady-state placement cache `(copies, ack, pool_nodes_digest)`
     /// so unchanged sets skip `ranking` and `load_copies` (H16).
     place_cache: std::sync::Mutex<HashMap<String, (i32, i32, u64)>>,
+    /// When placement first saw each copy `failed{refused_again}`, `(set,
+    /// node)`. Past `REPL_REALLOCATE_DELAY_MS` the copy counts as absent
+    /// (scale-audit M8). This process's clock: a new writer starts counting
+    /// when it first places the set.
+    refused_again_since: std::sync::Mutex<HashMap<(String, String), std::time::Instant>>,
     /// Test hooks: a probe round waits at its start while `probe_held` is
     /// set, standing in for a long refill, and raises `probe_waiting`.
     #[cfg(feature = "fault")]
@@ -474,6 +479,7 @@ impl Layout {
             kick: tokio::sync::Notify::new(),
             place_kick: tokio::sync::Notify::new(),
             place_cache: std::sync::Mutex::new(HashMap::new()),
+            refused_again_since: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "fault")]
             probe_held: AtomicBool::new(false),
             #[cfg(feature = "fault")]
@@ -587,7 +593,14 @@ impl Layout {
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
                         .is_empty();
-                    if timed && !anyone_down {
+                    // A `failed{refused_again}` copy is timed for the same
+                    // delay (scale-audit M8).
+                    let refused_again = !inner
+                        .refused_again_since
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .is_empty();
+                    if timed && !anyone_down && !refused_again {
                         continue;
                     }
                     inner.place_all().await;
@@ -873,6 +886,13 @@ impl Layout {
     #[cfg(feature = "fault")]
     pub async fn in_backoff(&self, set_id: &str, node: &str) -> bool {
         self.inner.writer.in_backoff(set_id, node).await
+    }
+
+    /// Test hook: the writer's memory of a copy's state (`in_sync`,
+    /// `lagging`, `refused`, `failed`, `joining`), to compare with Postgres.
+    #[cfg(feature = "fault")]
+    pub async fn copy_state(&self, set_id: &str, node: &str) -> Option<String> {
+        self.inner.writer.copy_state(set_id, node).await
     }
 
     /// Replay sends refused with an error that is not a guard reply, so far.
@@ -1419,6 +1439,32 @@ impl Inner {
             }
         }
         let copies = self.writer.copy_urls(set_id).await;
+        // A copy `failed` as `divergent` whose repair loop is not running (it
+        // ended on a failure, or the reason was written by another process)
+        // is started again once its backoff ended (scale-audit M8). The reason
+        // is read from Postgres, and only when a copy is `failed`.
+        let failed: Vec<String> = {
+            let mut failed = Vec::new();
+            for (node, _) in &copies {
+                if self.writer.copy_state(set_id, node).await.as_deref() == Some("failed") {
+                    failed.push(node.clone());
+                }
+            }
+            failed
+        };
+        let divergent: Vec<String> = if failed.is_empty() {
+            Vec::new()
+        } else {
+            store::load_copies(self.cluster.pool(), set_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|copy| {
+                    copy.state == "failed" && copy.reason.as_deref() == Some("divergent")
+                })
+                .map(|copy| copy.node_id)
+                .collect()
+        };
         for (node, _) in copies {
             let ready = self.probes.lock().await.get(&node).copied() == Some(true);
             if !ready || self.node_down(&node).await {
@@ -1433,8 +1479,16 @@ impl Inner {
                 continue;
             }
             // A copy that rejected a body another copy committed is repaired
-            // (recover.md steps 6 and 7), not retried on the timer.
+            // (recover.md steps 6 and 7), not retried on the timer. A copy
+            // `failed` as `divergent` is rebuilt again by the timer once its
+            // backoff ended (scale-audit M8); the other failures are not.
             if matches!(state.as_deref(), Some("refused") | Some("failed")) {
+                if divergent.contains(&node)
+                    && !self.writer.is_catching(set_id, &node).await
+                    && !self.writer.in_backoff(set_id, &node).await
+                {
+                    self.writer.repair_divergent(set_id, &node).await;
+                }
                 continue;
             }
             if self.writer.is_catching(set_id, &node).await {
@@ -1515,6 +1569,13 @@ impl Inner {
     /// for a `draining` node (or any unwanted `in_sync` copy) that also
     /// requires at least `set.copies` non-replaced wanted copies `in_sync`
     /// (use `remove_node` to force a node out below `set.copies`).
+    /// A copy `failed{refused_again}` (it refused the same body again after
+    /// its rebuild) counts as absent once that delay passed since placement
+    /// first saw it: its home gets no copy meanwhile and, like a replaced
+    /// home, the next ranked node; the failed copy goes once that replacement
+    /// is `in_sync`. With no such node, the copy stays and is rebuilt in place
+    /// once its version matches an in-sync copy's again, at most once per
+    /// delay (scale-audit M8).
     async fn place_set(
         &self,
         set_id: &str,
@@ -1552,12 +1613,15 @@ impl Inner {
         }
         let (nodes, members, digest) = &pool_cache[&set.pool];
         let cache_key = (set.copies, set.ack, *digest);
-        if self
-            .place_cache
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(set_id)
-            == Some(&cache_key)
+        // A `failed{refused_again}` copy being timed is looked at every pass.
+        let timing = self.timing_refused_again(set_id);
+        if !timing
+            && self
+                .place_cache
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(set_id)
+                == Some(&cache_key)
         {
             return Ok(());
         }
@@ -1586,8 +1650,32 @@ impl Inner {
             }
         }
         let copies = store::load_copies(pool, set_id).await?;
+        let absent = self.refused_again_absent(set_id, &copies);
+        // The absent copies no other node can replace: rebuilt where they are.
+        let mut in_place = Vec::new();
+        for home in &absent {
+            let next = ranked.iter().copied().find(|member| {
+                !wanted.contains(&member.node_id)
+                    && member.state != crate::place::NodeState::Down
+                    && !zones.contains(&member.zone)
+            });
+            match next {
+                Some(next) => {
+                    wanted.push(next.node_id.clone());
+                    zones.push(next.zone.clone());
+                }
+                None => {
+                    in_place.push(home.clone());
+                    self.rebuild_refused_again(set_id, home).await;
+                }
+            }
+        }
         let mut changed = false;
         for node in &wanted {
+            // Nothing new is placed on an absent home while it is absent.
+            if absent.contains(node) {
+                continue;
+            }
             if copies.iter().any(|copy| &copy.node_id == node) {
                 continue;
             }
@@ -1625,11 +1713,14 @@ impl Inner {
                 let _ = self.writer.start_catch_up(set_id, &copy.node_id).await;
             }
         }
-        let ready = wanted.iter().filter(|node| !replaced(node)).all(|node| {
-            copies
-                .iter()
-                .any(|copy| &copy.node_id == node && copy.state == "in_sync")
-        });
+        let ready = wanted
+            .iter()
+            .filter(|node| !replaced(node) && !absent.contains(node))
+            .all(|node| {
+                copies
+                    .iter()
+                    .any(|copy| &copy.node_id == node && copy.state == "in_sync")
+            });
         if !ready {
             self.place_cache
                 .lock()
@@ -1640,7 +1731,7 @@ impl Inner {
         let target_copies = set.copies.max(0) as usize;
         let wanted_in_sync = wanted
             .iter()
-            .filter(|node| !replaced(node))
+            .filter(|node| !replaced(node) && !absent.contains(node))
             .filter(|node| {
                 copies
                     .iter()
@@ -1649,7 +1740,11 @@ impl Inner {
             .count();
         let mut any_unwanted = false;
         for copy in &copies {
-            if wanted.contains(&copy.node_id) {
+            // An absent copy rebuilt in place is not unwanted: it is the
+            // set's copy on that home once its repair lands.
+            if (wanted.contains(&copy.node_id) && !absent.contains(&copy.node_id))
+                || in_place.contains(&copy.node_id)
+            {
                 continue;
             }
             let node_state = row(&copy.node_id).map(|node| node.state.as_str());
@@ -1749,6 +1844,66 @@ impl Inner {
             cache.remove(set_id);
         }
         Ok(())
+    }
+
+    /// Whether placement times a `failed{refused_again}` copy of `set_id`.
+    fn timing_refused_again(&self, set_id: &str) -> bool {
+        self.refused_again_since
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .any(|(set, _)| set == set_id)
+    }
+
+    /// The copies of `set_id` `failed{refused_again}` for longer than
+    /// `REPL_REALLOCATE_DELAY_MS` since placement first saw them so (scale-audit
+    /// M8): they count as absent. Also forgets the copies of this set that are
+    /// no longer `failed{refused_again}`.
+    fn refused_again_absent(&self, set_id: &str, copies: &[store::CopyRow]) -> Vec<String> {
+        let delay = self.cluster.config().reallocate_delay;
+        let mut since = self
+            .refused_again_since
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let refused_again: Vec<&str> = copies
+            .iter()
+            .filter(|copy| {
+                copy.state == "failed" && copy.reason.as_deref() == Some(store::REFUSED_AGAIN)
+            })
+            .map(|copy| copy.node_id.as_str())
+            .collect();
+        // A copy that left `failed{refused_again}` starts over next time.
+        since.retain(|(set, node), _| set != set_id || refused_again.contains(&node.as_str()));
+        let mut absent = Vec::new();
+        for copy in copies
+            .iter()
+            .filter(|copy| refused_again.contains(&copy.node_id.as_str()))
+        {
+            let at = *since
+                .entry((set_id.to_string(), copy.node_id.clone()))
+                .or_insert_with(std::time::Instant::now);
+            if at.elapsed() >= delay {
+                absent.push(copy.node_id.clone());
+            }
+        }
+        absent
+    }
+
+    /// Rebuild a `failed{refused_again}` copy in place: no other node takes a
+    /// copy of its set. Runs once the copy's version matches an in-sync copy's
+    /// again, and at most once per delay (scale-audit M8).
+    async fn rebuild_refused_again(&self, set_id: &str, node: &str) {
+        if self.writer.is_catching(set_id, node).await {
+            return;
+        }
+        self.refused_again_since
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                (set_id.to_string(), node.to_string()),
+                std::time::Instant::now(),
+            );
+        self.writer.repair_refused_again(set_id, node);
     }
 
     /// The monitor wrote `down` for this node.

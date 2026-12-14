@@ -598,6 +598,9 @@ struct CatchUp {
     /// The writer's `down` nodes. The job stops at its next batch once its
     /// node is in it.
     down: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Set once a snapshot switched this copy to the database built from the
+    /// reference: the divergent database is gone (scale-audit M8).
+    switched: Arc<AtomicBool>,
     reply: oneshot::Sender<anyhow::Result<i64>>,
 }
 
@@ -673,6 +676,9 @@ struct Mover {
     /// Guarded by the `fix` lock, so each is either started or kept, never
     /// dropped. `set_shard_fix` starts them.
     pending_repairs: Arc<std::sync::Mutex<Vec<(String, String, Inherited)>>>,
+    /// Copies with a repair loop running, `(set, node)`. A repair asked for
+    /// again meanwhile is a no-op (scale-audit M8).
+    repairs: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
     /// Log pins of running jobs, by set: `(id, first lsn the job still reads,
     /// when it was taken)`. Retention does not delete at or above a live pin
     /// (review M5, D9).
@@ -971,6 +977,7 @@ impl Writer {
             owner: owner.clone(),
             fix: Arc::new(std::sync::Mutex::new(None)),
             pending_repairs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            repairs: Arc::new(std::sync::Mutex::new(HashSet::new())),
             pins: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_pin: Arc::new(AtomicU64::new(1)),
             down: Arc::new(std::sync::Mutex::new(HashSet::new())),
@@ -1348,7 +1355,8 @@ impl Writer {
         self.mover.retain_scheduled(&set_id).await;
         // A copy a previous writer left `refused`, or `failed` because it was
         // divergent, is repaired now (review M2). `version` and
-        // `refused_again` stay `failed` for the monitor and placement.
+        // `refused_again` are rebuilt once the copy's version matches an
+        // in-sync copy's again (scale-audit M8); `survivor` stays.
         let mut repairs = Vec::new();
         for copy in &copies {
             match (copy.state.as_str(), copy.reason.as_deref()) {
@@ -1363,6 +1371,9 @@ impl Writer {
                 ("refused", _) => repairs.push((copy.node_id.clone(), Inherited::Refused)),
                 ("failed", Some("version")) => {
                     repairs.push((copy.node_id.clone(), Inherited::VersionRecheck));
+                }
+                ("failed", Some("refused_again")) => {
+                    repairs.push((copy.node_id.clone(), Inherited::RefusedAgain));
                 }
                 _ => {}
             }
@@ -3185,6 +3196,41 @@ impl Writer {
         Ok(())
     }
 
+    /// Repair a copy that is `failed` as `divergent` (a snapshot, a refill for
+    /// a shard): the probe re-triggers it once its backoff ended (scale-audit
+    /// M8). One repair loop runs per copy.
+    pub(crate) async fn repair_divergent(&self, set_id: &str, node: &str) {
+        let shard = self
+            .sets
+            .lock()
+            .await
+            .get(set_id)
+            .is_some_and(|set| set.shard);
+        let kind = if shard {
+            Inherited::Refill
+        } else {
+            Inherited::Rebuild
+        };
+        spawn_repair(
+            self.mover.clone(),
+            set_id.to_string(),
+            node.to_string(),
+            kind,
+        );
+    }
+
+    /// A copy `failed` as `refused_again` that placement treats as absent but
+    /// has no other node to place a copy on: rebuilt in place, once its
+    /// version matches an in-sync copy's again (scale-audit M8). Once per call.
+    pub(crate) fn repair_refused_again(&self, set_id: &str, node: &str) {
+        spawn_repair(
+            self.mover.clone(),
+            set_id.to_string(),
+            node.to_string(),
+            Inherited::RefusedAgain,
+        );
+    }
+
     /// The probe skips this copy until `finish` records a success or the
     /// backoff elapses.
     pub(crate) async fn in_backoff(&self, set_id: &str, node: &str) -> bool {
@@ -4416,6 +4462,30 @@ impl Mover {
             .and_then(|fix| fix.upgrade())
     }
 
+    /// Whether a repair of `kind` still has work on this copy: the writer
+    /// runs, the copy is no survivor, the copy is still in the state the
+    /// repair is for (`refused` for the ladder, `failed` otherwise), and a
+    /// shard refill has its layout hook (scale-audit M8).
+    async fn repair_pending(&self, set_id: &str, node: &str, kind: Inherited) -> bool {
+        if self.stopped.load(Ordering::Relaxed) || self.is_survivor(set_id, node) {
+            return false;
+        }
+        if kind == Inherited::Refill && self.shard_fix().is_none() {
+            return false;
+        }
+        let wanted = if kind == Inherited::Refused {
+            "refused"
+        } else {
+            "failed"
+        };
+        self.sets
+            .lock()
+            .await
+            .get(set_id)
+            .and_then(|set| set.copies.get(node))
+            .is_some_and(|copy| copy.state == wanted)
+    }
+
     /// Empty this shard copy and refill it from the commit set. With no layout
     /// hook the copy is `failed` and is not caught up from its other copy.
     async fn refill_shard(&self, set_id: &str, node: &str) -> anyhow::Result<()> {
@@ -4565,6 +4635,15 @@ impl Mover {
                 self.mark_refused(set_id, node).await;
                 if let Err(err) = self.repair(set_id, node, entry).await {
                     eprintln!("surrealastic: repair {set_id} {node}: {err:#}");
+                    // A transient failure (the reference unreachable, an
+                    // export refused): the ladder runs again with a backoff
+                    // while the copy stays `refused` (scale-audit M8).
+                    retry_repair(
+                        self.clone(),
+                        set_id.to_string(),
+                        node.to_string(),
+                        Inherited::Refused,
+                    );
                 }
             }
             Ok(reply) if reply.status == ApplyStatus::Fenced => {
@@ -4590,10 +4669,12 @@ impl Mover {
         }
     }
 
-    /// A copy `failed` for another engine version (review L3, D15). When its
-    /// version matches an in-sync copy's again, the upgrade is done: its rows
-    /// are rebuilt (a refill for a shard, a snapshot otherwise), since what it
-    /// refused under the other version never reached it. Otherwise it stays.
+    /// A copy `failed` for another engine version (review L3, D15), or for
+    /// refusing the same body again after a rebuild (`refused_again`,
+    /// scale-audit M8). When its version matches an in-sync copy's again, the
+    /// upgrade is done: its rows are rebuilt (a refill for a shard, a snapshot
+    /// otherwise), since what it refused under the other version never reached
+    /// it. Otherwise it stays.
     async fn recheck_version(&self, set_id: &str, node: &str) -> anyhow::Result<()> {
         let (copy_url, source, shard) = {
             let sets = self.sets.lock().await;
@@ -5806,6 +5887,7 @@ impl Mover {
                     rejected: Arc::clone(&self.rejected),
                     stopped: Arc::clone(&self.stopped),
                     down: Arc::clone(&self.down),
+                    switched: Arc::new(AtomicBool::new(false)),
                     reply: lane_tx,
                 }))
                 .map_err(|_| anyhow::anyhow!("lane closed"))?;
@@ -5870,6 +5952,7 @@ impl Mover {
             );
         }
         let (lane_tx, lane_rx) = oneshot::channel();
+        let switched = Arc::new(AtomicBool::new(false));
         let (to, pin_from) = {
             let mut sets = self.sets.lock().await;
             let set = sets.get_mut(set_id).context("set is not on this writer")?;
@@ -5929,6 +6012,7 @@ impl Mover {
                     rejected: Arc::clone(&self.rejected),
                     stopped: Arc::clone(&self.stopped),
                     down: Arc::clone(&self.down),
+                    switched: Arc::clone(&switched),
                     reply: lane_tx,
                 }))
                 .map_err(|_| anyhow::anyhow!("lane closed"))?;
@@ -5938,7 +6022,43 @@ impl Mover {
         let result = lane_rx
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("lane closed")));
+        if switched.load(Ordering::Acquire) {
+            self.switched_in(set_id, node).await;
+        }
         self.finish(set_id, node, to, result).await
+    }
+
+    /// The rebuild switched this copy to the database built from the
+    /// reference: the divergent one is gone, and the copy is merely behind. A
+    /// `failed` copy is `lagging` from here, in memory and in Postgres, so a
+    /// tail that cannot run now (its node is `down`) leaves it to the probe's
+    /// catch-up instead of `failed` for good (scale-audit M8).
+    async fn switched_in(&self, set_id: &str, node: &str) {
+        let was_failed = {
+            let mut sets = self.sets.lock().await;
+            match sets
+                .get_mut(set_id)
+                .and_then(|set| set.copies.get_mut(node))
+            {
+                Some(copy) if copy.state == "failed" => {
+                    copy.state = "lagging".to_string();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if was_failed {
+            let _ = store::set_copy_state(
+                self.cluster.pool(),
+                set_id,
+                node,
+                "lagging",
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
+        }
     }
 
     /// Every `REPL_CATCHUP_BATCH` committed entries, when the schedule is on.
@@ -6318,6 +6438,11 @@ impl Mover {
             Ok(reached) => {
                 let down = node_is_down(&self.down, node);
                 let mut above_head = false;
+                // A copy whose node went `down` while the job ran goes
+                // `lagging` in memory. Postgres follows when the row said
+                // something else (`failed`, `joining`), so the two agree
+                // until the probe catches the copy up (scale-audit M8).
+                let mut write_lagging = false;
                 let revive = {
                     let mut sets = self.sets.lock().await;
                     if let Some(set) = sets.get_mut(set_id) {
@@ -6337,6 +6462,7 @@ impl Mover {
                         if copy.state == "refused" {
                             false
                         } else if down {
+                            write_lagging = matches!(copy.state.as_str(), "failed" | "joining");
                             copy.state = "lagging".to_string();
                             false
                         } else {
@@ -6360,6 +6486,17 @@ impl Mover {
                         self.fence,
                     )
                     .await?;
+                } else if write_lagging {
+                    let _ = store::set_copy_state(
+                        self.cluster.pool(),
+                        set_id,
+                        node,
+                        "lagging",
+                        &self.lease,
+                        &self.holder,
+                        self.fence,
+                    )
+                    .await;
                 }
                 if reached >= to {
                     self.retain_scheduled(set_id).await;
@@ -7437,6 +7574,7 @@ impl LaneCopy {
             anyhow::bail!("fenced");
         }
         *self.database.lock().unwrap_or_else(|err| err.into_inner()) = built.clone();
+        job.switched.store(true, Ordering::Release);
         #[cfg(feature = "fault")]
         self.cluster.clear_rejected_entry(&self.slot);
         if current != built {
@@ -7463,23 +7601,91 @@ enum Inherited {
     /// A copy `failed` for another engine version: repaired once the versions
     /// match again, after a rolling upgrade (review L3, D15).
     VersionRecheck,
+    /// A copy `failed` for refusing the same body again after a rebuild:
+    /// rebuilt once the versions match again, or in place when placement
+    /// finds no other node for a copy (scale-audit M8).
+    RefusedAgain,
 }
 
+/// First wait after a failed repair attempt. Doubles each time.
+const FIRST_REPAIR_RETRY: Duration = Duration::from_secs(1);
+/// Longest wait between repair attempts of one copy that keeps failing.
+const REPAIR_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Run a repair once, then again with a backoff (1 s, doubling to 30 s, as
+/// `fill_in_background` fills a copy) while the copy stays in the state the
+/// repair is for: `refused` for the ladder, `failed` for a rebuild or a
+/// refill. A transient failure (the reference unreachable, an export
+/// refused) no longer leaves the copy for the next claim (scale-audit M8).
+/// The loop ends when the writer stops, when the copy left that state
+/// (`lagging`, `in_sync`, or `failed` by the ladder's own verdict), when the
+/// copy is a survivor, or when a shard refill has no layout hook yet. The
+/// claim's version checks run once. One loop per copy: a repair asked for
+/// again meanwhile is a no-op.
 fn spawn_repair(mover: Mover, set_id: String, node: String, kind: Inherited) {
+    {
+        let mut running = mover.repairs.lock().unwrap_or_else(|err| err.into_inner());
+        if !running.insert((set_id.clone(), node.clone())) {
+            return;
+        }
+    }
     tokio::spawn(async move {
-        let result = match kind {
-            Inherited::Refill => mover.refill_shard(&set_id, &node).await,
-            Inherited::Rebuild => {
-                mover.ensure_common(&set_id, &node).await;
-                mover.rebuild(&set_id, &node).await
-            }
-            Inherited::Refused => mover.repair_refused(&set_id, &node).await,
-            Inherited::VersionRecheck => mover.recheck_version(&set_id, &node).await,
+        let _running = RunningRepair {
+            mover: mover.clone(),
+            key: (set_id.clone(), node.clone()),
         };
-        if let Err(err) = result {
-            eprintln!("surrealastic: repair {kind:?} {set_id} {node}: {err:#}");
+        let mut wait = FIRST_REPAIR_RETRY;
+        loop {
+            let result = match kind {
+                Inherited::Refill => mover.refill_shard(&set_id, &node).await,
+                Inherited::Rebuild => {
+                    mover.ensure_common(&set_id, &node).await;
+                    mover.rebuild(&set_id, &node).await
+                }
+                Inherited::Refused => mover.repair_refused(&set_id, &node).await,
+                Inherited::VersionRecheck | Inherited::RefusedAgain => {
+                    mover.recheck_version(&set_id, &node).await
+                }
+            };
+            if let Err(err) = result {
+                eprintln!("surrealastic: repair {kind:?} {set_id} {node}: {err:#}");
+            }
+            if matches!(kind, Inherited::VersionRecheck | Inherited::RefusedAgain) {
+                return;
+            }
+            if !mover.repair_pending(&set_id, &node, kind).await {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            wait = grow_resend_wait(wait, REPAIR_RETRY_MAX);
         }
     });
+}
+
+/// A repair that failed once (the ladder a write ran inline) is tried again
+/// with the repair loop, after a first wait (scale-audit M8).
+fn retry_repair(mover: Mover, set_id: String, node: String, kind: Inherited) {
+    tokio::spawn(async move {
+        tokio::time::sleep(FIRST_REPAIR_RETRY).await;
+        spawn_repair(mover, set_id, node, kind);
+    });
+}
+
+/// Marks `(set, node)` as under repair until dropped, so `spawn_repair` runs
+/// once per copy.
+struct RunningRepair {
+    mover: Mover,
+    key: (String, String),
+}
+
+impl Drop for RunningRepair {
+    fn drop(&mut self) {
+        self.mover
+            .repairs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.key);
+    }
 }
 
 fn no_catch_up_source(err: &anyhow::Result<i64>) -> bool {
