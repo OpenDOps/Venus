@@ -2867,6 +2867,141 @@ async fn a_writer_restart_during_a_search_outage_replays_the_queue() {
     drop(layout);
 }
 
+/// scale-audit M10: the writer restarts during a search outage, and the
+/// commit set's copy misses its state read at open (a busy socket gate).
+/// `Layout::open` waits for a copy as long as `wait_through` does, and returns
+/// `Ok` with the queue rebuilt once it answers. Before: one 400 ms pass, then
+/// `Err`, and `serve` exited — a slow search copy took the writer down.
+#[tokio::test]
+async fn a_slow_commit_copy_does_not_fail_the_open() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    search_down(&cluster, &scratch, true);
+    for key in 1..=3_i64 {
+        layout
+            .write(Body::new(), vec![row_item(key, "b")])
+            .await
+            .unwrap();
+    }
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    Layout::hold_commit_source("g8000", true);
+    let holds = Layout::commit_source_holds();
+    let refills = cluster.refills();
+    let (opened, ()) = tokio::join!(
+        Layout::open(cluster.clone(), &scratch.db_id, "next", None),
+        async {
+            // The claim is done and the open is asking the commit copy.
+            until("the open asks the commit copy", || async {
+                Layout::commit_source_holds() > holds
+            })
+            .await;
+            Layout::hold_commit_source("g8000", false);
+        }
+    );
+    let layout = opened.expect("Layout::open returns Ok once the copy answers");
+    let lag = layout.cached_lag().await;
+    assert_eq!(
+        lag.len(),
+        scratch.shards.len(),
+        "every shard's cursor is known: the queue was rebuilt at open, {lag:?}"
+    );
+    search_down(&cluster, &scratch, false);
+    until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
+    assert_eq!(
+        cluster.refills(),
+        refills,
+        "a slow commit copy refilled a shard"
+    );
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// scale-audit M10: the commit set's copy does not answer for longer than the
+/// open waits. The open returns `Ok` with no queue — lag reads unknown, as it
+/// does while a shard copy is down — and the pump rebuilds the queue, with a
+/// back-off, once the copy answers: the writer was up all along. Before:
+/// `Err`, and the writer was down for as long as the copy was slow.
+#[tokio::test]
+async fn a_silent_commit_copy_leaves_the_queue_for_the_pump() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    search_down(&cluster, &scratch, true);
+    for key in 1..=3_i64 {
+        layout
+            .write(Body::new(), vec![row_item(key, "b")])
+            .await
+            .unwrap();
+    }
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    Layout::hold_commit_source("g8000", true);
+    let started = Instant::now();
+    let layout = Layout::open(cluster.clone(), &scratch.db_id, "next", None)
+        .await
+        .expect("the open goes on without the commit copy");
+    assert!(
+        started.elapsed() >= Duration::from_secs(9),
+        "the open waited `wait_through`'s 10 s first: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        layout.cached_lag().await.is_empty(),
+        "a shard cursor is known while the queue is unbuilt"
+    );
+    Layout::hold_commit_source("g8000", false);
+    let refills = cluster.refills();
+    until("the pump rebuilds the queue", || {
+        let layout = &layout;
+        let shards = scratch.shards.len();
+        async move { layout.cached_lag().await.len() == shards }
+    })
+    .await;
+    search_down(&cluster, &scratch, false);
+    until_rows(&cluster, &scratch, &[0, 1, 2, 3]).await;
+    assert_eq!(
+        cluster.refills(),
+        refills,
+        "the queue was rebuilt, not a refill"
+    );
+    let lag = layout.cached_lag().await;
+    assert_eq!(lag.len(), scratch.shards.len(), "{lag:?}");
+    assert!(
+        lag.iter().all(|shard| shard.behind == 0),
+        "a shard is still behind: {lag:?}"
+    );
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
 /// review L1 / D13: :28732's copy of a shard is only behind, and :28731's
 /// shard log no longer reaches it (`REPL_LOG_RETAIN` of 2). It is snapshotted
 /// from :28731, its other copy, which holds the same projection: one export
@@ -4058,10 +4193,11 @@ async fn a_malformed_item_body_fails_the_refill() {
     finish(&cluster, &scratch).await;
 }
 
-/// scale-audit H3: one `_layout_commit.items[]` entry that is not an item stops
-/// the queue rebuild at open, naming the commit, instead of queueing a commit
-/// that writes no document. The shard lost its copies, so the open reads the
-/// queue from the first commit.
+/// scale-audit H3, M10: one `_layout_commit.items[]` entry that is not an item
+/// fails that shard's queue rebuild, naming the commit, instead of queueing a
+/// commit that writes no document. The shard lost its copies, so the open reads
+/// the queue from the first commit. The open goes on (M10): the shard waits
+/// for the pump's retry with that error, and the retry fails on it again.
 #[tokio::test]
 async fn a_malformed_commit_item_fails_the_queue_rebuild() {
     let _guard = gate().await;
@@ -4096,13 +4232,32 @@ async fn a_malformed_commit_item_fails_the_queue_rebuild() {
             .await
             .unwrap();
     }
-    let err = Layout::open(cluster.clone(), &db_id, "next", None)
+    let layout = Layout::open(cluster.clone(), &db_id, "next", None)
         .await
-        .err()
-        .expect("a mangled queue entry must fail the queue rebuild");
-    let text = format!("{err:#}");
-    assert!(text.contains(&format!("_layout_commit:{commit}")), "{text}");
+        .expect("the open goes on; the shard waits (M10)");
+    let waiting = layout.rebuild_waiting().await;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(
+        waiting[0].0, 1,
+        "only the shard that reads the entry: {waiting:?}"
+    );
+    assert!(
+        waiting[0].1.contains(&format!("_layout_commit:{commit}")),
+        "{}",
+        waiting[0].1
+    );
+    // The pump retries with a back-off; the entry does not parse, so it fails
+    // again and the shard keeps waiting, nothing queued.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let waiting = layout.rebuild_waiting().await;
+    assert_eq!(waiting.len(), 1, "the retry dropped the shard: {waiting:?}");
+    assert!(
+        waiting[0].1.contains(&format!("_layout_commit:{commit}")),
+        "{}",
+        waiting[0].1
+    );
     finish(&cluster, &scratch).await;
+    drop(layout);
 }
 
 /// review H3 / D3: a whole-shard refill builds every copy in its second

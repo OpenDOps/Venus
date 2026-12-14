@@ -98,6 +98,12 @@ struct Inner {
     probes: tokio::sync::Mutex<HashMap<String, bool>>,
     /// Shard cursor last applied by this process. A missing shard is unknown.
     cursors: tokio::sync::Mutex<HashMap<i32, i64>>,
+    /// Shards whose queue the open could not rebuild, with the pump's
+    /// back-off for the next try: how many tries failed in a row, when the
+    /// next is due, and the last error. The open goes on — the writer is up,
+    /// and `cached_lag` reads the shard as unknown until then — and the pump
+    /// rebuilds the shard once a commit copy answers (scale-audit M10).
+    rebuild_waiting: tokio::sync::Mutex<BTreeMap<i32, (u32, Instant, String)>>,
     /// Test hook: the pump skips its ticks while this is set.
     pump_held: AtomicBool,
     /// Test hooks: a refill waits after reading `L0` while `refill_held` is set,
@@ -175,6 +181,18 @@ const PARK_BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// Parked bodies remembered per shard. Past it the oldest go; the count of
 /// parks keeps.
 const PARKED_KEEP: usize = 4096;
+
+/// How long a refill, a queue rebuild or a replay waits for the commit copy
+/// it reads: `wait_through` for it to hold the head, and at open
+/// `commit_source` for any copy to answer its state read. A copy whose
+/// socket gate is busy for one 400 ms pass answers a later one (scale-audit
+/// M10).
+const WAIT_THROUGH: Duration = Duration::from_secs(10);
+
+/// Wait before the pump's next try at a shard queue the open could not
+/// rebuild, after the `failures`-th failure in a row, doubled each time up
+/// to `RECOVER_BACKOFF_MAX` (scale-audit M10).
+const REBUILD_BACKOFF: Duration = Duration::from_secs(1);
 
 /// How long the pump leaves a shard alone after its `streak`-th park in a
 /// row: one tick, so a first park costs nothing and only a repeat backs
@@ -467,6 +485,7 @@ impl Layout {
             park_backoff: std::sync::Mutex::new(HashMap::new()),
             probes: tokio::sync::Mutex::new(HashMap::new()),
             cursors: tokio::sync::Mutex::new(HashMap::new()),
+            rebuild_waiting: tokio::sync::Mutex::new(BTreeMap::new()),
             pump_held: AtomicBool::new(false),
             refill_held: AtomicBool::new(false),
             refill_waiting: AtomicBool::new(false),
@@ -489,7 +508,8 @@ impl Layout {
         let fix: Arc<dyn crate::writer::ShardFix> = inner.clone();
         inner.writer.set_shard_fix(Arc::downgrade(&fix));
         drop(fix);
-        rebuild_queue(&inner).await?;
+        // Best effort (M10): a shard it could not rebuild waits for the pump.
+        rebuild_queue(&inner).await;
         let stop = Arc::new(AtomicBool::new(false));
         let pump = {
             let inner = Arc::clone(&inner);
@@ -502,6 +522,18 @@ impl Layout {
                     }
                     if inner.pump_held.load(Ordering::Relaxed) {
                         continue;
+                    }
+                    // A shard whose queue the open could not rebuild is
+                    // rebuilt once its back-off ends (M10), before what is
+                    // queued is applied.
+                    for shard in inner.rebuild_due().await {
+                        if inner.writer.is_stopped() {
+                            break;
+                        }
+                        if inner.park_waiting(shard) {
+                            continue;
+                        }
+                        inner.rebuild_waiting_shard(shard).await;
                     }
                     let shards: Vec<i32> = inner.queue.lock().await.keys().copied().collect();
                     for shard in shards {
@@ -708,6 +740,19 @@ impl Layout {
                     behind: head.saturating_sub(cursor),
                 })
             })
+            .collect()
+    }
+
+    /// The shards whose queue this process could not rebuild yet, in shard
+    /// order, each with the last error: what the pump keeps retrying with a
+    /// back-off (scale-audit M10). Nothing is queued for them.
+    pub async fn rebuild_waiting(&self) -> Vec<(i32, String)> {
+        self.inner
+            .rebuild_waiting
+            .lock()
+            .await
+            .iter()
+            .map(|(shard, (_, _, why))| (*shard, why.clone()))
             .collect()
     }
 
@@ -2356,7 +2401,7 @@ impl Inner {
         let db = self.db.lock().await.clone();
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
         let commit = store::load_set(self.cluster.pool(), &db.commit_set).await?;
-        let source = self.commit_source(&commit).await?;
+        let source = self.commit_source(&commit, Duration::ZERO).await?;
         let l0 = source.applied;
         let _pin = self.writer.pin_log(&db.commit_set, l0 + 1);
         #[cfg(feature = "fault")]
@@ -2452,7 +2497,7 @@ impl Inner {
             anyhow::bail!("{set_id} is another layout");
         }
         let commit = store::load_set(self.cluster.pool(), &db.commit_set).await?;
-        let source = self.commit_source(&commit).await?;
+        let source = self.commit_source(&commit, Duration::ZERO).await?;
         let l0 = source.applied;
         // The fill reads `_layout_commit` after `L0`: retention keeps it (M5).
         let _pin = self.writer.pin_log(&db.commit_set, l0 + 1);
@@ -2475,34 +2520,57 @@ impl Inner {
     }
 
     /// The commit copy this writer's refills and replays read (review H5).
-    async fn commit_source(&self, commit: &store::SetRow) -> anyhow::Result<CommitSource> {
-        for (node, url, database) in self.writer.copies_at_head(&commit.set_id).await {
-            let Ok(Ok(conn)) =
-                tokio::time::timeout(PROBE_DIAL, self.cluster.maint_conn(&node, &url)).await
-            else {
-                continue;
-            };
-            let Ok(Ok((applied, fence))) = tokio::time::timeout(
-                PROBE_DIAL,
-                crate::link::state_of(&conn, &commit.namespace, &database),
-            )
-            .await
-            else {
-                continue;
-            };
-            return Ok(CommitSource {
-                node,
-                url,
-                namespace: commit.namespace.clone(),
-                database,
-                applied,
-                fence,
-            });
+    /// Each in-sync copy at the head gets `PROBE_DIAL` to dial and the same to
+    /// answer its state; the passes repeat every 50 ms until `wait` passed, so
+    /// `Duration::ZERO` is one pass. At open the wait is `wait_through`'s: a
+    /// copy whose socket gate is busy for one pass answers a later one
+    /// (scale-audit M10). With no copy at the head it fails at once: nothing
+    /// changes the writer's copies before the open's tasks run.
+    async fn commit_source(
+        &self,
+        commit: &store::SetRow,
+        wait: Duration,
+    ) -> anyhow::Result<CommitSource> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let copies = self.writer.copies_at_head(&commit.set_id).await;
+            let none = copies.is_empty();
+            for (node, url, database) in copies {
+                // Test hook: a copy too busy to answer its state read (M10).
+                #[cfg(feature = "fault")]
+                if source_held(&node) {
+                    continue;
+                }
+                let Ok(Ok(conn)) =
+                    tokio::time::timeout(PROBE_DIAL, self.cluster.maint_conn(&node, &url)).await
+                else {
+                    continue;
+                };
+                let Ok(Ok((applied, fence))) = tokio::time::timeout(
+                    PROBE_DIAL,
+                    crate::link::state_of(&conn, &commit.namespace, &database),
+                )
+                .await
+                else {
+                    continue;
+                };
+                return Ok(CommitSource {
+                    node,
+                    url,
+                    namespace: commit.namespace.clone(),
+                    database,
+                    applied,
+                    fence,
+                });
+            }
+            if none || Instant::now() >= deadline {
+                anyhow::bail!(
+                    "{}: no in-sync commit copy at the head answers",
+                    commit.set_id
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        anyhow::bail!(
-            "{}: no in-sync commit copy at the head answers",
-            commit.set_id
-        )
     }
 
     /// What a refill of `shard` writes: the item table as of `L0`, read page
@@ -2897,7 +2965,7 @@ impl Inner {
         }
         let commit = store::load_set(self.cluster.pool(), &db.commit_set).await?;
         let _pin = self.writer.pin_log(&db.commit_set, cursor + 1);
-        let mut source = self.commit_source(&commit).await?;
+        let mut source = self.commit_source(&commit, Duration::ZERO).await?;
         source.wait_through(&self.cluster, head).await?;
         let commits = read_commits(&self.cluster, &source, cursor + 1, head).await?;
         let set = store::load_set(self.cluster.pool(), set_id).await?;
@@ -2953,6 +3021,125 @@ impl Inner {
             self.note_cursor(shard, commit_lsn).await;
         }
         Ok(())
+    }
+
+    /// `shard`'s part of the queue: its commits after its cursor through
+    /// `head`, read from `source`, then replayed onto the copies that answer.
+    /// The caller holds this shard's apply lock. A commit the queue already
+    /// holds (a live write queued while the queue was unbuilt) is not added
+    /// again, and the rebuilt commits go before it: they are older
+    /// (scale-audit M10).
+    async fn rebuild_shard(
+        &self,
+        shard: i32,
+        source: &CommitSource,
+        head: i64,
+    ) -> anyhow::Result<()> {
+        let db = self.db.lock().await.clone();
+        // A copy whose cursor names a commit this commit set does not hold
+        // applied a commit a later writer discarded (review H5, D5).
+        self.refill_stale_cursors(shard, source, head).await;
+        if self.trimmed_behind(shard).await? || self.inherited_trim(shard).await? {
+            self.refill_trimmed(shard).await?;
+            return Ok(());
+        }
+        // Known from here on: `_layout_commit` keeps what this shard still
+        // needs (review H4).
+        let cursor = self.cursor(shard).await.unwrap_or(0);
+        self.note_cursor(shard, cursor).await;
+        if cursor >= head {
+            return Ok(());
+        }
+        let commits = read_commits(&self.cluster, source, cursor + 1, head).await?;
+        let mut queue = self.queue.lock().await;
+        let held: Vec<i64> = queue
+            .get(&shard)
+            .map(|list| list.iter().map(|pending| pending.commit).collect())
+            .unwrap_or_default();
+        let mut rebuilt = Vec::new();
+        for (commit_lsn, (fence, items)) in commits {
+            if held.contains(&commit_lsn) {
+                continue;
+            }
+            let mut mine = Vec::new();
+            for item in items {
+                if shards_for(item.key, db.shard_count, db.shard_count_next)?.contains(&shard) {
+                    mine.push(item);
+                }
+            }
+            rebuilt.push(Pending {
+                commit: commit_lsn,
+                fence,
+                items: mine,
+            });
+        }
+        if !rebuilt.is_empty() {
+            rebuilt.extend(queue.remove(&shard).unwrap_or_default());
+            queue.insert(shard, rebuilt);
+        }
+        drop(queue);
+        // The copy that acked may be gone. Apply the tail onto the copies that
+        // answer now; the queue still covers a copy that comes back later.
+        // When no copy answers (the search pool is down), the open goes on:
+        // the queue holds the commits for the pump (review M3).
+        let set_id = shard_set_id(&db.db_id, db.epoch, shard);
+        if let Err(err) = self.replay_tail(&set_id).await {
+            eprintln!("surrealastic: replay {set_id} for the queue: {err:#}");
+        }
+        Ok(())
+    }
+
+    /// The shards whose queue rebuild the open gave up on and whose back-off
+    /// ended (scale-audit M10).
+    async fn rebuild_due(&self) -> Vec<i32> {
+        let now = Instant::now();
+        self.rebuild_waiting
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, (_, until, _))| *until <= now)
+            .map(|(shard, _)| *shard)
+            .collect()
+    }
+
+    /// One pump try at a shard whose queue the open could not rebuild
+    /// (scale-audit M10): the same rebuild from the commit set, with one pass
+    /// for the source. A shard whose apply lock is held now is left for the
+    /// next tick; a try that fails again backs off, one that succeeds clears
+    /// the wait.
+    async fn rebuild_waiting_shard(&self, shard: i32) {
+        let apply = self.shard_apply(shard);
+        let Ok(_applying) = apply.try_lock() else {
+            return;
+        };
+        let db = self.db.lock().await.clone();
+        let set_id = shard_set_id(&db.db_id, db.epoch, shard);
+        let rebuilt = async {
+            let head = self.writer.head(&db.commit_set).await;
+            let commit = store::load_set(self.cluster.pool(), &db.commit_set).await?;
+            let mut source = self.commit_source(&commit, Duration::ZERO).await?;
+            source.wait_through(&self.cluster, head).await?;
+            self.rebuild_shard(shard, &source, head).await
+        }
+        .await;
+        let mut waiting = self.rebuild_waiting.lock().await;
+        match rebuilt {
+            Ok(()) => {
+                waiting.remove(&shard);
+            }
+            Err(err) => {
+                eprintln!("surrealastic: queue rebuild {set_id}: {err:#}");
+                let failures = waiting.get(&shard).map_or(0, |(n, _, _)| *n) + 1;
+                waiting.insert(
+                    shard,
+                    (
+                        failures,
+                        Instant::now() + backoff_delay(REBUILD_BACKOFF, failures),
+                        format!("{err:#}"),
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -3544,58 +3731,56 @@ async fn ensure_one(
     Ok(statements)
 }
 
-async fn rebuild_queue(inner: &Inner) -> anyhow::Result<()> {
+/// Queue, for the pump, every shard's commits after its cursor, and replay
+/// them onto the copies that answer (review M3). Best effort: a shard whose
+/// rebuild fails waits for the pump's retry with a back-off, and the open
+/// goes on — a search copy that misses its bound does not take the writer
+/// down. Only the claim before it may fail the open (scale-audit M10).
+async fn rebuild_queue(inner: &Inner) {
     let db = inner.db.lock().await.clone();
     let head = inner.writer.head(&db.commit_set).await;
     if head == 0 {
-        return Ok(());
+        return;
     }
-    let commit = store::load_set(inner.cluster.pool(), &db.commit_set).await?;
-    let mut source = inner.commit_source(&commit).await?;
-    source.wait_through(&inner.cluster, head).await?;
-    for shard in 0..span(&db) {
-        // A copy whose cursor names a commit this commit set does not hold
-        // applied a commit a later writer discarded (review H5, D5).
-        inner.refill_stale_cursors(shard, &source, head).await;
-        if inner.trimmed_behind(shard).await? || inner.inherited_trim(shard).await? {
-            let apply = inner.shard_apply(shard);
-            let _applying = apply.lock().await;
-            inner.refill_trimmed(shard).await?;
-            continue;
-        }
-        // Known from here on: `_layout_commit` keeps what this shard still
-        // needs (review H4).
-        let cursor = inner.cursor(shard).await.unwrap_or(0);
-        inner.note_cursor(shard, cursor).await;
-        if cursor >= head {
-            continue;
-        }
-        let commits = read_commits(&inner.cluster, &source, cursor + 1, head).await?;
-        let mut queue = inner.queue.lock().await;
-        for (commit_lsn, (fence, items)) in commits {
-            let mut mine = Vec::new();
-            for item in items {
-                if shards_for(item.key, db.shard_count, db.shard_count_next)?.contains(&shard) {
-                    mine.push(item);
-                }
+    let source = async {
+        let commit = store::load_set(inner.cluster.pool(), &db.commit_set).await?;
+        let mut source = inner.commit_source(&commit, WAIT_THROUGH).await?;
+        source.wait_through(&inner.cluster, head).await?;
+        anyhow::Ok(source)
+    }
+    .await;
+    let source = match source {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!(
+                "surrealastic: queue rebuild at open, {}: {err:#}",
+                db.commit_set
+            );
+            let why = format!("{err:#}");
+            let mut waiting = inner.rebuild_waiting.lock().await;
+            for shard in 0..span(&db) {
+                waiting
+                    .entry(shard)
+                    .or_insert((0, Instant::now(), why.clone()));
             }
-            queue.entry(shard).or_default().push(Pending {
-                commit: commit_lsn,
-                fence,
-                items: mine,
-            });
+            return;
         }
-        drop(queue);
-        // The copy that acked may be gone. Apply the tail onto the copies that
-        // answer now; the queue still covers a copy that comes back later.
-        // When no copy answers (the search pool is down), the open goes on:
-        // the queue holds the commits for the pump (review M3).
-        let set_id = shard_set_id(&db.db_id, db.epoch, shard);
-        if let Err(err) = inner.replay_tail(&set_id).await {
-            eprintln!("surrealastic: replay {set_id} at open: {err:#}");
+    };
+    for shard in 0..span(&db) {
+        let apply = inner.shard_apply(shard);
+        let _applying = apply.lock().await;
+        if let Err(err) = inner.rebuild_shard(shard, &source, head).await {
+            let set_id = shard_set_id(&db.db_id, db.epoch, shard);
+            eprintln!("surrealastic: queue rebuild at open, {set_id}: {err:#}");
+            let why = format!("{err:#}");
+            inner
+                .rebuild_waiting
+                .lock()
+                .await
+                .entry(shard)
+                .or_insert((0, Instant::now(), why));
         }
     }
-    Ok(())
 }
 
 async fn refuse_filled(cluster: &Cluster, set_id: &str) -> anyhow::Result<()> {
@@ -3717,7 +3902,7 @@ impl CommitSource {
     /// this copy alone). It is at the head the writer had when it was chosen;
     /// a later head is one more ack away.
     async fn wait_through(&mut self, cluster: &Cluster, through: i64) -> anyhow::Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + WAIT_THROUGH;
         while self.applied < through {
             let conn = cluster.maint_conn(&self.node, &self.url).await?;
             let (applied, fence) =
@@ -3754,6 +3939,51 @@ impl CommitSource {
             }
         }
         None
+    }
+}
+
+/// Test hook (fault builds): the nodes whose commit-set copy `commit_source`
+/// skips until released, so no in-sync copy answers — a copy whose socket
+/// gate stays busy past its 400 ms bound (scale-audit M10). Process-wide: the
+/// hook is read before the layout's `Inner` exists, and the live suites open
+/// one layout at a time.
+#[cfg(feature = "fault")]
+static HELD_SOURCES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Test hook: `commit_source` passes that skipped a held copy.
+#[cfg(feature = "fault")]
+static SOURCE_HOLDS: AtomicU64 = AtomicU64::new(0);
+
+/// `true` while `node`'s commit-set copy is held; counts the pass.
+#[cfg(feature = "fault")]
+fn source_held(node: &str) -> bool {
+    let held = HELD_SOURCES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains(node);
+    if held {
+        SOURCE_HOLDS.fetch_add(1, Ordering::Relaxed);
+    }
+    held
+}
+
+#[cfg(feature = "fault")]
+impl Layout {
+    /// Test hook: `commit_source` finds no answering copy on `node` until
+    /// `hold_commit_source(node, false)`.
+    pub fn hold_commit_source(node: &str, hold: bool) {
+        let mut held = HELD_SOURCES.lock().unwrap_or_else(|err| err.into_inner());
+        if hold {
+            held.insert(node.to_string());
+        } else {
+            held.remove(node);
+        }
+    }
+
+    /// Test hook: how many `commit_source` passes skipped a held copy so far.
+    pub fn commit_source_holds() -> u64 {
+        SOURCE_HOLDS.load(Ordering::Relaxed)
     }
 }
 
