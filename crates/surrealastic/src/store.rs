@@ -69,12 +69,15 @@ ALTER TABLE repl_copy ADD COLUMN IF NOT EXISTS database TEXT;
 -- (refill or snapshot). It leaves `version` and `refused_again` for the
 -- monitor and placement. `survivor` (review D8) is a copy that still holds the
 -- history of before a commit set restarted from lsn 0: it is left alone until
--- an operator exports it. NULL for any other state, and for a `failed` row
--- written before this column existed. No semicolons here: the DDL is split on them.
+-- an operator exports it. `parked` (scale-audit M7, D6) is on every copy of a
+-- shard set that parked a body every copy refused: the copies stay `in_sync`
+-- and the set reads yellow until the item lands (a later version, or a
+-- refill). NULL for any other state, and for a `failed` row written before
+-- this column existed. No semicolons here: the DDL is split on them.
 ALTER TABLE repl_copy ADD COLUMN IF NOT EXISTS reason TEXT;
 ALTER TABLE repl_copy DROP CONSTRAINT IF EXISTS repl_copy_reason_check;
 ALTER TABLE repl_copy ADD CONSTRAINT repl_copy_reason_check
-    CHECK (reason IS NULL OR reason IN ('divergent', 'version', 'refused_again', 'survivor'));
+    CHECK (reason IS NULL OR reason IN ('divergent', 'version', 'refused_again', 'survivor', 'parked'));
 
 -- Build slots per node, shared by every process (review M8, D11). A snapshot
 -- or a refill into a node holds one row while it imports. At most
@@ -852,12 +855,14 @@ pub async fn set_copy_positions(
 }
 
 /// Worst health over every set of `pool_name` (`graph` or `search`), in one
-/// query: each set's `copies`, `ack`, and its in-sync copies on `up` nodes
-/// (the same count as `health_of`). Green when the pool has no set.
+/// query: each set's `copies`, `ack`, its in-sync copies on `up` nodes (the
+/// same count as `health_of`), and whether a copy parked a body. Green when
+/// the pool has no set.
 pub async fn pool_health(pool: &PgPool, pool_name: &str) -> anyhow::Result<Health> {
-    let rows = sqlx::query_as::<_, (i32, i32, i64)>(
+    let rows = sqlx::query_as::<_, (i32, i32, i64, i64)>(
         "SELECT s.copies, s.ack,
-                COUNT(*) FILTER (WHERE c.state = 'in_sync' AND n.state = 'up')
+                COUNT(*) FILTER (WHERE c.state = 'in_sync' AND n.state = 'up'),
+                COUNT(*) FILTER (WHERE c.reason = $2)
            FROM repl_set s
            LEFT JOIN repl_copy c ON c.set_id = s.set_id
            LEFT JOIN repl_node n ON n.node_id = c.node_id
@@ -865,12 +870,16 @@ pub async fn pool_health(pool: &PgPool, pool_name: &str) -> anyhow::Result<Healt
           GROUP BY s.set_id, s.copies, s.ack",
     )
     .bind(pool_name)
+    .bind(PARKED)
     .fetch_all(pool)
     .await
     .context("pool health")?;
     Ok(worst_health(rows.into_iter().map(
-        |(copies, ack, in_sync_on_up)| {
-            crate::place::set_health(copies as u32, ack as u32, in_sync_on_up as u32)
+        |(copies, ack, in_sync_on_up, parked)| {
+            crate::place::parked_health(
+                crate::place::set_health(copies as u32, ack as u32, in_sync_on_up as u32),
+                parked > 0,
+            )
         },
     )))
 }
@@ -951,7 +960,8 @@ pub struct CopyRow {
     /// Database this copy serves. `repl_set.database` when the column is NULL.
     pub database: String,
     /// Why a `failed` copy failed (`divergent`, `version`, `refused_again`,
-    /// `survivor`).
+    /// `survivor`), or `parked` on an in-sync copy of a set that parked a
+    /// body every copy refused (scale-audit M7, D6).
     pub reason: Option<String>,
 }
 
@@ -1013,6 +1023,11 @@ impl FailReason {
     }
 }
 
+/// `repl_copy.reason` of every copy of a shard set that parked a body every
+/// copy refused (scale-audit M7, D6). The copies stay `in_sync`: the body is
+/// bad, not the copy. The set reads yellow while a copy carries it.
+pub(crate) const PARKED: &str = "parked";
+
 /// `failed`, with the reason, only while `holder` holds `lease` at `fence`.
 /// Writes only when the state or the reason changes.
 pub async fn fail_copy(
@@ -1070,7 +1085,9 @@ pub async fn fail_copy_unfenced(
 }
 
 /// Writes `repl_copy` only when `state` changes and `holder` holds `lease` at
-/// `fence`. Positions stay on the copy. A copy that leaves `failed` loses its reason.
+/// `fence`. Positions stay on the copy. A copy that leaves `failed` loses its
+/// reason. `parked` stays across a state change (scale-audit M7, D6): it is
+/// the set's condition, not the copy's.
 pub async fn set_copy_state(
     pool: &PgPool,
     set_id: &str,
@@ -1088,18 +1105,55 @@ pub async fn set_copy_state(
         return Ok(false);
     }
     let changed = sqlx::query(
-        "UPDATE repl_copy SET state = $3, reason = NULL
+        "UPDATE repl_copy SET state = $3,
+                reason = CASE WHEN reason = $4 AND $3 <> 'failed' THEN reason ELSE NULL END
           WHERE set_id = $1 AND node_id = $2 AND state <> $3",
     )
     .bind(set_id)
     .bind(node_id)
     .bind(state)
+    .bind(PARKED)
     .execute(&mut *tx)
     .await
     .context("set copy state")?
     .rows_affected();
     tx.commit().await.context("set copy state commit")?;
     Ok(changed > 0)
+}
+
+/// `parked` on every copy of `set_id` (`parked`), or off again: the shard
+/// parked, or landed again, a body every copy refused (scale-audit M7, D6).
+/// The copies keep their state. A `failed` copy keeps the reason of its
+/// failure. Writes only when a row changes and `holder` holds `lease` at
+/// `fence`.
+pub async fn park_set(
+    pool: &PgPool,
+    set_id: &str,
+    parked: bool,
+    lease: &str,
+    holder: &str,
+    fence: i64,
+) -> anyhow::Result<usize> {
+    let mut tx = pool.begin().await.context("park set begin")?;
+    if !lock_lease(&mut tx, lease, holder, fence).await? {
+        tx.rollback().await.ok();
+        return Ok(0);
+    }
+    let changed = sqlx::query(if parked {
+        "UPDATE repl_copy SET reason = $2
+          WHERE set_id = $1 AND state <> 'failed' AND reason IS DISTINCT FROM $2"
+    } else {
+        "UPDATE repl_copy SET reason = NULL
+          WHERE set_id = $1 AND reason = $2"
+    })
+    .bind(set_id)
+    .bind(PARKED)
+    .execute(&mut *tx)
+    .await
+    .context("park set")?
+    .rows_affected();
+    tx.commit().await.context("park set commit")?;
+    Ok(changed as usize)
 }
 
 /// Point `node` at `database` only while `holder` still owns `fence` and the
@@ -1377,7 +1431,11 @@ pub fn health_of(set: &SetRow, copies: &[CopyRow]) -> Health {
         .iter()
         .filter(|c| c.state == "in_sync" && c.node_state == "up")
         .count() as u32;
-    crate::place::set_health(set.copies as u32, set.ack as u32, in_sync_on_up)
+    let parked = copies.iter().any(|c| c.reason.as_deref() == Some(PARKED));
+    crate::place::parked_health(
+        crate::place::set_health(set.copies as u32, set.ack as u32, in_sync_on_up),
+        parked,
+    )
 }
 
 #[cfg(test)]

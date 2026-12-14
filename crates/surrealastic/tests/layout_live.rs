@@ -5184,3 +5184,377 @@ async fn multi_chunk_collision_fans_out_committed_chunk() {
     finish(&cluster, &scratch).await;
     drop(layout);
 }
+
+/// Whether a `raw` answer holds `text` as a string, in either quote style
+/// SurrealDB prints one in.
+fn quotes(text: &str, value: &str) -> bool {
+    text.contains(&format!("'{value}'")) || text.contains(&format!("\"{value}\""))
+}
+
+/// The `heading` table with an assertion that refuses `refused`.
+fn heading_schema(refused: &str) -> Vec<String> {
+    vec![
+        "DEFINE TABLE IF NOT EXISTS heading SCHEMAFULL;".into(),
+        format!("DEFINE FIELD IF NOT EXISTS text ON heading TYPE string ASSERT $value != \"{refused}\";"),
+        "DEFINE FIELD IF NOT EXISTS body ON heading TYPE string;".into(),
+    ]
+}
+
+/// Wipe the database of shard 0 on both copies, the one each copy serves
+/// now (a refill switches a copy to its second database): a shard refill
+/// fills an empty shard (`refuse_filled`).
+async fn wipe_shard(cluster: &Cluster, scratch: &Scratch) {
+    for node in ["n28731", "n28732"] {
+        let live = cluster
+            .live_database(node, &scratch.shards[0].database)
+            .await;
+        remove_database(cluster, node, node_url(node), NS, &live)
+            .await
+            .unwrap();
+    }
+}
+
+async fn shard_rows(cluster: &Cluster, scratch: &Scratch, sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for node in ["n28731", "n28732"] {
+        out.push(q(cluster, node, &scratch.shards[0].database, sql).await);
+    }
+    out
+}
+
+/// scale-audit M7 (D6): a shard body every copy refuses (a search schema
+/// `ASSERT` added by `define_on`) is parked, not re-sent every pump tick
+/// behind the shard's whole queue. The sends stop, later commits apply on
+/// the shard, and the set is yellow with the reason on its copies.
+#[tokio::test]
+async fn a_body_every_copy_refuses_is_parked_and_the_shard_moves_on() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let scratch = Arc::new(scratch);
+    let set = scratch.shards[0].set_id.clone();
+    layout
+        .define_on(&set, &heading_schema("x"))
+        .await
+        .expect("schema on both copies");
+
+    // Commit 1 carries the body both copies refuse. It is acked on the commit
+    // set; the fan-out to the shard is what every copy rejects.
+    let bad = layout
+        .write(Body::new(), vec![heading_item("x")])
+        .await
+        .expect("acked on the commit set");
+    commit_is_number(bad);
+    let sends = |cluster: &Cluster| {
+        (
+            cluster.sends_to(&set, "n28731"),
+            cluster.sends_to(&set, "n28732"),
+        )
+    };
+    let first = sends(&cluster);
+    // Five pump ticks: nothing more is sent for the parked body.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let later = sends(&cluster);
+    assert_eq!(
+        first, later,
+        "the pump re-sends the refused body every 200 ms: {first:?} then {later:?}"
+    );
+
+    // Commit 2 lands on the shard: the parked body is not in its way.
+    let good = layout
+        .write(Body::new(), vec![row_item(1, "later")])
+        .await
+        .expect("acked on the commit set");
+    assert!(good > bad);
+    until("later commit on both copies", || {
+        let cluster = cluster.clone();
+        let scratch = Arc::clone(&scratch);
+        async move {
+            shard_rows(&cluster, &scratch, "SELECT VALUE n FROM row;")
+                .await
+                .iter()
+                .all(|rows| rows.contains('1'))
+        }
+    })
+    .await;
+    for headings in shard_rows(&cluster, &scratch, "SELECT VALUE text FROM heading;").await {
+        assert!(!quotes(&headings, "x"), "{headings}");
+    }
+    let lag = layout.lag().await.unwrap();
+    assert_eq!(lag[0].behind, 0, "{lag:?}");
+    let read = layout
+        .read("SELECT VALUE n FROM row;", Some(good))
+        .await
+        .expect("read");
+    assert!(read.partial.is_empty(), "{:?}", read.partial);
+    assert!(read.rows.contains('1'), "{}", read.rows);
+
+    // The condition is visible: the set is yellow, and the reason is on its
+    // copies, which stay in sync (the body is bad, not the copy).
+    until("the set is yellow", || {
+        let cluster = cluster.clone();
+        let set = set.clone();
+        async move { cluster.health(&set).await.ok() == Some(Health::Yellow) }
+    })
+    .await;
+    let copies = cluster.copies(&set).await.unwrap();
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    for copy in &copies {
+        assert_eq!(copy.state, "in_sync", "{copy:?}");
+        assert_eq!(copy.reason.as_deref(), Some("parked"), "{copy:?}");
+    }
+    assert_ne!(
+        cluster.pool_health("search").await.unwrap(),
+        Health::Green,
+        "the pool reads the parked set"
+    );
+    // The shard's dead-letter list names the commit and the item, with why,
+    // and the commit left the queue.
+    let parked = layout.parked(0).await;
+    assert_eq!(
+        parked.iter().map(|p| (p.commit, p.key)).collect::<Vec<_>>(),
+        vec![(bad, 0)],
+        "{parked:?}"
+    );
+    assert!(!parked[0].reason.is_empty(), "{parked:?}");
+    assert_eq!(layout.parks(), 1);
+    assert!(
+        layout.queued(0).await.is_empty(),
+        "the parked commit left the queue"
+    );
+
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
+/// scale-audit M7 (D6): a park backs the pump off only when it repeats, a
+/// commit that lands ends the run, and the pump itself leaves the shard
+/// alone for the wait.
+#[tokio::test]
+async fn repeated_parks_back_the_pump_off() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(&cluster, &[vec!["n28731", "n28732"]], None, None).await;
+    let layout = Arc::new(layout);
+    let scratch = Arc::new(scratch);
+    let set = scratch.shards[0].set_id.clone();
+    layout
+        .define_on(&set, &heading_schema("x"))
+        .await
+        .expect("schema on both copies");
+
+    // Three commits in a row carry the refused body: a first park costs the
+    // pump nothing beyond its tick, and each repeat doubles the wait.
+    for (n, wait) in [200, 400, 800].into_iter().enumerate() {
+        layout
+            .write(Body::new(), vec![heading_item("x")])
+            .await
+            .expect("acked on the commit set");
+        assert_eq!(layout.parks(), n as u64 + 1);
+        assert_eq!(layout.park_backoff(0), Duration::from_millis(wait));
+    }
+    let parked = layout.parked(0).await;
+    assert_eq!(
+        parked.iter().map(|p| (p.commit, p.key)).collect::<Vec<_>>(),
+        vec![(1, 0), (2, 0), (3, 0)],
+        "{parked:?}"
+    );
+
+    // A commit that carries items for the shard and parks none ends the run
+    // of parks; the next refused body starts again from one tick.
+    layout
+        .write(Body::new(), vec![row_item(1, "ok")])
+        .await
+        .expect("acked on the commit set");
+    assert_eq!(layout.park_backoff(0), Duration::ZERO);
+    layout
+        .write(Body::new(), vec![heading_item("x")])
+        .await
+        .expect("acked on the commit set");
+    assert_eq!(layout.park_backoff(0), Duration::from_millis(200));
+    layout
+        .write(Body::new(), vec![row_item(3, "ok")])
+        .await
+        .expect("acked on the commit set");
+    assert_eq!(layout.park_backoff(0), Duration::ZERO);
+
+    // The pump itself waits. Held, and with the shard's apply lock taken,
+    // six commits queue; released, it parks the six and then leaves the shard
+    // alone for 6.4 s, so a seventh commit queued after that drain lands
+    // only once the wait is over.
+    let before = layout.parks();
+    layout.hold_pump(true);
+    let lock = layout.lock_apply(0).await;
+    let mut writes = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let layout = Arc::clone(&layout);
+        writes.spawn(async move {
+            layout
+                .write(Body::new(), vec![heading_item("x")])
+                .await
+                .expect("acked on the commit set");
+        });
+    }
+    while writes.join_next().await.is_some() {}
+    assert_eq!(layout.queued(0).await.len(), 6);
+    drop(lock);
+    layout.hold_pump(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while layout.parks() < before + 6 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(layout.parks(), before + 6, "the pump parked the six");
+    assert_eq!(layout.park_backoff(0), Duration::from_millis(6400));
+    let lock = layout.lock_apply(0).await;
+    let seventh = layout
+        .write(Body::new(), vec![row_item(2, "after")])
+        .await
+        .expect("acked on the commit set");
+    drop(lock);
+    assert_eq!(layout.queued(0).await, vec![seventh]);
+    // About 1.5 s after the parks: well inside the back-off.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        layout.queued(0).await,
+        vec![seventh],
+        "the pump drained the shard during its back-off"
+    );
+    until("the pump drained the shard after its back-off", || {
+        let layout = Arc::clone(&layout);
+        async move { layout.queued(0).await.is_empty() }
+    })
+    .await;
+    until("row:2 on both copies", || {
+        let cluster = cluster.clone();
+        let scratch = Arc::clone(&scratch);
+        async move {
+            shard_rows(&cluster, &scratch, "SELECT VALUE n FROM row;")
+                .await
+                .iter()
+                .all(|rows| rows.contains('2'))
+        }
+    })
+    .await;
+    assert_eq!(layout.park_backoff(0), Duration::ZERO);
+
+    finish(&cluster, &scratch).await;
+}
+
+/// scale-audit M7 (D6): a refill skips an item every copy refuses and
+/// records it (a rebuilt copy has the owner's schema, so it refuses the body
+/// again), writing the rest of the pack one item at a time; a later commit
+/// that carries a body the schema takes clears the park, and a refill after
+/// it lands every item.
+#[tokio::test]
+async fn a_refill_skips_a_parked_item_and_a_clean_refill_clears_the_park() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let hooks = Arc::new(Hooks {
+        rebuilds: AtomicUsize::new(0),
+        lost: AtomicUsize::new(0),
+        schema_calls: AtomicUsize::new(0),
+        schema: heading_schema("x"),
+    });
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"]],
+        None,
+        Some(hooks.clone()),
+    )
+    .await;
+    let scratch = Arc::new(scratch);
+    let set = scratch.shards[0].set_id.clone();
+    let commit = layout
+        .write(Body::new(), vec![heading_item("x"), row_item(1, "kept")])
+        .await
+        .expect("acked on the commit set");
+    // The engine refused the entry, so the whole pack is parked: the row
+    // that shared it too. The engine's reason is kept.
+    assert_eq!(layout.parks(), 1);
+    let parked = layout.parked(0).await;
+    assert_eq!(
+        parked.iter().map(|p| (p.commit, p.key)).collect::<Vec<_>>(),
+        vec![(commit, 0), (commit, 1)],
+        "{parked:?}"
+    );
+
+    // The refill: both copies wiped, the item table still holding the
+    // refused body. It completes, lacks only that item (the row it wrote is
+    // parked no more), and records the heading again, not twice.
+    wipe_shard(&cluster, &scratch).await;
+    layout.refill(0).await.expect("refill completes");
+    // Once per copy built: each engine refused the body on its own.
+    assert_eq!(layout.parks(), 3, "the refill recorded the item it skipped");
+    let parked = layout.parked(0).await;
+    assert_eq!(
+        parked.iter().map(|p| (p.commit, p.key)).collect::<Vec<_>>(),
+        vec![(commit, 0)],
+        "{parked:?}"
+    );
+    for rows in shard_rows(&cluster, &scratch, "SELECT VALUE n FROM row;").await {
+        assert!(rows.contains('1'), "{rows}");
+    }
+    for headings in shard_rows(&cluster, &scratch, "SELECT VALUE text FROM heading;").await {
+        assert!(!quotes(&headings, "x"), "{headings}");
+    }
+    until("the set is yellow", || {
+        let cluster = cluster.clone();
+        let set = set.clone();
+        async move { cluster.health(&set).await.ok() == Some(Health::Yellow) }
+    })
+    .await;
+
+    // The operator's repair: a later commit carries a body the schema takes.
+    // It lands, the item is parked no more, and the set is not `parked`.
+    layout
+        .write(Body::new(), vec![heading_item("y")])
+        .await
+        .expect("acked on the commit set");
+    until("the fixed heading on both copies", || {
+        let cluster = cluster.clone();
+        let scratch = Arc::clone(&scratch);
+        async move {
+            shard_rows(&cluster, &scratch, "SELECT VALUE text FROM heading;")
+                .await
+                .iter()
+                .all(|headings| quotes(headings, "y"))
+        }
+    })
+    .await;
+    assert_eq!(layout.parks(), 3, "the fixed body landed");
+    assert!(
+        layout.parked(0).await.is_empty(),
+        "{:?}",
+        layout.parked(0).await
+    );
+    assert_eq!(layout.park_backoff(0), Duration::ZERO);
+    let copies = cluster.copies(&set).await.unwrap();
+    for copy in &copies {
+        assert_eq!(copy.reason, None, "{copy:?}");
+    }
+    until("the set is green again", || {
+        let cluster = cluster.clone();
+        let set = set.clone();
+        async move { cluster.health(&set).await.ok() == Some(Health::Green) }
+    })
+    .await;
+
+    // A refill after that lands every item and leaves nothing parked.
+    wipe_shard(&cluster, &scratch).await;
+    layout.refill(0).await.expect("refill lands every item");
+    assert!(layout.parked(0).await.is_empty());
+    assert_eq!(cluster.health(&set).await.unwrap(), Health::Green);
+    for headings in shard_rows(&cluster, &scratch, "SELECT VALUE text FROM heading;").await {
+        assert!(
+            quotes(&headings, "y") && !quotes(&headings, "x"),
+            "{headings}"
+        );
+    }
+    for rows in shard_rows(&cluster, &scratch, "SELECT VALUE n FROM row;").await {
+        assert!(rows.contains('1'), "{rows}");
+    }
+    assert_eq!(hooks.rebuilds.load(Ordering::SeqCst), 0);
+    assert_eq!(hooks.lost.load(Ordering::SeqCst), 0);
+
+    finish(&cluster, &scratch).await;
+}

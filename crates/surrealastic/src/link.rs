@@ -74,7 +74,7 @@ impl SendError {
         }
     }
 
-    fn from_db(db: surrealdb::error::Db) -> Self {
+    fn from_db(db: &surrealdb::error::Db) -> Self {
         use surrealdb::error::Db;
         match db {
             Db::Io(_)
@@ -92,7 +92,7 @@ impl SendError {
         }
     }
 
-    fn from_api(api: surrealdb::error::Api) -> Self {
+    fn from_api(api: &surrealdb::error::Api) -> Self {
         use surrealdb::error::Api;
         match api {
             Api::Ws(_)
@@ -120,7 +120,7 @@ impl std::error::Error for SendError {}
 
 impl From<surrealdb::Error> for SendError {
     fn from(err: surrealdb::Error) -> Self {
-        match err {
+        match &err {
             surrealdb::Error::Api(api) => Self::from_api(api),
             surrealdb::Error::Db(db) => Self::from_db(db),
         }
@@ -170,6 +170,25 @@ fn resource_message(msg: &str) -> bool {
 
 pub(crate) fn is_engine_or_io_text(msg: &str) -> bool {
     resource_message(msg) || transient_message(msg)
+}
+
+/// Why the engine refused a body, when `err` is that: the same line `SendError`
+/// draws between `Body` and the rest, for a failure that has already lost the
+/// variant (a refill's `run_body`, scale-audit M7, D6). A body error that is
+/// not an engine or IO state, as the writer's own check reads it; the engine's
+/// text.
+pub(crate) fn body_refusal(err: &anyhow::Error) -> Option<String> {
+    // The wrapper, not the root: it names its own `Db`/`Api` error as the
+    // source, so that is what the chain ends in.
+    let cause = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<surrealdb::Error>())?;
+    let refused = match cause {
+        surrealdb::Error::Db(db) => matches!(SendError::from_db(db), SendError::Body(_)),
+        surrealdb::Error::Api(api) => matches!(SendError::from_api(api), SendError::Body(_)),
+    };
+    let text = cause.to_string();
+    (refused && !is_engine_or_io_text(&text)).then_some(text)
 }
 
 fn transport_context(err: impl std::fmt::Display, what: &str) -> anyhow::Error {
