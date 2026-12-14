@@ -174,6 +174,7 @@ pub async fn open_writer_with(
     holder: &str,
     owner: Arc<GraphOwner>,
 ) -> anyhow::Result<Option<Layout>> {
+    crate::allocation::validate_workspace_id(ws)?;
     match Layout::open(
         cluster.clone(),
         &db_id(ws),
@@ -275,6 +276,10 @@ pub async fn serve(
     holder: &str,
     config: Config,
 ) -> anyhow::Result<Served> {
+    // Refuse a bad id before anything is migrated or named (review M2).
+    for ws in workspaces {
+        crate::allocation::validate_workspace_id(ws)?;
+    }
     migrate_allocation(database_url).await?;
     for ws in workspaces {
         if wiki_layout(database_url, ws).await.is_err() {

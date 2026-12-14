@@ -40,6 +40,7 @@ pub fn graph_ack(copies: i32) -> i32 {
 /// `joining`, filled by snapshot from an in-sync copy plus catch-up. Never
 /// lowers the count.
 pub async fn set_graph_copies(database_url: &str, ws: &str, copies: i32) -> anyhow::Result<()> {
+    validate_workspace_id(ws)?;
     let pool = PgPool::connect(database_url)
         .await
         .context("connect allocation postgres")?;
@@ -54,6 +55,7 @@ fn validate_graph_copies(ws: &str, copies: i32) -> anyhow::Result<()> {
 }
 
 async fn graph_copies_pool(pool: &PgPool, ws: &str, copies: i32) -> anyhow::Result<()> {
+    validate_workspace_id(ws)?;
     validate_graph_copies(ws, copies)?;
     if copies > 1 {
         seed(pool, GRAPH_NODES).await?;
@@ -70,6 +72,29 @@ async fn graph_copies_pool(pool: &PgPool, ws: &str, copies: i32) -> anyhow::Resu
 
 pub fn db_id(ws: &str) -> String {
     format!("search:{ws}")
+}
+
+/// A workspace id is a hyphenated UUID, the product's form (`-` at 8, 13, 18,
+/// 23 and a hex digit elsewhere), or the documented test form `[a-z0-9]+`
+/// (`h16<pid>`, `gcp<pid>`, ...). It becomes a database name
+/// (`{ws}_{epoch}_{shard}`), a set id (`search:{ws}`) and a lease name, so it
+/// is checked before any of them is built: `⟩`, `;`, `%`, `_`, CR, LF and
+/// spaces are refused (review M2).
+pub fn validate_workspace_id(ws: &str) -> anyhow::Result<()> {
+    let bytes = ws.as_bytes();
+    let uuid = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    let bare = !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !(uuid || bare) {
+        anyhow::bail!("invalid workspace id {ws:?}: must be a hyphenated UUID or [a-z0-9]+");
+    }
+    Ok(())
 }
 
 pub fn commit_set_id(ws: &str) -> String {
@@ -130,13 +155,16 @@ pub async fn migrate_allocation(database_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Insert a wiki that is not already in `layout_db`. Existing rows stay as they are.
+/// Insert a wiki that is not already in `layout_db`. Existing rows stay as
+/// they are. A workspace id that is not a UUID (or the test form) is refused
+/// before anything connects.
 pub async fn ensure_wiki(
     database_url: &str,
     ws: &str,
     shard_count: i32,
     replica_count: i32,
 ) -> anyhow::Result<()> {
+    validate_workspace_id(ws)?;
     let pool = PgPool::connect(database_url)
         .await
         .context("connect allocation postgres")?;
@@ -146,6 +174,12 @@ pub async fn ensure_wiki(
 
 /// Point a node at a different SurrealDB URL. Used when the graph port is not :28730.
 pub async fn set_node_url(database_url: &str, node_id: &str, url: &str) -> anyhow::Result<()> {
+    if node_id.is_empty() || !node_id.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("invalid node id {node_id:?}: must be [0-9]+");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("invalid node url {url:?}: whitespace and control characters are refused");
+    }
     let pool = PgPool::connect(database_url)
         .await
         .context("connect allocation postgres")?;
@@ -159,6 +193,7 @@ pub async fn set_node_url(database_url: &str, node_id: &str, url: &str) -> anyho
 }
 
 pub async fn wiki_layout(database_url: &str, ws: &str) -> anyhow::Result<WikiLayout> {
+    validate_workspace_id(ws)?;
     let pool = PgPool::connect(database_url)
         .await
         .context("connect allocation postgres")?;
@@ -172,10 +207,11 @@ pub async fn wiki_layout(database_url: &str, ws: &str) -> anyhow::Result<WikiLay
     .await
     .context("load layout_db")?
     .context("layout_db row missing")?;
+    // A prefix match, not `LIKE`: `_` and `%` in an id would be wildcards (review M2).
     let search_sets = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM repl_set WHERE set_id LIKE $1 AND pool = 'search'",
+        "SELECT count(*) FROM repl_set WHERE starts_with(set_id, $1) AND pool = 'search'",
     )
-    .bind(format!("{id}:%"))
+    .bind(format!("{id}:"))
     .fetch_one(&pool)
     .await
     .context("count search sets")?;
@@ -199,18 +235,20 @@ pub async fn wiki_layout(database_url: &str, ws: &str) -> anyhow::Result<WikiLay
 
 /// `(set_id, node_id)` pairs for one wiki, ordered.
 pub async fn copy_pairs(database_url: &str, ws: &str) -> anyhow::Result<Vec<(String, String)>> {
+    validate_workspace_id(ws)?;
     let pool = PgPool::connect(database_url)
         .await
         .context("connect allocation postgres")?;
-    let like = format!("{}%", db_id(ws));
+    // A prefix match, not `LIKE`: `_` and `%` in an id would be wildcards (review M2).
+    let prefix = format!("{}:", db_id(ws));
     let commit = commit_set_id(ws);
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT set_id, node_id FROM repl_copy
-         WHERE set_id = $1 OR set_id LIKE $2
+         WHERE set_id = $1 OR starts_with(set_id, $2)
          ORDER BY set_id, node_id",
     )
     .bind(commit)
-    .bind(like)
+    .bind(prefix)
     .fetch_all(&pool)
     .await
     .context("list copies")?;
@@ -367,6 +405,7 @@ async fn ensure_wiki_pool(
     shard_count: i32,
     replica_count: i32,
 ) -> anyhow::Result<()> {
+    validate_workspace_id(ws)?;
     if shard_count < 1 {
         anyhow::bail!("shard_count {shard_count}");
     }
@@ -493,7 +532,7 @@ async fn insert_copy(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{graph_ack, validate_graph_copies};
+    use super::{graph_ack, validate_graph_copies, validate_workspace_id};
 
     #[test]
     fn graph_copies_rejects_zero_and_negative() {
@@ -504,5 +543,90 @@ mod tests {
         assert!(validate_graph_copies("ws1", -1).is_err());
         assert_eq!(graph_ack(1), 1);
         assert_eq!(graph_ack(3), 2);
+    }
+
+    /// Review M2: a workspace id is a hyphenated UUID or the documented test
+    /// form `[a-z0-9]+`. Every id the workspace's tests use is listed here.
+    #[test]
+    fn workspace_id_accepts_uuid_and_the_test_form() {
+        let pid = std::process::id();
+        for ok in [
+            crate::WORKSPACE_ID,
+            "22222222-2222-4222-8222-222222222222",
+            "00000000-0000-4000-8000-000000001234",
+            &format!("{pid:08x}-1111-4111-a111-{:012x}", pid),
+            &format!("{pid:08}-0000-4000-8000-{pid:012}"),
+            &format!("h16{pid}"),
+            &format!("gcp{pid}"),
+            &format!("gcph19{pid}"),
+            &format!("schgraph{pid}"),
+            "a",
+            "0",
+        ] {
+            assert!(validate_workspace_id(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "a⟩; REMOVE DATABASE ⟨b",
+            "a⟨b",
+            "ws_with_underscore",
+            "ws%wild",
+            "ws\r\ninjected",
+            "ws x",
+            "not-a-uuid",
+            "22222222-2222-4222-8222-22222222222",   // 35
+            "222222222-2222-4222-8222-222222222222", // dash at 9
+            "2222222z-2222-4222-8222-222222222222",
+            "ws;x",
+            "ws'x",
+            "wé",
+        ] {
+            let err = validate_workspace_id(bad).expect_err(bad);
+            assert!(err.to_string().contains("invalid workspace id"), "{err}");
+        }
+    }
+
+    /// Review M2: the entry points refuse a bad workspace id before anything
+    /// is named or Postgres is reached (the address here accepts nothing).
+    #[tokio::test]
+    async fn entry_points_refuse_invalid_workspace_id_before_connecting() {
+        let bogus_pg = "postgres://127.0.0.1:1/unused";
+        for bad in [
+            "",
+            "a⟩; REMOVE DATABASE ⟨b",
+            "ws_with_underscore",
+            "ws%wild",
+            "ws\r\ninjected",
+            "not-a-uuid",
+        ] {
+            let err = super::ensure_wiki(bogus_pg, bad, 1, 1)
+                .await
+                .expect_err("ensure_wiki must refuse bad workspace id");
+            assert!(
+                format!("{err:#}").contains("invalid workspace id"),
+                "ensure_wiki({bad:?}) should fail validation before connecting: {err:#}"
+            );
+            let err = super::wiki_layout(bogus_pg, bad)
+                .await
+                .expect_err("wiki_layout must refuse bad workspace id");
+            assert!(
+                format!("{err:#}").contains("invalid workspace id"),
+                "wiki_layout({bad:?}) should fail validation before connecting: {err:#}"
+            );
+            let err = super::copy_pairs(bogus_pg, bad)
+                .await
+                .expect_err("copy_pairs must refuse bad workspace id");
+            assert!(
+                format!("{err:#}").contains("invalid workspace id"),
+                "copy_pairs({bad:?}) should fail validation before connecting: {err:#}"
+            );
+            let err = super::set_graph_copies(bogus_pg, bad, 3)
+                .await
+                .expect_err("set_graph_copies must refuse bad workspace id");
+            assert!(
+                format!("{err:#}").contains("invalid workspace id"),
+                "set_graph_copies({bad:?}) should fail validation before connecting: {err:#}"
+            );
+        }
     }
 }

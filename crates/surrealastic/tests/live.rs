@@ -1219,3 +1219,66 @@ async fn body_error_with_guard_word_does_not_fence_writer() {
         .await
         .expect("E3c: writer must still accept writes after body THROW");
 }
+
+/// Regression test for M2 / E15: a namespace containing `⟩; ...` must be
+/// refused before reaching SurrealDB, leaving `victim` intact.
+#[tokio::test]
+async fn e15_identifier_injection_is_refused() {
+    let _guard = lock();
+    wait_port(28731);
+    let cluster = cluster_with(config_long()).await;
+    let (set_id, database) = scratch(&cluster, 1, 1).await;
+    let _writer = cluster.claim(&set_id, "e15").await.unwrap().unwrap();
+
+    raw(
+        &cluster,
+        "n28731",
+        "http://127.0.0.1:28731",
+        "search",
+        &database,
+        "DEFINE TABLE victim SCHEMALESS; UPSERT victim:1 SET keep = true;",
+    )
+    .await
+    .expect("create victim");
+    let before = raw(
+        &cluster,
+        "n28731",
+        "http://127.0.0.1:28731",
+        "search",
+        &database,
+        "SELECT * FROM victim:1;",
+    )
+    .await
+    .expect("read victim before");
+    assert!(before.contains("keep: true"), "victim missing: {before}");
+
+    let evil_ns = format!("search⟩; USE DB {database}; REMOVE TABLE victim; USE NS ⟨search");
+    let res = raw(
+        &cluster,
+        "n28731",
+        "http://127.0.0.1:28731",
+        &evil_ns,
+        &database,
+        "RETURN 1;",
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "E15: namespace with ⟩ injection must be refused, got: {res:?}"
+    );
+
+    let after = raw(
+        &cluster,
+        "n28731",
+        "http://127.0.0.1:28731",
+        "search",
+        &database,
+        "SELECT * FROM victim:1;",
+    )
+    .await
+    .expect("read victim after");
+    assert!(
+        after.contains("keep: true"),
+        "E15: victim table did not survive! after={after}"
+    );
+}

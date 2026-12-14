@@ -26,7 +26,8 @@ async fn main() -> anyhow::Result<()> {
         env::var("VENUS_GRAPH_HOLDER").ok().as_deref(),
         env::var("HOSTNAME").ok().as_deref(),
     );
-    let mut served = venus_graph::serve(&database_url, &list, &holder, Config::from_env()).await?;
+    let mut served =
+        venus_graph::serve(&database_url, &list, &holder, Config::try_from_env()?).await?;
     // A process that holds no writer lease still routes reads and can take
     // the monitor lease over (step 11), so it keeps running.
     let pool = sqlx::PgPool::connect(&database_url)
