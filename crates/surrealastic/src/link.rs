@@ -11,6 +11,7 @@ use anyhow::Context;
 use surrealdb::engine::remote::ws::{Client, Ws, Wss};
 use surrealdb::opt::auth::Root;
 use surrealdb::opt::Config as SdConfig;
+use surrealdb::opt::WebsocketConfig;
 use surrealdb::Surreal;
 use tokio::sync::Mutex;
 
@@ -175,8 +176,24 @@ fn transport_context(err: impl std::fmt::Display, what: &str) -> anyhow::Error {
     anyhow::Error::from(SendError::Transport(anyhow::anyhow!("{err:#}"))).context(what.to_string())
 }
 
+/// The largest message a node may send this process over one WebSocket, on
+/// the live socket and on the maintenance sockets alike (review H13). The
+/// SDK's default, set here as a design constant: it must stay above the
+/// largest reply one read can produce, which is a catch-up window of at most
+/// `REPL_CATCHUP_BYTES` (16 MiB), or for an entry over that budget one entry
+/// of at most `REPL_ENTRY_BYTES` (4 MiB).
+const MAX_MESSAGE_BYTES: usize = 64 << 20;
+
+/// The SDK connection config every socket is dialed with.
+fn socket_config() -> anyhow::Result<SdConfig> {
+    SdConfig::new()
+        .websocket(WebsocketConfig::new().max_message_size(MAX_MESSAGE_BYTES))
+        .map(|sd| sd.query_timeout(Duration::from_secs(8)))
+        .map_err(|err| transport_context(err, "websocket config"))
+}
+
 pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>> {
-    let sd = SdConfig::new().query_timeout(Duration::from_secs(8));
+    let sd = socket_config()?;
     let db = if let Some(rest) = url.strip_prefix("wss://") {
         let addr = rest.trim_end_matches('/');
         let tls = tls_config(&config.tls_ca)?;
@@ -589,6 +606,79 @@ pub async fn log_ids(
     Ok(record_ids(&response_text(&mut response)))
 }
 
+/// `(lsn, bytes)` of each `_repl_log` row from `from` through `to`, in lsn
+/// order. `bytes` is the length of the body's string form; a row that stores
+/// no body counts 0. No body crosses the socket: a catch-up sizes its page
+/// before it reads any body (review H13). A statement error is `Err`, never an
+/// empty range.
+pub async fn log_sizes(
+    conn: &Conn,
+    namespace: &str,
+    database: &str,
+    from: i64,
+    to: i64,
+) -> anyhow::Result<Vec<(i64, u64)>> {
+    #[cfg(feature = "fault")]
+    note_db(database);
+    let sql = format!(
+        "USE NS {} DB {}; SELECT <string> id AS id, string::len(<string> body) AS bytes FROM _repl_log:{from}..={to};",
+        quoted(namespace),
+        quoted(database)
+    );
+    let _gate = conn.gate.lock().await;
+    let mut response = conn
+        .db
+        .query(sql)
+        .await
+        .map_err(SendError::from)
+        .map_err(anyhow::Error::from)
+        .context("log sizes")?
+        .check()
+        .map_err(SendError::from)
+        .map_err(anyhow::Error::from)
+        .context("log sizes failed")?;
+    for index in 0usize..16 {
+        let Ok(value) = response.take::<surrealdb::Value>(index) else {
+            continue;
+        };
+        if value == surrealdb::Value::default() {
+            continue;
+        }
+        let json = match surrealdb::value::from_value::<serde_json::Value>(value.clone()) {
+            Ok(json) => json,
+            Err(_) => {
+                let text = value.to_string();
+                if text == "NONE" || text.is_empty() {
+                    continue;
+                }
+                surreal_display_json(&text)
+                    .ok_or_else(|| anyhow::anyhow!("log sizes did not convert to JSON"))?
+            }
+        };
+        return Ok(sizes_from_rows(&json));
+    }
+    Ok(Vec::new())
+}
+
+fn sizes_from_rows(value: &serde_json::Value) -> Vec<(i64, u64)> {
+    let rows: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Array(rows) => rows.iter().collect(),
+        serde_json::Value::Object(_) => vec![value],
+        _ => return Vec::new(),
+    };
+    let mut sizes = Vec::new();
+    for row in rows {
+        let Some(lsn) = fence_row_lsn(row.get("id")) else {
+            continue;
+        };
+        // A refill checkpoint (`base`) stores no body to size.
+        let bytes = fence_row_i64(row.get("bytes")).unwrap_or(0);
+        sizes.push((lsn, bytes.max(0) as u64));
+    }
+    sizes.sort_by_key(|(lsn, _)| *lsn);
+    sizes
+}
+
 pub async fn explain_log(
     conn: &Conn,
     namespace: &str,
@@ -858,6 +948,10 @@ fn fences_from_rows(value: &serde_json::Value) -> BTreeMap<i64, i64> {
         out.insert(lsn, fence);
     }
     out
+}
+
+pub(crate) fn log_row_lsn(id: Option<&serde_json::Value>) -> Option<i64> {
+    fence_row_lsn(id)
 }
 
 fn fence_row_lsn(id: Option<&serde_json::Value>) -> Option<i64> {
@@ -1561,5 +1655,33 @@ mod tests {
             msg.contains("REPL_TLS_CA"),
             "error should name REPL_TLS_CA, got: {msg}"
         );
+    }
+
+    #[test]
+    fn log_sizes_are_in_lsn_order_and_a_bodyless_row_counts_zero() {
+        let rows = serde_json::json!([
+            {"id": "_repl_log:3", "bytes": 12},
+            {"id": "_repl_log:1", "bytes": 3_900_000},
+            {"id": "_repl_log:2"}
+        ]);
+        assert_eq!(
+            super::sizes_from_rows(&rows),
+            vec![(1, 3_900_000), (2, 0), (3, 12)]
+        );
+        assert_eq!(
+            super::sizes_from_rows(&serde_json::json!({"id": "_repl_log:5", "bytes": 7})),
+            vec![(5, 7)]
+        );
+        assert!(super::sizes_from_rows(&serde_json::json!([])).is_empty());
+        assert!(super::sizes_from_rows(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn message_cap_covers_a_catch_up_window_and_one_entry() {
+        let cfg = crate::config::Config::from_lookup(|_| None);
+        let largest_reply = cfg.catchup_bytes.saturating_add(u64::from(cfg.entry_bytes));
+        let cap = u64::try_from(super::MAX_MESSAGE_BYTES).unwrap();
+        assert!(cap > largest_reply, "cap {cap} must exceed {largest_reply}");
+        super::socket_config().expect("the SDK accepts its own buffer defaults");
     }
 }

@@ -16,6 +16,13 @@ pub struct Config {
     pub lag_entries: u64,
     pub lag: Duration,
     pub catchup_batch: u32,
+    /// `REPL_CATCHUP_BYTES`: how many bytes of logged body one catch-up read
+    /// brings over the socket at most (review H13). A page of
+    /// `REPL_CATCHUP_BATCH` entries is sized first, then its bodies are read
+    /// in windows under this budget, so a slice of large entries never
+    /// reaches the socket's message cap. An entry larger than the budget is
+    /// read alone.
+    pub catchup_bytes: u64,
     pub log_retain: Duration,
     pub log_retain_entries: u64,
     /// `REPL_LOG_ALERT`: a set whose log holds more entries than this logs an
@@ -83,7 +90,7 @@ impl Config {
         static LOGGED: Once = Once::new();
         LOGGED.call_once(|| {
             eprintln!(
-                "surrealastic: config: lease={}ms renew={}ms entry_docs={} entry_bytes={} lag_entries={} lag={}ms catchup_batch={} log_retain={}s log_retain_entries={} log_alert={} log_alert_bytes={} verify={}ms probe={}ms sweep={}ms map_reload={}ms down={}ms reallocate_delay={}ms place={} max_builds_per_node={} hedge_floor={}ms speculative={:?} shard_timeout={}ms hydrate={}ms p95_target={}ms graph_copies={} max_dump_bytes={}",
+                "surrealastic: config: lease={}ms renew={}ms entry_docs={} entry_bytes={} lag_entries={} lag={}ms catchup_batch={} catchup_bytes={} log_retain={}s log_retain_entries={} log_alert={} log_alert_bytes={} verify={}ms probe={}ms sweep={}ms map_reload={}ms down={}ms reallocate_delay={}ms place={} max_builds_per_node={} hedge_floor={}ms speculative={:?} shard_timeout={}ms hydrate={}ms p95_target={}ms graph_copies={} max_dump_bytes={}",
                 cfg.lease.as_millis(),
                 cfg.renew.as_millis(),
                 cfg.entry_docs,
@@ -91,6 +98,7 @@ impl Config {
                 cfg.lag_entries,
                 cfg.lag.as_millis(),
                 cfg.catchup_batch,
+                cfg.catchup_bytes,
                 cfg.log_retain.as_secs(),
                 cfg.log_retain_entries,
                 cfg.log_alert,
@@ -124,6 +132,7 @@ impl Config {
             lag_entries: lookup_u64_min(&mut get, "REPL_LAG_MAX", 64, 1),
             lag: Duration::from_millis(lookup_u64_min(&mut get, "REPL_LAG_MAX_MS", 1_000, 1)),
             catchup_batch: lookup_u32_min(&mut get, "REPL_CATCHUP_BATCH", 500, 1),
+            catchup_bytes: lookup_u64_min(&mut get, "REPL_CATCHUP_BYTES", 16 * 1024 * 1024, 1),
             log_retain: Duration::from_secs(lookup_u64_min(
                 &mut get,
                 "REPL_LOG_RETAIN_SECS",
@@ -297,6 +306,7 @@ mod tests {
         assert!(zero.lag_entries >= 1);
         assert!(zero.lag > Duration::ZERO);
         assert!(zero.catchup_batch >= 1);
+        assert_eq!(zero.catchup_bytes, 16 * 1024 * 1024);
         assert!(zero.log_retain > Duration::ZERO);
         assert!(zero.log_retain_entries >= 1);
         assert!(zero.probe > Duration::ZERO);
@@ -339,5 +349,17 @@ mod tests {
         assert_eq!(max.max_builds_per_node, 2);
         assert_eq!(max.graph_copies, 1);
         assert!(max.lease > Duration::ZERO);
+    }
+
+    #[test]
+    fn catchup_bytes_default_and_override() {
+        let defaults = Config::from_lookup(|_| None);
+        assert_eq!(defaults.catchup_bytes, 16 * 1024 * 1024);
+        let custom = Config::from_lookup(|k| {
+            (k == "REPL_CATCHUP_BYTES").then(|| (8 * 1024 * 1024).to_string())
+        });
+        assert_eq!(custom.catchup_bytes, 8 * 1024 * 1024);
+        let bad = Config::from_lookup(|k| (k == "REPL_CATCHUP_BYTES").then(|| "nope".to_string()));
+        assert_eq!(bad.catchup_bytes, 16 * 1024 * 1024);
     }
 }
