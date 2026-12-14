@@ -2180,8 +2180,8 @@ impl Inner {
             fence,
         )
         .await;
-        let ns = crate::guard::quote_ident(&set.namespace);
-        let built_ident = crate::guard::quote_ident(&built);
+        let ns = crate::guard::quote_ident(&set.namespace)?;
+        let built_ident = crate::guard::quote_ident(&built)?;
         crate::link::exec(
             &conn,
             &format!("USE NS {ns}; REMOVE DATABASE IF EXISTS {built_ident}; DEFINE DATABASE {built_ident};"),
@@ -3575,8 +3575,8 @@ pub async fn remove_database(
         &conn,
         &format!(
             "USE NS {}; REMOVE DATABASE IF EXISTS {};",
-            crate::guard::quote_ident(namespace),
-            crate::guard::quote_ident(database)
+            crate::guard::quote_ident(namespace)?,
+            crate::guard::quote_ident(database)?
         ),
     )
     .await?;

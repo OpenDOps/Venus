@@ -85,8 +85,12 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_env() -> Self {
-        let cfg = Self::from_lookup(|k| env::var(k).ok());
+    /// From the environment, refusing a credential that carries a control
+    /// character (review M2): `SURREAL_USER`, `SURREAL_PASS`, `REPL_IMPORT_USER`
+    /// and `REPL_IMPORT_PASS` reach SurrealDB as an HTTP header or a SurrealQL
+    /// literal, where a CR or LF would start a new line.
+    pub fn try_from_env() -> anyhow::Result<Self> {
+        let cfg = Self::try_from_lookup(|k| env::var(k).ok())?;
         static LOGGED: Once = Once::new();
         LOGGED.call_once(|| {
             eprintln!(
@@ -120,11 +124,24 @@ impl Config {
                 cfg.max_dump_bytes,
             );
         });
-        cfg
+        Ok(cfg)
     }
 
-    pub(crate) fn from_lookup<F: FnMut(&str) -> Option<String>>(mut get: F) -> Self {
-        Self {
+    /// [`Self::try_from_env`] that refuses a bad credential by panicking: a
+    /// process that cannot build its config must not run with the bad value.
+    pub fn from_env() -> Self {
+        Self::try_from_env().unwrap_or_else(|err| panic!("{err:#}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_lookup<F: FnMut(&str) -> Option<String>>(get: F) -> Self {
+        Self::try_from_lookup(get).unwrap_or_else(|err| panic!("{err:#}"))
+    }
+
+    pub(crate) fn try_from_lookup<F: FnMut(&str) -> Option<String>>(
+        mut get: F,
+    ) -> anyhow::Result<Self> {
+        let cfg = Self {
             lease: Duration::from_millis(lookup_u64_min(&mut get, "REPL_LEASE_MS", 10_000, 1)),
             renew: Duration::from_millis(lookup_u64_min(&mut get, "REPL_RENEW_MS", 3_000, 1)),
             entry_docs: lookup_u32_min(&mut get, "REPL_ENTRY_DOCS", 256, 1),
@@ -196,7 +213,9 @@ impl Config {
                 4 * 1024 * 1024 * 1024,
                 1,
             ),
-        }
+        };
+        validate_credentials(&cfg)?;
+        Ok(cfg)
     }
 
     pub(crate) fn import_password(&self) -> &str {
@@ -206,6 +225,26 @@ impl Config {
             &self.import_pass
         }
     }
+}
+
+/// Refuse a credential with a control character (review M2). `SURREAL_USER`
+/// is the first half of Basic auth's `user:pass` pair, so it may not hold `:`
+/// either. `REPL_IMPORT_PASS` may be empty (it falls back to `SURREAL_PASS`).
+fn validate_credentials(cfg: &Config) -> anyhow::Result<()> {
+    for (name, value) in [
+        ("SURREAL_USER", &cfg.surreal_user),
+        ("SURREAL_PASS", &cfg.surreal_pass),
+        ("REPL_IMPORT_USER", &cfg.import_user),
+        ("REPL_IMPORT_PASS", &cfg.import_pass),
+    ] {
+        if let Some(bad) = value.chars().find(|c| c.is_control()) {
+            anyhow::bail!("{name} contains a control character {bad:?}; refused");
+        }
+    }
+    if cfg.surreal_user.contains(':') {
+        anyhow::bail!("SURREAL_USER contains ':'; refused in Basic credentials");
+    }
+    Ok(())
 }
 
 /// When a second copy is tried for one read.
@@ -361,5 +400,57 @@ mod tests {
         assert_eq!(custom.catchup_bytes, 8 * 1024 * 1024);
         let bad = Config::from_lookup(|k| (k == "REPL_CATCHUP_BYTES").then(|| "nope".to_string()));
         assert_eq!(bad.catchup_bytes, 16 * 1024 * 1024);
+    }
+
+    /// Review M2: every credential knob refuses a control character; a clean
+    /// one passes, and `REPL_IMPORT_PASS` may stay empty.
+    #[test]
+    fn from_lookup_refuses_credentials_with_control_chars() {
+        for name in [
+            "SURREAL_USER",
+            "SURREAL_PASS",
+            "REPL_IMPORT_USER",
+            "REPL_IMPORT_PASS",
+        ] {
+            for bad in ["venus\r\nX-Injected: 1", "venus\n", "ve\0nus", "ve\tus"] {
+                let err = Config::try_from_lookup(|k| (k == name).then(|| bad.to_string()))
+                    .expect_err("a credential with a control character must be refused");
+                let text = format!("{err:#}");
+                assert!(text.contains(name), "{name}: {text}");
+            }
+        }
+        let err = Config::try_from_lookup(|k| (k == "SURREAL_USER").then(|| "a:b".to_string()))
+            .expect_err("':' in SURREAL_USER must be refused");
+        assert!(format!("{err:#}").contains("SURREAL_USER"), "{err:#}");
+        let ok = Config::try_from_lookup(|_| None).expect("defaults are valid");
+        assert_eq!(ok.surreal_user, "venus");
+        assert_eq!(ok.import_pass, "");
+    }
+
+    #[test]
+    #[ignore]
+    fn from_env_child() {
+        let _ = Config::from_env();
+    }
+
+    #[test]
+    fn from_env_refuses_surreal_user_with_cr() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .env("SURREAL_USER", "venus\r\nX-Injected: 1")
+            .args([
+                "--ignored",
+                "--exact",
+                "config::tests::from_env_child",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn from_env_child");
+        assert!(
+            !output.status.success(),
+            "Config::from_env must refuse SURREAL_USER containing CR; stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }

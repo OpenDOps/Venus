@@ -330,7 +330,7 @@ pub async fn cached(
     Ok(conn)
 }
 
-fn quoted(name: &str) -> String {
+fn quoted(name: &str) -> anyhow::Result<String> {
     crate::guard::quote_ident(name)
 }
 
@@ -360,8 +360,8 @@ pub fn db_reads(database: &str) -> u64 {
 }
 
 pub async fn ensure(conn: &Conn, namespace: &str, database: &str) -> anyhow::Result<()> {
-    let ns = quoted(namespace);
-    let db = quoted(database);
+    let ns = quoted(namespace)?;
+    let db = quoted(database)?;
     let sql = format!(
         r#"
 DEFINE NAMESPACE IF NOT EXISTS {ns};
@@ -405,8 +405,8 @@ pub async fn run_body(
     note_db(database);
     let sql = format!(
         "USE NS {} DB {}; {}",
-        quoted(namespace),
-        quoted(database),
+        quoted(namespace)?,
+        quoted(database)?,
         body.sql()
     );
     let _gate = conn.gate.lock().await;
@@ -450,7 +450,7 @@ pub(crate) async fn apply_past_the_gate(
     if entry.tag == "define" {
         crate::body::accept_define_sql(&entry.body.sql()).map_err(SendError::Body)?;
     }
-    let sql = script(namespace, database, entry);
+    let sql = script(namespace, database, entry).map_err(SendError::Body)?;
     let _gate = conn.gate.lock().await;
     let mut query = conn
         .db
@@ -598,8 +598,8 @@ pub async fn log_ids(
 ) -> anyhow::Result<Vec<i64>> {
     let sql = format!(
         "USE NS {} DB {}; SELECT id FROM _repl_log:{from}..={to};",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     let _gate = conn.gate.lock().await;
     let mut response = conn.db.query(sql).await.context("log range")?;
@@ -622,8 +622,8 @@ pub async fn log_sizes(
     note_db(database);
     let sql = format!(
         "USE NS {} DB {}; SELECT <string> id AS id, string::len(<string> body) AS bytes FROM _repl_log:{from}..={to};",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     let _gate = conn.gate.lock().await;
     let mut response = conn
@@ -688,8 +688,8 @@ pub async fn explain_log(
 ) -> anyhow::Result<String> {
     let sql = format!(
         "USE NS {} DB {}; SELECT * FROM _repl_log:{from}..={to} EXPLAIN;",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     let _gate = conn.gate.lock().await;
     let mut response = conn.db.query(sql).await.context("explain")?;
@@ -726,8 +726,8 @@ pub async fn repl_state_row(
     note_db(database);
     let sql = format!(
         "USE NS {} DB {}; SELECT applied_lsn, applied_fence, fence FROM ONLY _repl:state;",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     #[cfg(feature = "fault")]
     while conn.block_state.load(Ordering::Relaxed) {
@@ -778,10 +778,12 @@ pub(crate) async fn repl_state_row_bounded(
 ) -> Option<anyhow::Result<Option<(i64, i64, i64)>>> {
     #[cfg(feature = "fault")]
     note_db(database);
+    let (ns, db) = match (quoted(namespace), quoted(database)) {
+        (Ok(ns), Ok(db)) => (ns, db),
+        (Err(err), _) | (_, Err(err)) => return Some(Err(err)),
+    };
     let sql = format!(
-        "USE NS {} DB {}; SELECT applied_lsn, applied_fence, fence FROM ONLY _repl:state;",
-        quoted(namespace),
-        quoted(database)
+        "USE NS {ns} DB {db}; SELECT applied_lsn, applied_fence, fence FROM ONLY _repl:state;"
     );
     #[cfg(feature = "fault")]
     {
@@ -874,10 +876,12 @@ pub(crate) async fn advance_fence_bounded(
     seen: i64,
     budget: Duration,
 ) -> Option<anyhow::Result<()>> {
+    let (ns, db) = match (quoted(namespace), quoted(database)) {
+        (Ok(ns), Ok(db)) => (ns, db),
+        (Err(err), _) | (_, Err(err)) => return Some(Err(err)),
+    };
     let sql = format!(
-        "USE NS {} DB {}; UPDATE _repl:state SET fence = {fence} WHERE applied_lsn = {seen} AND fence < {fence};",
-        quoted(namespace),
-        quoted(database)
+        "USE NS {ns} DB {db}; UPDATE _repl:state SET fence = {fence} WHERE applied_lsn = {seen} AND fence < {fence};"
     );
     let _gate = conn.gate.lock().await;
     let response = match tokio::time::timeout(budget, conn.db.query(sql)).await {
@@ -899,8 +903,8 @@ pub async fn log_fences(
 ) -> anyhow::Result<BTreeMap<i64, i64>> {
     let sql = format!(
         "USE NS {} DB {}; SELECT id, fence FROM _repl_log:{from}..={to};",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     let _gate = conn.gate.lock().await;
     let mut response = conn
@@ -984,8 +988,8 @@ pub async fn query_json_last(
 ) -> anyhow::Result<serde_json::Value> {
     let script = format!(
         "USE NS {} DB {}; {sql}",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     let _gate = conn.gate.lock().await;
     let mut response = conn
@@ -1076,8 +1080,8 @@ async fn query_json_with(
     note_db(database);
     let script = format!(
         "USE NS {} DB {}; {sql}",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     let _gate = conn.gate.lock().await;
     let mut response = conn
@@ -1381,8 +1385,8 @@ pub async fn raw(
     note_db(database);
     let script = format!(
         "USE NS {} DB {}; {sql}",
-        quoted(namespace),
-        quoted(database)
+        quoted(namespace)?,
+        quoted(database)?
     );
     let _gate = conn.gate.lock().await;
     let mut response = conn

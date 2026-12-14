@@ -491,8 +491,13 @@ pub async fn pool_nodes(pool: &PgPool, pool_name: &str) -> anyhow::Result<Vec<No
 }
 
 /// Validate a `repl_node.url` scheme (`http`, `https`, `ws`, `wss`) and return
-/// the health-probe mode it will use (`"http/plain"` or `"https/tls"`).
+/// the health-probe mode it will use (`"http/plain"` or `"https/tls"`). The
+/// URL's authority is sent as the `Host` header of an export or import, so a
+/// control character or whitespace anywhere in it is refused (review M2).
 pub(crate) fn validate_node_url(url: &str) -> anyhow::Result<&'static str> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("invalid node url {url:?}: whitespace and control characters are refused");
+    }
     if url.starts_with("https://") || url.starts_with("wss://") {
         Ok("https/tls")
     } else if url.starts_with("http://") || url.starts_with("ws://") {
@@ -502,6 +507,15 @@ pub(crate) fn validate_node_url(url: &str) -> anyhow::Result<&'static str> {
             "invalid node url {url:?}: scheme must be one of http://, https://, ws://, wss://"
         )
     }
+}
+
+/// A node id is `[0-9]+`: it is part of every rebuilt database name
+/// (`{set}__{node}__f{fence}`) and is ordered as a number (review M2).
+pub(crate) fn validate_node_id(node_id: &str) -> anyhow::Result<()> {
+    if node_id.is_empty() || !node_id.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("invalid node id {node_id:?}: must be [0-9]+");
+    }
+    Ok(())
 }
 
 /// Join a node (step 12): its id is the next value of `repl_node_seq` that
@@ -521,6 +535,7 @@ pub async fn join_node(
             .await
             .context("repl_node_seq")?;
         let id = id.to_string();
+        validate_node_id(&id)?;
         let inserted = sqlx::query(
             "INSERT INTO repl_node (node_id, pool, url, zone, weight, state)
              VALUES ($1, $2, $3, $4, $5, 'up')
@@ -543,8 +558,9 @@ pub async fn join_node(
     anyhow::bail!("repl_node_seq: no free id in 1000 tries")
 }
 
-/// Insert a node with a chosen id. An id that already has a row, including a
-/// `removed` one, is refused: ids are never reused.
+/// Insert a node with a chosen id. The id must be `[0-9]+` (review M2). An id
+/// that already has a row, including a `removed` one, is refused: ids are
+/// never reused.
 pub async fn add_node(
     pool: &PgPool,
     node_id: &str,
@@ -553,6 +569,7 @@ pub async fn add_node(
     zone: &str,
     weight: i32,
 ) -> anyhow::Result<()> {
+    validate_node_id(node_id)?;
     let probe = validate_node_url(url)?;
     let inserted = sqlx::query(
         "INSERT INTO repl_node (node_id, pool, url, zone, weight, state)
@@ -1497,5 +1514,37 @@ mod health_tests {
         );
         assert!(super::validate_node_url("127.0.0.1:8000").is_err());
         assert!(super::validate_node_url("ftp://node-1:8000").is_err());
+    }
+
+    /// Review M2: a node id is `[0-9]+`; anything that could end a SurrealQL
+    /// `⟨…⟩` identifier or an HTTP header is refused.
+    #[test]
+    fn validate_node_id_is_digits_only() {
+        for ok in ["0", "3", "42", "9223372036854775807"] {
+            assert!(super::validate_node_id(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "3⟩; REMOVE DATABASE ⟨x",
+            "3\r\nX-Injected: 1",
+            "n28732",
+            "a",
+            "-1",
+            "3a",
+            "3 4",
+            "٣",
+        ] {
+            assert!(super::validate_node_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Review M2: a node URL's authority becomes the `Host` header, so a
+    /// control character in it is refused before the scheme is even read.
+    #[test]
+    fn validate_node_url_refuses_control_characters() {
+        assert!(super::validate_node_url("http://ho\r\nst:8000").is_err());
+        assert!(super::validate_node_url("http://127.0.0.1:8000\n").is_err());
+        assert!(super::validate_node_url("http://127.0.0.1:8000 x").is_err());
+        assert!(super::validate_node_url("http://127.0.0.1:8000").is_ok());
     }
 }

@@ -4638,7 +4638,7 @@ impl Mover {
             }
             let mut mismatch = None;
             for table in &tables {
-                let ident = crate::guard::quote_ident(table);
+                let ident = crate::guard::quote_ident(table)?;
                 let sql = format!(
                     "SELECT count() FROM {ident} GROUP ALL; SELECT * FROM {ident} ORDER BY id LIMIT {SAMPLE};"
                 );
@@ -5025,7 +5025,7 @@ impl Mover {
         }
         let mut text = normalize_info(&db);
         for table in tables {
-            let quoted = crate::guard::quote_ident(&table);
+            let quoted = crate::guard::quote_ident(&table)?;
             let info = crate::link::query_json(
                 &conn,
                 namespace,
@@ -6779,8 +6779,8 @@ pub(crate) async fn drop_database(
     namespace: &str,
     database: &str,
 ) -> anyhow::Result<()> {
-    let ns = crate::guard::quote_ident(namespace);
-    let db = crate::guard::quote_ident(database);
+    let ns = crate::guard::quote_ident(namespace)?;
+    let db = crate::guard::quote_ident(database)?;
     crate::link::exec(
         conn,
         &format!("USE NS {ns}; REMOVE DATABASE IF EXISTS {db};"),
@@ -7325,9 +7325,9 @@ impl LaneCopy {
             job.writer_fence,
         )
         .await;
-        let ns = crate::guard::quote_ident(&self.namespace);
-        let built_ident = crate::guard::quote_ident(&built);
-        let import_user = crate::guard::quote_ident(&self.cluster.config().import_user);
+        let ns = crate::guard::quote_ident(&self.namespace)?;
+        let built_ident = crate::guard::quote_ident(&built)?;
+        let import_user = crate::guard::quote_ident(&self.cluster.config().import_user)?;
         let import_pass = self.cluster.config().import_password().replace('\'', "''");
         crate::link::exec(
             &conn,

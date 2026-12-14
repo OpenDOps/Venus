@@ -370,6 +370,14 @@ fn parse_endpoint(
         (false, rest)
     };
     let authority = rest.trim_end_matches('/');
+    // The authority is the request's `Host` header (review M2).
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        anyhow::bail!("invalid node url {url:?}: the authority must not be empty or contain whitespace or control characters");
+    }
     let (host, port) = if authority.starts_with('[') {
         let addr: std::net::SocketAddr = authority
             .parse()
@@ -388,6 +396,33 @@ fn parse_endpoint(
         None
     };
     Ok((host, port, authority.to_string(), tls))
+}
+
+/// A value that goes into a header line: never empty, never a control
+/// character, so a CR or LF cannot end the header and start another line or a
+/// body (review M2).
+fn validate_header_value(name: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("{name} must not be empty in an HTTP header");
+    }
+    if let Some(bad) = value.chars().find(|c| c.is_control()) {
+        anyhow::bail!(
+            "{name} contains a control character {bad:?}; refused as an HTTP header value"
+        );
+    }
+    Ok(())
+}
+
+/// The method and the path of the request line: a fixed token each, so no
+/// space can shift the line's parts and no control character can end it.
+fn validate_request_line(method: &str, path: &str) -> anyhow::Result<()> {
+    if method.is_empty() || !method.chars().all(|c| c.is_ascii_uppercase()) {
+        anyhow::bail!("invalid HTTP method {method:?}");
+    }
+    if !path.starts_with('/') || !path.chars().all(|c| c.is_ascii_graphic()) {
+        anyhow::bail!("invalid HTTP path {path:?}");
+    }
+    Ok(())
 }
 
 struct Request {
@@ -430,6 +465,7 @@ impl Request {
         body: String,
     ) -> anyhow::Result<Self> {
         let (host, port, authority, tls) = parse_endpoint(config, url)?;
+        validate_request_line(method, path)?;
         let len = body.len();
         let head = format!(
             "{method} {path} HTTP/1.0\r\nHost: {authority}\r\nAccept: application/json\r\n\
@@ -457,6 +493,15 @@ impl Request {
         send: Option<(PathBuf, u64)>,
     ) -> anyhow::Result<Self> {
         let (host, port, authority, tls) = parse_endpoint(config, url)?;
+        validate_request_line(method, path)?;
+        validate_header_value("SURREAL_USER", &config.surreal_user)?;
+        if config.surreal_user.contains(':') {
+            anyhow::bail!("SURREAL_USER contains ':'; refused in Basic credentials");
+        }
+        validate_header_value("SURREAL_PASS", &config.surreal_pass)?;
+        validate_header_value("Authorization", authorization)?;
+        validate_header_value("surreal-ns", namespace)?;
+        validate_header_value("surreal-db", database)?;
         let accept = if path == "/export" {
             "application/octet-stream"
         } else {
@@ -752,6 +797,93 @@ mod tests {
         assert!(
             text.contains("exceeds limit") || text.contains("too large"),
             "{text}"
+        );
+    }
+
+    /// Review M2: `namespace`, `database`, the credentials and the
+    /// authorization header reach the wire as header lines, so a CR, LF, NUL
+    /// or other control character in any of them is refused before a request
+    /// is built.
+    #[test]
+    fn request_refuses_header_injection_and_control_chars() {
+        let config = Config::from_env();
+        for bad in [
+            "search\r\nX-Injected: 1",
+            "search\nX-Injected: 1",
+            "search\rX-Injected: 1",
+            "search\0tail",
+            "",
+        ] {
+            assert!(
+                Request::new(
+                    &config,
+                    "http://127.0.0.1:8000",
+                    "GET",
+                    "/export",
+                    bad,
+                    "db1",
+                    None
+                )
+                .is_err(),
+                "namespace {bad:?} must be refused"
+            );
+            assert!(
+                Request::new(
+                    &config,
+                    "http://127.0.0.1:8000",
+                    "GET",
+                    "/export",
+                    "search",
+                    bad,
+                    None
+                )
+                .is_err(),
+                "database {bad:?} must be refused"
+            );
+            assert!(
+                Request::new_with_auth_header(
+                    &config,
+                    bad,
+                    "http://127.0.0.1:8000",
+                    "POST",
+                    "/import",
+                    "search",
+                    "db1",
+                    None,
+                )
+                .is_err(),
+                "authorization {bad:?} must be refused"
+            );
+        }
+        let mut bad_user = config.clone();
+        bad_user.surreal_user = "venus\r\nX-Injected: 1".into();
+        assert!(
+            Request::new(
+                &bad_user,
+                "http://127.0.0.1:8000",
+                "GET",
+                "/export",
+                "search",
+                "db1",
+                None,
+            )
+            .is_err(),
+            "SURREAL_USER with CR/LF must be refused at Request::new"
+        );
+        let mut bad_pass = config;
+        bad_pass.surreal_pass = "secret\nline".into();
+        assert!(
+            Request::new(
+                &bad_pass,
+                "http://127.0.0.1:8000",
+                "GET",
+                "/export",
+                "search",
+                "db1",
+                None,
+            )
+            .is_err(),
+            "SURREAL_PASS with LF must be refused at Request::new"
         );
     }
 

@@ -50,11 +50,11 @@ pub enum ApplyStatus {
 /// it is a body error (review M5).
 pub(crate) const FIRST_BODY_STATEMENT: usize = 9;
 
-pub fn script(namespace: &str, database: &str, entry: &Entry) -> String {
-    let ns = quote_ident(namespace);
-    let db = quote_ident(database);
+pub fn script(namespace: &str, database: &str, entry: &Entry) -> anyhow::Result<String> {
+    let ns = quote_ident(namespace)?;
+    let db = quote_ident(database)?;
     let body = entry.body.sql();
-    format!(
+    Ok(format!(
         r#"
 USE NS {ns} DB {db};
 BEGIN TRANSACTION;
@@ -91,7 +91,7 @@ UPDATE _repl:state SET fence = $wfence, applied_lsn = $lsn, applied_fence = $fen
 RETURN {{ status: "ok", applied_lsn: $lsn, applied_fence: $fence }};
 COMMIT TRANSACTION;
 "#
-    )
+    ))
 }
 
 /// Classify a guard `THROW` message. Matches the whole message (after
@@ -121,24 +121,77 @@ pub fn classify(err: &str) -> Option<ApplyStatus> {
     None
 }
 
-pub(crate) fn quote_ident(name: &str) -> String {
+/// Quote a SurrealQL identifier, failing closed on empty names, angle-bracket
+/// delimiters (`⟨`, `⟩`), and any control character (`\r`, `\n`, `\0`, etc.).
+pub(crate) fn quote_ident(name: &str) -> anyhow::Result<String> {
+    if name.is_empty() {
+        anyhow::bail!("empty SurrealQL identifier");
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| *c == '⟨' || *c == '⟩' || c.is_control())
+    {
+        anyhow::bail!("invalid SurrealQL identifier {name:?}: disallowed character {bad:?}");
+    }
     if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && name
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
     {
-        name.to_string()
+        Ok(name.to_string())
     } else {
-        format!("⟨{name}⟩")
+        Ok(format!("⟨{name}⟩"))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{script, Entry};
+    use super::{quote_ident, script, Entry};
     use crate::body::Body;
     use serde_json::json;
+
+    #[test]
+    fn quote_ident_refuses_delimiters_and_control_chars() {
+        assert_eq!(quote_ident("search").unwrap(), "search");
+        assert_eq!(quote_ident("_repl").unwrap(), "_repl");
+        assert_eq!(
+            quote_ident("77e4a2b1-8b40-5979-a73c-fd4477216d00").unwrap(),
+            "⟨77e4a2b1-8b40-5979-a73c-fd4477216d00⟩"
+        );
+        for bad in [
+            "",
+            "search⟩; USE DB x; REMOVE TABLE victim; USE NS ⟨search",
+            "a⟨b",
+            "a⟩b",
+            "a\rb",
+            "a\nb",
+            "a\0b",
+            "a\tb",
+            "a\x7fb",
+        ] {
+            assert!(
+                quote_ident(bad).is_err(),
+                "quote_ident({bad:?}) must be refused"
+            );
+        }
+        let entry = Entry {
+            lsn: 1,
+            prev: 0,
+            prev_fence: 0,
+            fence: 1,
+            tag: "t".into(),
+            at: "2026-12-14T00:00:00Z".into(),
+            body: Body::new().upsert("row:1", json!({ "n": 1 })),
+        };
+        assert!(script(
+            "search⟩; USE DB x; REMOVE TABLE victim; USE NS ⟨search",
+            "db",
+            &entry
+        )
+        .is_err());
+        assert!(script("search", "a⟩; REMOVE DATABASE ⟨b", &entry).is_err());
+    }
 
     /// The log row stores the writer's digest of the body, and `already` is
     /// answered only when the row at that lsn carries the same digest. A
@@ -157,7 +210,7 @@ mod tests {
             at: "2026-12-06T00:00:00Z".into(),
             body: Body::new().upsert("row:1", json!({ "n": 1 })),
         };
-        let text = script("ns", "db", &entry);
+        let text = script("ns", "db", &entry).expect("script");
         assert!(
             text.contains("digest: $digest"),
             "the log row must store the digest the writer bound"
