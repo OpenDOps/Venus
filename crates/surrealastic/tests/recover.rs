@@ -2111,6 +2111,150 @@ async fn an_inherited_version_failure_is_left() {
     drop_set(&cluster, &database).await;
 }
 
+/// scale-audit M8: a copy `failed` because it refused the same body again
+/// after its rebuild (`refused_again`) is on the next claim's repair list,
+/// like a `divergent` copy: once its version matches an in-sync copy's, it is
+/// rebuilt. :28732 ends `in_sync` with :28731's rows, by one snapshot.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_inherited_refused_again_copy_is_rebuilt_once_versions_match() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let first = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&first, &set_id, 1, 5).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await < 5 {
+        assert!(Instant::now() < deadline, ":28732 never reached 5");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first.stop_renew();
+    drop(first);
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    // Its rows no longer match: only a rebuild brings them back.
+    let live_b = live(&cluster, B.0, &database).await;
+    raw(&cluster, B.0, B.1, NS, &live_b, "DELETE item;")
+        .await
+        .unwrap();
+    cluster
+        .mark_failed(&set_id, B.0, "refused_again")
+        .await
+        .unwrap();
+    let shots = cluster.snapshots();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    until_in_sync(&cluster, &set_id, &database, 5).await;
+    copies_agree(&cluster, &set_id, &database, 5).await;
+    assert_eq!(
+        cluster.snapshots(),
+        shots + 1,
+        "rebuilt more than once, or not by snapshot"
+    );
+    assert_eq!(reason(&cluster, &set_id, B.0).await, None);
+    drop(next);
+    drop_set(&cluster, &database).await;
+}
+
+/// scale-audit M8: the `refused_again` repair waits for the versions to match
+/// (as the `version` one does, review L3). On another engine version the copy
+/// stays `failed{refused_again}`, is sent nothing, and is not snapshotted.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_inherited_refused_again_copy_on_another_version_is_left() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let first = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&first, &set_id, 1, 3).await;
+    first.stop_renew();
+    drop(first);
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    cluster
+        .mark_failed(&set_id, B.0, "refused_again")
+        .await
+        .unwrap();
+    // The node was not upgraded: its version still differs.
+    cluster.set_version(&set_id, B.0, Some("0.0.0-test"));
+    let shots = cluster.snapshots();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    let sent = cluster.sends_to(&set_id, B.0);
+    write_n(&next, &set_id, 4, 5).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(state(&cluster, &set_id, B.0).await, "failed");
+    assert_eq!(
+        reason(&cluster, &set_id, B.0).await.as_deref(),
+        Some("refused_again")
+    );
+    assert_eq!(
+        cluster.snapshots(),
+        shots,
+        "a copy on another version was snapshotted"
+    );
+    assert_eq!(
+        cluster.sends_to(&set_id, B.0),
+        sent,
+        "a copy on another version was sent entries"
+    );
+    drop(next);
+    drop_set(&cluster, &database).await;
+}
+
+/// scale-audit M8: a repair that fails on a transient fault is retried, not
+/// left until a restart. :28732 refuses entry 4; its repair's snapshot is held
+/// at `L0` and :28731 is stopped before the export, so the export fails and
+/// the copy stays `refused`. :28731 comes back; the ladder runs again and
+/// :28732 ends `in_sync` with :28731, under the same writer.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_failed_repair_is_retried() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 3).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await < 3 {
+        assert!(Instant::now() < deadline, ":28732 never reached 3");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cluster.set_fault(&set_id, B.0, Some(Fault::RejectEntry));
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    let write = {
+        let (writer, set_id) = (writer.clone(), set_id.clone());
+        tokio::spawn(async move { writer.write(&set_id, doc(4), "t").await })
+    };
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    // The reference is briefly unreachable: the export fails.
+    let stopped = Stopped::search_0();
+    cluster.hold_snapshot_at(None);
+    let got = tokio::time::timeout(Duration::from_secs(20), write)
+        .await
+        .expect("the write did not return")
+        .expect("the write failed")
+        .expect("ack 1 on :28731");
+    assert_eq!(got, 4);
+    assert_eq!(
+        state(&cluster, &set_id, B.0).await,
+        "refused",
+        "a repair whose export failed"
+    );
+    // `Stopped` starts :28731 again and waits for `/health`.
+    drop(stopped);
+    until_state(&cluster, &set_id, B.0, "in_sync").await;
+    same_copies(&cluster, &set_id, &database, 4).await;
+    assert_eq!(cluster.snapshots(), 2, "one failed, one retried");
+    drop(writer);
+    drop_set(&cluster, &database).await;
+}
+
 /// A 2 s lease renewed every 200 ms, so a renew outage outlives the lease.
 fn short_lease() -> Config {
     let mut config = config();

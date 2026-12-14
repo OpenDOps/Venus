@@ -66,8 +66,10 @@ ALTER TABLE repl_copy ADD CONSTRAINT repl_copy_state_check
 ALTER TABLE repl_copy ADD COLUMN IF NOT EXISTS database TEXT;
 
 -- Why a copy is `failed` (review D7). The next writer repairs `divergent`
--- (refill or snapshot). It leaves `version` and `refused_again` for the
--- monitor and placement. `survivor` (review D8) is a copy that still holds the
+-- (refill or snapshot). `version` and `refused_again` are rebuilt once the
+-- copy's version matches an in-sync copy's again (scale-audit M8 for
+-- `refused_again`, which placement also replaces after REPL_REALLOCATE_DELAY_MS).
+-- `survivor` (review D8) is a copy that still holds the
 -- history of before a commit set restarted from lsn 0: it is left alone until
 -- an operator exports it. `parked` (scale-audit M7, D6) is on every copy of a
 -- shard set that parked a body every copy refused: the copies stay `in_sync`
@@ -1027,6 +1029,12 @@ impl FailReason {
 /// copy refused (scale-audit M7, D6). The copies stay `in_sync`: the body is
 /// bad, not the copy. The set reads yellow while a copy carries it.
 pub(crate) const PARKED: &str = "parked";
+
+/// `repl_copy.reason` of a copy that refused the same body again after its
+/// rebuild (divergence.md step 5). Placement counts it as absent once
+/// `REPL_REALLOCATE_DELAY_MS` passed, and a claim rebuilds it once its version
+/// matches an in-sync copy's again (scale-audit M8).
+pub(crate) const REFUSED_AGAIN: &str = "refused_again";
 
 /// `failed`, with the reason, only while `holder` holds `lease` at `fence`.
 /// Writes only when the state or the reason changes.
