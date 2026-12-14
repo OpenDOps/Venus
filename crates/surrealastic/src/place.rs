@@ -110,6 +110,17 @@ pub fn set_health(copies: u32, ack: u32, in_sync_on_up: u32) -> Health {
     }
 }
 
+/// A set that parked a body every copy refused (scale-audit M7, D6) reads
+/// yellow: its copies are in sync, but word search lacks the item until an
+/// operator acts. Red stays red: a parked body does not hide a set that
+/// cannot ack.
+pub fn parked_health(health: Health, parked: bool) -> Health {
+    match (health, parked) {
+        (Health::Green, true) => Health::Yellow,
+        (health, _) => health,
+    }
+}
+
 fn score(set_id: &str, node_id: &str, weight: i32) -> f64 {
     let key = format!("{set_id}:{node_id}");
     let hash = xxh3_64(key.as_bytes());
@@ -122,7 +133,16 @@ fn score(set_id: &str, node_id: &str, weight: i32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::NodeState;
+    use super::{parked_health, set_health, Health, NodeState};
+
+    #[test]
+    fn a_parked_set_is_yellow_unless_it_is_red() {
+        assert_eq!(parked_health(Health::Green, true), Health::Yellow);
+        assert_eq!(parked_health(Health::Green, false), Health::Green);
+        assert_eq!(parked_health(Health::Yellow, true), Health::Yellow);
+        assert_eq!(parked_health(Health::Red, true), Health::Red);
+        assert_eq!(set_health(2, 1, 2), Health::Green);
+    }
 
     #[test]
     fn node_state_parse_distinguishes_down_from_unknown() {

@@ -836,6 +836,42 @@ fn nobody_committed(
     }
 }
 
+/// Every copy this write reached refused the body itself, so it never became
+/// history (scale.md, "refused body"). The text is the engine's, on the first
+/// copy, and `Display` prints it as the caller read it before the type
+/// existed. The caller of a commit set receives the error; a shard's caller
+/// parks the commit instead of re-sending it (scale-audit M7, D6).
+#[derive(Debug)]
+pub(crate) struct BodyRefused {
+    text: String,
+}
+
+impl std::fmt::Display for BodyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.text)
+    }
+}
+
+impl std::error::Error for BodyRefused {}
+
+/// Why every copy refused the body, when that is why `err` failed.
+pub(crate) fn body_refused(err: &anyhow::Error) -> Option<String> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<BodyRefused>())
+        .map(|refused| refused.text.clone())
+}
+
+/// The first copy's refusal, typed when every copy refused the body itself.
+fn refused(err: anyhow::Error, every_copy: bool) -> anyhow::Error {
+    if every_copy {
+        anyhow::Error::new(BodyRefused {
+            text: format!("{err:#}"),
+        })
+    } else {
+        err
+    }
+}
+
 /// `Some(lsn)` when a write returns at once instead of waiting at the
 /// occupied gate: a shard set's write whose body is the one an occupied lsn
 /// holds. That is the layout's pump re-sending a commit a settle already
@@ -3447,6 +3483,21 @@ impl Writer {
         self.mover.mark_refused(set_id, node).await;
     }
 
+    /// `parked` on every copy of `set_id`, or off again: a shard parked, or
+    /// landed again, a body every copy refused (scale-audit M7, D6). How many
+    /// rows changed; 0 when this writer no longer holds the lease.
+    pub(crate) async fn park_set(&self, set_id: &str, parked: bool) -> anyhow::Result<usize> {
+        store::park_set(
+            self.cluster.pool(),
+            set_id,
+            parked,
+            &self.lease,
+            &self.holder,
+            self.fence,
+        )
+        .await
+    }
+
     /// Test hook: drop every copy's lane so the next send gets `lane closed`.
     #[cfg(feature = "fault")]
     pub async fn close_lanes(&self, set_id: &str) {
@@ -3847,7 +3898,10 @@ impl Writer {
                     && refusing
                         .iter()
                         .all(|(_, err)| !crate::link::is_engine_or_io_text(&format!("{err:#}")));
-                if matches!(nobody, Nobody::Rejected) && explicit_rejection && !is_tip {
+                // Every copy refused the body itself: it is bad, not the
+                // engine's state, and the caller is told so by the type.
+                let bad_body = matches!(nobody, Nobody::Rejected) && explicit_rejection;
+                if bad_body && !is_tip {
                     // A newer lsn is already issued (recover.md step 4). Rolling
                     // back would leave an lsn with no log row under it: fill it
                     // with an empty entry tagged `hole`, then the successors land.
@@ -3857,7 +3911,7 @@ impl Writer {
                         .queue_hole(set_id, entry.as_ref(), ack as usize, unsettle)
                         .await;
                     if let Some((_, err)) = refusing.into_iter().next() {
-                        return Err(err);
+                        return Err(refused(err, bad_body));
                     }
                     anyhow::bail!("acked 0 of {ack}");
                 }
@@ -3874,7 +3928,7 @@ impl Writer {
                 }
                 drop(unsettle);
                 if let Some((_, err)) = refusing.into_iter().next() {
-                    return Err(err);
+                    return Err(refused(err, bad_body));
                 }
                 anyhow::bail!("acked 0 of {ack}");
             }

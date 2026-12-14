@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde_json::{json, Value};
@@ -53,6 +53,19 @@ pub struct ShardLag {
     pub behind: i64,
 }
 
+/// A shard body every copy refused (scale-audit M7, D6): parked, not sent
+/// again. Word search lacks the item until an operator fixes the schema and
+/// refills the shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parked {
+    /// The commit the body belongs to.
+    pub commit: i64,
+    /// The item the refused entry carried.
+    pub key: i64,
+    /// Why every copy refused it: the engine's error, on the first copy.
+    pub reason: String,
+}
+
 struct Pending {
     commit: i64,
     /// The commit's fence: with `commit`, what the shard cursor names (D5).
@@ -73,6 +86,14 @@ struct Inner {
     /// write to one of them queues its commit for the pump instead of waiting
     /// for the apply lock the refill holds (review H6).
     refilling: std::sync::Mutex<HashMap<i32, u32>>,
+    /// Per shard, the bodies every copy refused, by `(commit, key)` (review
+    /// M7, D6): not sent again, and what the set's `parked` reason stands for.
+    parked: tokio::sync::Mutex<BTreeMap<i32, Vec<Parked>>>,
+    /// Bodies parked so far, by the pump or by a refill.
+    parks: AtomicU64,
+    /// Per shard, the pump's back-off after parks in a row: how many in a
+    /// row, and until when the pump leaves the shard alone.
+    park_backoff: std::sync::Mutex<HashMap<i32, (u32, Instant)>>,
     /// Last TCP probe. The write path trusts this and does not dial.
     probes: tokio::sync::Mutex<HashMap<String, bool>>,
     /// Shard cursor last applied by this process. A missing shard is unknown.
@@ -131,8 +152,30 @@ const RECOVER_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// Wait after the `failures`-th recovery failure in a row: `base`, then
 /// doubled each time, capped at `RECOVER_BACKOFF_MAX`.
 pub(crate) fn backoff_delay(base: Duration, failures: u32) -> Duration {
+    backoff_capped(base, failures, RECOVER_BACKOFF_MAX)
+}
+
+fn backoff_capped(base: Duration, failures: u32, cap: Duration) -> Duration {
     base.saturating_mul(1_u32 << failures.saturating_sub(1).min(16))
-        .min(RECOVER_BACKOFF_MAX)
+        .min(cap)
+}
+
+/// One tick of the pump: how often it drains a shard with queued commits.
+const PUMP_TICK: Duration = Duration::from_millis(200);
+
+/// Longest the pump leaves a shard alone after it parked bodies in a row
+/// (scale-audit M7, D6).
+const PARK_BACKOFF_MAX: Duration = Duration::from_secs(10);
+
+/// Parked bodies remembered per shard. Past it the oldest go; the count of
+/// parks keeps.
+const PARKED_KEEP: usize = 4096;
+
+/// How long the pump leaves a shard alone after its `streak`-th park in a
+/// row: one tick, so a first park costs nothing and only a repeat backs
+/// off, doubled each time, capped at `PARK_BACKOFF_MAX`.
+fn park_backoff(streak: u32) -> Duration {
+    backoff_capped(PUMP_TICK, streak, PARK_BACKOFF_MAX)
 }
 
 pub struct Layout {
@@ -414,6 +457,9 @@ impl Layout {
                     .collect(),
             ),
             refilling: std::sync::Mutex::new(HashMap::new()),
+            parked: tokio::sync::Mutex::new(BTreeMap::new()),
+            parks: AtomicU64::new(0),
+            park_backoff: std::sync::Mutex::new(HashMap::new()),
             probes: tokio::sync::Mutex::new(HashMap::new()),
             cursors: tokio::sync::Mutex::new(HashMap::new()),
             pump_held: AtomicBool::new(false),
@@ -444,7 +490,7 @@ impl Layout {
             let stop = Arc::clone(&stop);
             tokio::spawn(async move {
                 while !stop.load(Ordering::Relaxed) && !inner.writer.is_stopped() {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(PUMP_TICK).await;
                     if stop.load(Ordering::Relaxed) || inner.writer.is_stopped() {
                         break;
                     }
@@ -455,6 +501,11 @@ impl Layout {
                     for shard in shards {
                         if inner.writer.is_stopped() {
                             break;
+                        }
+                        // A shard that parked bodies in a row is left alone
+                        // until its back-off ends (review M7, D6).
+                        if inner.park_waiting(shard) {
+                            continue;
                         }
                         if inner.apply_queued(shard).await.is_err() {
                             continue;
@@ -848,6 +899,32 @@ impl Layout {
             .unwrap_or_default()
     }
 
+    /// Test hook: the bodies every copy refused and this shard parked, by
+    /// `(commit, key)` (scale-audit M7, D6).
+    #[cfg(feature = "fault")]
+    pub async fn parked(&self, shard: i32) -> Vec<Parked> {
+        self.inner
+            .parked
+            .lock()
+            .await
+            .get(&shard)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Test hook: bodies parked so far, by the pump or by a refill.
+    #[cfg(feature = "fault")]
+    pub fn parks(&self) -> u64 {
+        self.inner.parks.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: the wait the last park left on `shard`, for the pump:
+    /// zero when no park is in a row.
+    #[cfg(feature = "fault")]
+    pub fn park_backoff(&self, shard: i32) -> Duration {
+        self.inner.park_delay(shard)
+    }
+
     /// Fill an empty shard from the commit set's item table. A sibling shard is not a source.
     pub async fn refill(&self, shard: i32) -> anyhow::Result<()> {
         self.inner.refill(shard).await
@@ -907,6 +984,120 @@ impl Inner {
                 queue.remove(&shard);
             }
         }
+    }
+
+    /// Every copy refused the bodies of `keys` at `commit` (scale-audit M7,
+    /// D6): they are parked, not sent again. The shard's dead-letter list
+    /// records why, the set reads `parked`, and the pump backs off. A park
+    /// of the same `(commit, key)` replaces the earlier one.
+    async fn park(&self, shard: i32, set_id: &str, commit: i64, keys: &[i64], reason: &str) {
+        self.parks.fetch_add(1, Ordering::Relaxed);
+        let reason: String = reason.chars().take(512).collect();
+        let mut parked = self.parked.lock().await;
+        let list = parked.entry(shard).or_default();
+        let was_empty = list.is_empty();
+        for key in keys {
+            let entry = Parked {
+                commit,
+                key: *key,
+                reason: reason.clone(),
+            };
+            match list.binary_search_by_key(&(commit, *key), |p| (p.commit, p.key)) {
+                Ok(at) => list[at] = entry,
+                Err(at) => list.insert(at, entry),
+            }
+        }
+        if list.len() > PARKED_KEEP {
+            let excess = list.len() - PARKED_KEEP;
+            list.drain(..excess);
+        }
+        drop(parked);
+        // The set is marked on the first park of a run; `probe_set` marks it
+        // again if a copy lost the reason to a failure of its own.
+        if was_empty {
+            let _ = self.writer.park_set(set_id, true).await;
+        }
+        let mut backoff = self
+            .park_backoff
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let streak = backoff
+            .get(&shard)
+            .map_or(1, |(streak, _)| streak.saturating_add(1));
+        backoff.insert(shard, (streak, Instant::now() + park_backoff(streak)));
+        eprintln!("surrealastic: parked commit {commit} of {set_id}, items {keys:?}: {reason}");
+    }
+
+    /// `keys` landed on `shard` (a later version of each, or a refill's
+    /// write): the shard lacks them no more, so their parks go. When nothing
+    /// is left, the set is not `parked` and the back-off ends.
+    async fn landed(&self, shard: i32, set_id: &str, keys: &[i64]) {
+        if keys.is_empty() {
+            return;
+        }
+        let keys: std::collections::HashSet<i64> = keys.iter().copied().collect();
+        let mut parked = self.parked.lock().await;
+        let Some(list) = parked.get_mut(&shard) else {
+            return;
+        };
+        let before = list.len();
+        list.retain(|p| !keys.contains(&p.key));
+        if list.len() == before {
+            return;
+        }
+        let empty = list.is_empty();
+        drop(parked);
+        if empty {
+            self.unpark(shard, set_id).await;
+        }
+    }
+
+    /// The items of `commit` this shard has not parked.
+    async fn unparked(&self, shard: i32, commit: i64, items: &[Item]) -> Vec<Item> {
+        let parked = self.parked.lock().await;
+        match parked.get(&shard) {
+            Some(list) if !list.is_empty() => items
+                .iter()
+                .filter(|item| !list.iter().any(|p| p.commit == commit && p.key == item.key))
+                .cloned()
+                .collect(),
+            _ => items.to_vec(),
+        }
+    }
+
+    /// A commit of `shard` applied with nothing parked: its back-off ends.
+    fn park_forgive(&self, shard: i32) {
+        self.park_backoff
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&shard);
+    }
+
+    /// The pump leaves `shard` alone until its back-off ends (D6).
+    fn park_waiting(&self, shard: i32) -> bool {
+        self.park_backoff
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&shard)
+            .is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    /// The wait a park last left on `shard`: zero when none is in a row.
+    #[cfg_attr(not(feature = "fault"), allow(dead_code))]
+    fn park_delay(&self, shard: i32) -> Duration {
+        self.park_backoff
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&shard)
+            .map_or(Duration::ZERO, |(streak, _)| park_backoff(*streak))
+    }
+
+    /// Nothing is parked on `shard` any more: the list, the back-off and the
+    /// set's `parked` reason go.
+    async fn unpark(&self, shard: i32, set_id: &str) {
+        self.parked.lock().await.remove(&shard);
+        self.park_forgive(shard);
+        let _ = self.writer.park_set(set_id, false).await;
     }
 
     async fn fan_out(self: &Arc<Self>, commit: i64, fence: i64, items: &[Item]) {
@@ -1040,6 +1231,10 @@ impl Inner {
         }
     }
 
+    /// Apply one commit to one shard. A pack every copy refuses is parked
+    /// and the commit still moves the cursor (scale-audit M7, D6): the
+    /// shard is not held behind a body that will never land. Any other
+    /// failure is the caller's, and the commit stays queued.
     async fn apply_group(
         &self,
         shard: i32,
@@ -1052,19 +1247,52 @@ impl Inner {
         if !self.writer.has_in_sync(&set_id).await {
             anyhow::bail!("no in-sync copy");
         }
+        // An item parked at this commit is not sent again.
+        let items = self.unparked(shard, commit, items).await;
         let docs = self.cluster.config().entry_docs;
         let bytes = self.cluster.config().entry_bytes;
-        let packed = pack_items(items, docs, bytes);
+        let packed = pack_items(&items, docs, bytes);
         let packs = if packed.is_empty() {
             vec![Vec::new()]
         } else {
             packed
         };
+        let mut parked = false;
         for (index, pack) in packs.iter().enumerate() {
             let last = index + 1 == packs.len();
             let body = shard_body(pack, commit, fence, last)?;
             let tag = entry_tag(pack);
-            self.writer.write(&set_id, body, &tag).await?;
+            let keys: Vec<i64> = pack.iter().map(|item| item.key).collect();
+            match self.writer.write(&set_id, body, &tag).await {
+                // A later version of an item that was parked is on the shard.
+                Ok(_) => self.landed(shard, &set_id, &keys).await,
+                Err(err) => {
+                    // Only a body every copy refused is parked: a copy that
+                    // is down, a lease that ended, an outcome unknown are not.
+                    let refused = if pack.is_empty() {
+                        None
+                    } else {
+                        crate::writer::body_refused(&err)
+                    };
+                    let Some(reason) = refused else {
+                        return Err(err);
+                    };
+                    parked = true;
+                    self.park(shard, &set_id, commit, &keys, &reason).await;
+                    // The cursor was to ride on this pack: send it alone, so
+                    // the shard is not `behind` for the commit.
+                    if last {
+                        let body = shard_body(&[], commit, fence, true)?;
+                        self.writer.write(&set_id, body, &entry_tag(&[])).await?;
+                    }
+                }
+            }
+        }
+        // A commit that carried items for this shard and parked none ends a
+        // run of parks. One with nothing for the shard (only its cursor)
+        // says nothing about the schema, and leaves the run as it is.
+        if !parked && !items.is_empty() {
+            self.park_forgive(shard);
         }
         self.note_cursor(shard, commit).await;
         Ok(())
@@ -1177,6 +1405,17 @@ impl Inner {
                     Err(err) => eprintln!("surrealastic: refill trimmed {set_id}: {err:#}"),
                 }
                 return;
+            }
+            // A shard with parked bodies keeps its `parked` reason (M7, D6):
+            // a copy that failed and was repaired lost it to its own.
+            let parked = self
+                .parked
+                .lock()
+                .await
+                .get(&shard)
+                .is_some_and(|list| !list.is_empty());
+            if parked {
+                let _ = self.writer.park_set(set_id, true).await;
             }
         }
         let copies = self.writer.copy_urls(set_id).await;
@@ -2013,6 +2252,19 @@ impl Inner {
             Ok(cursor) => {
                 self.note_cursor(shard, cursor).await;
                 self.prune_queue(shard, cursor).await;
+                // Every item landed: the operator's repair. What was parked
+                // is parked no more, and the set is not `parked` any longer
+                // (scale-audit M7, D6), after a restart too. A refill that
+                // parked again keeps what it recorded.
+                let empty = self
+                    .parked
+                    .lock()
+                    .await
+                    .get(&shard)
+                    .is_none_or(|list| list.is_empty());
+                if empty {
+                    self.unpark(shard, &set_id).await;
+                }
                 Ok(())
             }
             Err(err) => {
@@ -2121,7 +2373,11 @@ impl Inner {
                         group.push(item);
                     }
                 }
-                tail.push(shard_body(&group, commit_lsn, fence, true)?);
+                tail.push(TailCommit {
+                    lsn: commit_lsn,
+                    fence,
+                    items: group,
+                });
             }
         }
         Ok(Fill {
@@ -2134,6 +2390,67 @@ impl Inner {
             shard_count_next: db.shard_count_next,
             tail,
         })
+    }
+
+    /// `items` of a refill as one body on the copy being built, at
+    /// `(commit, fence)`, with the cursor when `cursor`. A body the engine
+    /// refuses is written again one item at a time, and each item it still
+    /// refuses is parked and skipped (scale-audit M7, D6): the refill
+    /// completes and lacks only what the schema rejects. `commits` names the
+    /// commit each item was written at, for the record; the tail is its own.
+    #[allow(clippy::too_many_arguments)]
+    async fn fill_body(
+        &self,
+        conn: &crate::link::Conn,
+        namespace: &str,
+        built: &str,
+        shard: i32,
+        set_id: &str,
+        items: &[Item],
+        at: (i64, i64, bool),
+        commits: &HashMap<i64, i64>,
+    ) -> anyhow::Result<()> {
+        let (commit, fence, cursor) = at;
+        match run_filled(conn, namespace, built, items, commit, fence, cursor).await {
+            Ok(()) => {
+                // Every item of the pack is on the shard: none is parked.
+                let keys: Vec<i64> = items.iter().map(|item| item.key).collect();
+                self.landed(shard, set_id, &keys).await;
+                return Ok(());
+            }
+            // A refill is not the writer: only the engine refusing the body
+            // itself is a park. A connection that dropped fails the copy.
+            Err(err) if crate::link::body_refusal(&err).is_none() => return Err(err),
+            Err(_) => {}
+        }
+        // The engine refused the pack: one body per item names the ones it refuses.
+        for item in items {
+            match run_filled(
+                conn,
+                namespace,
+                built,
+                std::slice::from_ref(item),
+                commit,
+                fence,
+                false,
+            )
+            .await
+            {
+                Ok(()) => self.landed(shard, set_id, &[item.key]).await,
+                Err(err) => {
+                    let Some(reason) = crate::link::body_refusal(&err) else {
+                        return Err(err);
+                    };
+                    let at = commits.get(&item.key).copied().unwrap_or(commit);
+                    self.park(shard, set_id, at, &[item.key], &reason).await;
+                }
+            }
+        }
+        // The cursor was to ride on the refused body: it goes alone.
+        if cursor {
+            run_filled(conn, namespace, built, &[], commit, fence, true).await?;
+        }
+        Ok(())
     }
 
     /// Recreate `target`'s second database and write `fill` into it, ending at
@@ -2206,6 +2523,9 @@ impl Inner {
             let bytes = self.cluster.config().entry_bytes;
             let mut pages = ItemPages::open(&self.cluster, &fill.source).await?;
             while let Some(page) = pages.next().await? {
+                // The commit each item was written at: what a park records.
+                let commits: HashMap<i64, i64> =
+                    page.iter().map(|row| (row.key, row.commit)).collect();
                 let mut items = Vec::new();
                 for row in page {
                     if fill.holds(row.key)? {
@@ -2215,14 +2535,33 @@ impl Inner {
                 #[cfg(feature = "fault")]
                 self.cluster.note_refill_page(items.len());
                 for pack in pack_items(&items, docs, bytes) {
-                    let body = shard_body(&pack, fill.l0, fill.l0_fence, false)?;
-                    crate::link::run_body(&conn, &set.namespace, &built, &body).await?;
+                    self.fill_body(
+                        &conn,
+                        &set.namespace,
+                        &built,
+                        fill.shard,
+                        &set.set_id,
+                        &pack,
+                        (fill.l0, fill.l0_fence, false),
+                        &commits,
+                    )
+                    .await?;
                 }
             }
             let cursor = shard_body(&[], fill.l0, fill.l0_fence, true)?;
             crate::link::run_body(&conn, &set.namespace, &built, &cursor).await?;
-            for body in &fill.tail {
-                crate::link::run_body(&conn, &set.namespace, &built, body).await?;
+            for tail in &fill.tail {
+                self.fill_body(
+                    &conn,
+                    &set.namespace,
+                    &built,
+                    fill.shard,
+                    &set.set_id,
+                    &tail.items,
+                    (tail.lsn, tail.fence, true),
+                    &HashMap::new(),
+                )
+                .await?;
             }
             // The checkpoint is the alignment lsn, so the next claim can see this
             // copy share history with the reference there. The body is empty: the
@@ -2525,7 +2864,15 @@ struct Fill {
     shard: i32,
     shard_count: i32,
     shard_count_next: Option<i32>,
-    tail: Vec<Body>,
+    tail: Vec<TailCommit>,
+}
+
+/// A commit after `L0`, as a refill writes it: one shard body carrying its
+/// items on the shard and the cursor.
+struct TailCommit {
+    lsn: i64,
+    fence: i64,
+    items: Vec<Item>,
 }
 
 impl Fill {
@@ -2557,7 +2904,7 @@ struct StoredItem {
     tag: String,
     rids: Vec<String>,
     body: Body,
-    #[allow(dead_code)]
+    /// The commit that last wrote the item: what a park records (M7).
     commit: i64,
 }
 
@@ -2928,6 +3275,21 @@ fn shard_body(items: &[Item], commit: i64, fence: i64, cursor: bool) -> anyhow::
         );
     }
     Ok(body)
+}
+
+/// One shard body written straight into the database a refill builds: no log
+/// row and no fence check (`link::run_body`).
+async fn run_filled(
+    conn: &crate::link::Conn,
+    namespace: &str,
+    built: &str,
+    items: &[Item],
+    commit: i64,
+    fence: i64,
+    cursor: bool,
+) -> anyhow::Result<()> {
+    let body = shard_body(items, commit, fence, cursor)?;
+    crate::link::run_body(conn, namespace, built, &body).await
 }
 
 fn commit_error(err: anyhow::Error) -> anyhow::Error {
@@ -4009,6 +4371,18 @@ mod tests {
         assert_eq!(super::backoff_delay(base, 4), Duration::from_secs(8));
         assert_eq!(super::backoff_delay(base, 7), Duration::from_secs(60));
         assert_eq!(super::backoff_delay(base, 1000), Duration::from_secs(60));
+    }
+
+    /// scale-audit M7 (D6): a first park costs the pump nothing beyond its
+    /// tick; each park in a row doubles the wait, up to ten seconds.
+    #[test]
+    fn a_park_backs_the_pump_off_only_when_it_repeats() {
+        use std::time::Duration;
+        assert_eq!(super::park_backoff(1), super::PUMP_TICK);
+        assert_eq!(super::park_backoff(2), Duration::from_millis(400));
+        assert_eq!(super::park_backoff(6), Duration::from_millis(6400));
+        assert_eq!(super::park_backoff(7), super::PARK_BACKOFF_MAX);
+        assert_eq!(super::park_backoff(1000), super::PARK_BACKOFF_MAX);
     }
 
     #[test]
