@@ -6279,3 +6279,305 @@ async fn a_refused_again_copy_is_replaced_on_the_next_node_after_the_delay() {
     finish(&cluster, &scratch).await;
     drop(layout);
 }
+
+/// scale-audit M20 (L20): a `joining` copy placement no longer wants is removed
+/// at once, not once every wanted copy is `in_sync`; so is a `removed` node's
+/// `lagging` copy. The third search node (:28733) joins the pool as the spare.
+/// A home of the two-copy commit set goes `down` (its row; the probe is held)
+/// past `REPL_REALLOCATE_DELAY_MS`: the spare gets a `joining` copy, whose fill
+/// is held. The home's row goes back `up` while its copy is still `lagging`, so
+/// the spare's copy is no longer wanted and `ready` is false. The stray
+/// `joining` row goes anyway: before the change it stayed, and `probe_set` kept
+/// scheduling its catch-up, until the home reached `in_sync`. Then the home
+/// goes `down` the same way and is `removed` while its copy is still
+/// `lagging`: that row goes before `ready` too, while the spare's new
+/// `joining` fill is still held.
+#[tokio::test]
+async fn an_aborted_joining_copy_is_removed() {
+    let _guard = gate().await;
+    let delay = Duration::from_secs(2);
+    let mut cfg = config();
+    cfg.place = true;
+    cfg.probe = Duration::from_millis(200);
+    cfg.reallocate_delay = delay;
+    let cluster = Cluster::connect(&world().pg, cfg).await.expect("cluster");
+    let pool = sqlx::PgPool::connect(&world().pg).await.unwrap();
+    // The whole binary shares one Postgres, and the test before this one ends
+    // with `remove_node("n28733")`: `upsert_node` leaves a `removed` row as it
+    // is, so the row is set back by hand (a fresh Postgres has none yet).
+    sqlx::query(
+        "UPDATE repl_node SET state = 'up', state_at = now()
+          WHERE node_id IN ('n28731', 'n28732', 'n28733')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let third = ("n28733", "http://127.0.0.1:28733");
+    let up = [
+        "compose",
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "300",
+        "surreal-search-2",
+    ];
+    for attempt in 0.. {
+        let out = docker(&up);
+        if out.status.success() {
+            break;
+        }
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            attempt < 15 && text.contains("is unhealthy"),
+            "docker {}\n{text}",
+            up.join(" ")
+        );
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    wait_port(28733);
+    cluster
+        .upsert_node(third.0, "search", third.1, "z3", 1, "up")
+        .await
+        .unwrap();
+    let (layout, scratch) =
+        search_commit_scratch(&cluster, &["n28731", "n28732"], &[vec!["n28731", "n28732"]]).await;
+    let commit_set = format!("{}:commit", scratch.db_id);
+    let shard_set = scratch.shards[0].set_id.clone();
+    layout
+        .write(Body::new(), vec![row_item(0, "a")])
+        .await
+        .unwrap();
+    async fn members(pool: &sqlx::PgPool) -> Vec<Member> {
+        sqlx::query_as::<_, (String, String, i32, String)>(
+            "SELECT node_id, zone, weight, state FROM repl_node WHERE pool = 'search'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(node_id, zone, weight, state)| Member {
+            node_id,
+            zone,
+            weight,
+            state: NodeState::parse(&state),
+        })
+        .collect()
+    }
+    /// Node -> state, for the copies of `set`.
+    async fn copies_of(
+        pool: &sqlx::PgPool,
+        set: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT node_id, state FROM repl_copy WHERE set_id = $1 ORDER BY node_id",
+        )
+        .bind(set)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+    }
+    async fn state(pool: &sqlx::PgPool, set: &str, node: &str) -> Option<String> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT state FROM repl_copy WHERE set_id = $1 AND node_id = $2",
+        )
+        .bind(set)
+        .bind(node)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+    }
+    /// The node's row says `state` since now.
+    async fn node_row(pool: &sqlx::PgPool, node: &str, state: &str) {
+        sqlx::query("UPDATE repl_node SET state = $2, state_at = now() WHERE node_id = $1")
+            .bind(node)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    /// The set holds exactly its homes' copies, all `in_sync`.
+    async fn settled(pool: &sqlx::PgPool, set: &str) -> bool {
+        let mut want = homes(set, 2, &members(pool).await);
+        want.sort();
+        let held = copies_of(pool, set).await;
+        held.keys().cloned().collect::<Vec<_>>() == want
+            && held.values().all(|state| state == "in_sync")
+    }
+    until("placement settled on the three nodes", || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let shard_set = shard_set.clone();
+        async move { settled(pool, &commit_set).await && settled(pool, &shard_set).await }
+    })
+    .await;
+    let mut homes_now = homes(&commit_set, 2, &members(&pool).await);
+    homes_now.sort();
+    let home = homes_now[0].clone();
+    let spare = members(&pool)
+        .await
+        .into_iter()
+        .map(|member| member.node_id)
+        .find(|node| !homes_now.contains(node))
+        .expect("a member that is no home");
+    assert_ne!(spare, home);
+    // A home `down` past the delay: its copy `lagging`, and a `joining` copy
+    // on the spare whose fill is held.
+    cluster.set_fault(&commit_set, &spare, Some(Fault::HoldSend));
+    layout.hold_probe(true);
+    node_row(&pool, &home, "down").await;
+    until(&format!("{home} is lagging"), || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let home = home.clone();
+        async move { state(pool, &commit_set, &home).await.as_deref() == Some("lagging") }
+    })
+    .await;
+    until(&format!("a joining copy on {spare}"), || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let spare = spare.clone();
+        async move {
+            copies_of(pool, &commit_set)
+                .await
+                .get(&spare)
+                .map(String::as_str)
+                == Some("joining")
+        }
+    })
+    .await;
+    until("the spare's fill is held", || {
+        let cluster = &cluster;
+        let commit_set = commit_set.clone();
+        let spare = spare.clone();
+        async move { cluster.hold_sends(&commit_set, &spare) > 0 }
+    })
+    .await;
+    let held = cluster.hold_sends(&commit_set, &spare);
+    // Back `up`, still `lagging` (the probe is held): the spare's copy is no
+    // longer wanted and `ready` is false. The stray goes anyway.
+    node_row(&pool, &home, "up").await;
+    until("the layout saw the home up", || {
+        let layout = &layout;
+        let home = home.clone();
+        async move { layout.down_for(&home).is_none() }
+    })
+    .await;
+    until(
+        &format!("the stray joining copy on {spare} is removed"),
+        || {
+            let pool = &pool;
+            let commit_set = commit_set.clone();
+            let spare = spare.clone();
+            async move { state(pool, &commit_set, &spare).await.is_none() }
+        },
+    )
+    .await;
+    assert_eq!(
+        state(&pool, &commit_set, &home).await.as_deref(),
+        Some("lagging"),
+        "the stray went before the home was in_sync (before ready)"
+    );
+    // Released: the home catches up from the other home; both sets settle.
+    cluster.set_fault(&commit_set, &spare, None);
+    layout.hold_probe(false);
+    until("the homes are served again", || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let shard_set = shard_set.clone();
+        async move { settled(pool, &commit_set).await && settled(pool, &shard_set).await }
+    })
+    .await;
+    // The home `down` again the same way, then `removed` while its copy is
+    // still `lagging`: the spare is a home now and its new fill is held, so
+    // `ready` is false. The `lagging` row goes anyway.
+    cluster.set_fault(&commit_set, &spare, Some(Fault::HoldSend));
+    layout.hold_probe(true);
+    node_row(&pool, &home, "down").await;
+    until(&format!("{home} is lagging again"), || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let home = home.clone();
+        async move { state(pool, &commit_set, &home).await.as_deref() == Some("lagging") }
+    })
+    .await;
+    until(&format!("a joining copy on {spare} again"), || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let spare = spare.clone();
+        async move {
+            copies_of(pool, &commit_set)
+                .await
+                .get(&spare)
+                .map(String::as_str)
+                == Some("joining")
+        }
+    })
+    .await;
+    until("the spare's fill is held again", || {
+        let cluster = &cluster;
+        let commit_set = commit_set.clone();
+        let spare = spare.clone();
+        async move { cluster.hold_sends(&commit_set, &spare) > held }
+    })
+    .await;
+    assert!(cluster.remove_node(&home).await.unwrap(), "remove {home}");
+    until(&format!("{home}'s lagging copy is removed"), || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let home = home.clone();
+        async move { state(pool, &commit_set, &home).await.is_none() }
+    })
+    .await;
+    assert_eq!(
+        copies_of(&pool, &commit_set)
+            .await
+            .get(&spare)
+            .map(String::as_str),
+        Some("joining"),
+        "the lagging copy went before the spare was in_sync (before ready)"
+    );
+    // Released: the spare fills from the other home.
+    cluster.set_fault(&commit_set, &spare, None);
+    layout.hold_probe(false);
+    until("the spare is in_sync", || {
+        let pool = &pool;
+        let commit_set = commit_set.clone();
+        let spare = spare.clone();
+        async move { state(pool, &commit_set, &spare).await.as_deref() == Some("in_sync") }
+    })
+    .await;
+    let _ = sqlx::query("UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id = $1")
+        .bind(&home)
+        .execute(&pool)
+        .await;
+    // The third node goes again, so the rest of this binary sees two nodes.
+    for node in ["n28731", "n28732", "n28733"] {
+        let url = if node == "n28733" {
+            third.1
+        } else {
+            node_url(node)
+        };
+        for database in [&scratch.commit_db, &scratch.shards[0].database] {
+            let _ = remove_database(&cluster, node, url, NS, database).await;
+            for name in built_databases(&cluster, node, url, NS, database)
+                .await
+                .unwrap_or_default()
+            {
+                let _ = remove_database(&cluster, node, url, NS, &name).await;
+            }
+        }
+    }
+    cluster.remove_node(third.0).await.unwrap();
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
