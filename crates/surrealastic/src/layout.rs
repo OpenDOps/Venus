@@ -1614,6 +1614,11 @@ impl Inner {
     /// for a `draining` node (or any unwanted `in_sync` copy) that also
     /// requires at least `set.copies` non-replaced wanted copies `in_sync`
     /// (use `remove_node` to force a node out below `set.copies`).
+    /// Two kinds go without waiting for that (scale-audit M20): a `joining`
+    /// copy that is not wanted (it was never in an ack quorum, nothing depends
+    /// on it, and `probe_set` keeps scheduling its fill), and a `removed`
+    /// node's `joining`, `lagging` or `failed` copies (the node is gone; its
+    /// `in_sync` copy still waits, as it may be a fill's only source).
     /// A copy `failed{refused_again}` (it refused the same body again after
     /// its rebuild) counts as absent once that delay passed since placement
     /// first saw it: its home gets no copy meanwhile and, like a replaced
@@ -1694,7 +1699,30 @@ impl Inner {
                 zones.push(next.zone.clone());
             }
         }
-        let copies = store::load_copies(pool, set_id).await?;
+        let mut copies = store::load_copies(pool, set_id).await?;
+        let state_of = |id: &str| row(id).map(|node| node.state.as_str());
+        let mut changed = false;
+        // A removed node is gone: its `joining`, `lagging` and `failed` copies
+        // go now, not once the set is ready (scale-audit M20). Before `absent`
+        // is read, so no replacement is placed and no rebuild starts for a
+        // node that is gone. Its `in_sync` copy waits for `ready` like any
+        // other unwanted copy: it may be a fill's only source until then.
+        let mut dropped = Vec::new();
+        for copy in &copies {
+            if state_of(&copy.node_id) == Some("removed")
+                && matches!(copy.state.as_str(), "joining" | "lagging" | "failed")
+            {
+                if !self
+                    .remove_copy_and_databases(set_id, &set, copy, nodes)
+                    .await?
+                {
+                    break;
+                }
+                changed = true;
+                dropped.push(copy.node_id.clone());
+            }
+        }
+        copies.retain(|copy| !dropped.contains(&copy.node_id));
         let absent = self.refused_again_absent(set_id, &copies);
         // The absent copies no other node can replace: rebuilt where they are.
         let mut in_place = Vec::new();
@@ -1715,7 +1743,6 @@ impl Inner {
                 }
             }
         }
-        let mut changed = false;
         for node in &wanted {
             // Nothing new is placed on an absent home while it is absent.
             if absent.contains(node) {
@@ -1744,6 +1771,23 @@ impl Inner {
             eprintln!("surrealastic: placement {set_id}: joining copy on {node}");
             let _ = self.writer.start_catch_up(set_id, node).await;
         }
+        // A `joining` copy that is no longer wanted goes now, not once the set
+        // is ready (scale-audit M20): it was never in an ack quorum and no
+        // copy depends on it, while `probe_set` keeps scheduling its fill.
+        let mut dropped = Vec::new();
+        for copy in &copies {
+            if copy.state == "joining" && !wanted.contains(&copy.node_id) {
+                if !self
+                    .remove_copy_and_databases(set_id, &set, copy, nodes)
+                    .await?
+                {
+                    break;
+                }
+                changed = true;
+                dropped.push(copy.node_id.clone());
+            }
+        }
+        copies.retain(|copy| !dropped.contains(&copy.node_id));
         // A joining copy whose fill stopped (an error, a restart) is started again.
         let mut any_joining = false;
         for copy in &copies {
@@ -1805,79 +1849,13 @@ impl Inner {
                 continue;
             }
             any_unwanted = true;
-            if !store::remove_copy_row(
-                pool,
-                set_id,
-                &copy.node_id,
-                self.writer.lease_name(),
-                self.writer.holder(),
-                self.writer.fence(),
-            )
-            .await?
+            if !self
+                .remove_copy_and_databases(set_id, &set, copy, nodes)
+                .await?
             {
                 return Ok(());
             }
             changed = true;
-            self.writer.remove_copy(set_id, &copy.node_id).await;
-            eprintln!(
-                "surrealastic: placement {set_id}: removed copy on {}",
-                copy.node_id
-            );
-            // Drop databases off the placement loop, holding copy_build and
-            // bounding dial/drop with PROBE_DIAL (C3, H16). Only databases
-            // built under fences <= this writer's fence are dropped.
-            let cluster = self.cluster.clone();
-            let stopped = self.writer.stopped_flag();
-            let fence = self.writer.fence();
-            let set_id = set_id.to_string();
-            let node_id = copy.node_id.clone();
-            let url = row(&copy.node_id)
-                .map(|node| node.url.clone())
-                .unwrap_or_else(|| copy.url.clone());
-            let namespace = set.namespace.clone();
-            let set_database = set.database.clone();
-            let copy_database = copy.database.clone();
-            tokio::spawn(async move {
-                let _build = cluster.copy_build(&set_id, &node_id).await;
-                if stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-                let drop_copy_db = copy_database == set_database
-                    || crate::writer::built_fence(&set_database, &node_id, &copy_database)
-                        .is_some_and(|f| f <= fence);
-                if drop_copy_db {
-                    let _ = tokio::time::timeout(
-                        PROBE_DIAL,
-                        remove_database(&cluster, &node_id, &url, &namespace, &copy_database),
-                    )
-                    .await;
-                }
-                if stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-                let built = tokio::time::timeout(
-                    PROBE_DIAL,
-                    built_databases(&cluster, &node_id, &url, &namespace, &set_database),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-                for name in built {
-                    if stopped.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if crate::writer::built_fence(&set_database, &node_id, &name)
-                        .is_some_and(|f| f <= fence)
-                    {
-                        let _ = tokio::time::timeout(
-                            PROBE_DIAL,
-                            remove_database(&cluster, &node_id, &url, &namespace, &name),
-                        )
-                        .await;
-                    }
-                }
-            });
         }
         let mut cache = self
             .place_cache
@@ -1889,6 +1867,95 @@ impl Inner {
             cache.remove(set_id);
         }
         Ok(())
+    }
+
+    /// Remove one copy placement no longer wants: its row (never the set's
+    /// last one), the writer's copy (its lane ends), then — off the placement
+    /// loop, holding `copy_build` and bounding dial/drop with `PROBE_DIAL`
+    /// (C3, H16) — its databases on the node, only those built under fences
+    /// <= this writer's fence. `false`: the lease moved, or the row is the
+    /// set's last copy.
+    async fn remove_copy_and_databases(
+        &self,
+        set_id: &str,
+        set: &store::SetRow,
+        copy: &store::CopyRow,
+        nodes: &[store::NodeRow],
+    ) -> anyhow::Result<bool> {
+        let removed = store::remove_copy_row(
+            self.cluster.pool(),
+            set_id,
+            &copy.node_id,
+            self.writer.lease_name(),
+            self.writer.holder(),
+            self.writer.fence(),
+        )
+        .await?;
+        if !removed {
+            return Ok(false);
+        }
+        self.writer.remove_copy(set_id, &copy.node_id).await;
+        eprintln!(
+            "surrealastic: placement {set_id}: removed copy on {}",
+            copy.node_id
+        );
+        // Drop databases off the placement loop. Only databases built under
+        // fences <= this writer's fence are dropped.
+        let cluster = self.cluster.clone();
+        let stopped = self.writer.stopped_flag();
+        let fence = self.writer.fence();
+        let set_id = set_id.to_string();
+        let node_id = copy.node_id.clone();
+        let url = nodes
+            .iter()
+            .find(|node| node.node_id == copy.node_id)
+            .map(|node| node.url.clone())
+            .unwrap_or_else(|| copy.url.clone());
+        let namespace = set.namespace.clone();
+        let set_database = set.database.clone();
+        let copy_database = copy.database.clone();
+        tokio::spawn(async move {
+            let _build = cluster.copy_build(&set_id, &node_id).await;
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let drop_copy_db = copy_database == set_database
+                || crate::writer::built_fence(&set_database, &node_id, &copy_database)
+                    .is_some_and(|f| f <= fence);
+            if drop_copy_db {
+                let _ = tokio::time::timeout(
+                    PROBE_DIAL,
+                    remove_database(&cluster, &node_id, &url, &namespace, &copy_database),
+                )
+                .await;
+            }
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let built = tokio::time::timeout(
+                PROBE_DIAL,
+                built_databases(&cluster, &node_id, &url, &namespace, &set_database),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            for name in built {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                if crate::writer::built_fence(&set_database, &node_id, &name)
+                    .is_some_and(|f| f <= fence)
+                {
+                    let _ = tokio::time::timeout(
+                        PROBE_DIAL,
+                        remove_database(&cluster, &node_id, &url, &namespace, &name),
+                    )
+                    .await;
+                }
+            }
+        });
+        Ok(true)
     }
 
     /// Whether placement times a `failed{refused_again}` copy of `set_id`.
