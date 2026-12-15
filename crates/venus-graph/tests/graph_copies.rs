@@ -55,6 +55,7 @@ async fn graph_copies_live() {
     divergent(&env).await;
     quorum_wait(&env).await;
     quorum_fill_wait(&env).await;
+    quorum_read_set(&env).await;
     refused_body_with_lost_replies(&env).await;
     a_silent_survivor_is_quarantined(&env).await;
     monitor.shutdown().await;
@@ -923,6 +924,117 @@ async fn quorum_fill_wait(env: &Env) {
     .await;
 }
 
+/// Quorum read set (scale-audit H9R): the majority read of a pending open
+/// must not stay frozen on the node states its `load_copies` saw once. The
+/// rare `quorum_wait` hang: the monitor had marked :28734 `down` while
+/// :28735 was still live when the open's resolve loaded the copies, so the
+/// read set was [:28730, :28735] and :28734 — the node that came back — was
+/// never read; the write's own resolve waited behind it on `quorum_lock`.
+/// Here that snapshot is forced rather than raced: :28734 is `down` before
+/// the open, and :28735 is up with its `_repl:state` reads held
+/// (`Cluster::hold_state`; the monitor's probe does not read the row that
+/// way, so the node stays `up` and counts as a live member). The resolve
+/// then waits for :28735 for good; :28735 stops as in the race, and :28734
+/// comes back. The first write must return within the bound. Before: the
+/// gate never opened, and the note said `waiting for ["5"]` with :28734
+/// answering.
+async fn quorum_read_set(env: &Env) {
+    const BOUND: Duration = Duration::from_secs(60);
+    let set = commit_set_id(&env.ws);
+    env.cluster
+        .set_fault(&set, G0.0, Some(Fault::DropConnection));
+    let lsn = write(env, "ahead-read-set").await;
+    // Both holders of the entry stop before the old writer goes, and the
+    // fault clears only after it (as `quorum_fill_wait`): nothing the old
+    // writer left can catch :28730 up.
+    let mut stopped = stop(&[G4.2, G5.2]);
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    env.cluster.set_fault(&set, G0.0, None);
+    assert!(
+        position(env, G0).await.0 < lsn,
+        "Read set: :28730 is not behind"
+    );
+    // :28735 is back and `up`, a live member; :28734 stays stopped until the
+    // monitor has marked it `down`.
+    let g5 = stopped.0.remove(1);
+    let _ = docker(&["start", &g5]);
+    wait_port(G5.1);
+    wait_for("Read set: :28734 down", Duration::from_secs(15), || async {
+        node_state(env, G4.0).await == "down"
+    })
+    .await;
+    wait_for("Read set: :28735 up", Duration::from_secs(15), || async {
+        node_state(env, G5.0).await == "up"
+    })
+    .await;
+    // :28735 answers the monitor's probe, but no `_repl:state` read.
+    env.cluster
+        .hold_state(G5.0, &url_of(G5), true)
+        .await
+        .expect("Read set: hold :28735's state reads");
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("expire lease");
+    let owner = Arc::new(GraphOwner::with_rerun(env.rerun_tx.clone()));
+    let layout = tokio::time::timeout(
+        Duration::from_secs(15),
+        open_writer_with(&env.cluster, &env.ws, "graph-writer-read-set", owner),
+    )
+    .await
+    .expect("Read set: open_writer_with must return with quorum_pending (D11)")
+    .expect("Read set: open")
+    .expect("Read set: lease");
+    *env.layout.lock().await = Some(layout);
+
+    let job = format!(
+        "job-quorum-read-set-{}",
+        env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let docs = docs_for("after-quorum-read-set", &next_ids(env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let pending_write = {
+        let layout = env.layout.lock().await;
+        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        tokio::spawn(async move { project(layout, &job, &docs).await })
+    };
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !pending_write.is_finished(),
+        "Read set: the first write chose a reference from one copy"
+    );
+    // The resolve loaded its copies with :28734 `down` and :28735 live, so
+    // its read set is [:28730, :28735] for good on the base. :28735 stops as
+    // in the race; :28734, the copy at the head, comes back.
+    let stopped5 = stop(&[G5.2]);
+    let g4 = stopped.0.remove(0);
+    let _ = docker(&["start", &g4]);
+    wait_port(G4.1);
+    let at = Instant::now();
+    let next = tokio::time::timeout(BOUND, pending_write)
+        .await
+        .expect("Read set: the pending write never returned with :28734 back")
+        .expect("Read set: write task ended")
+        .expect("Read set: write ok");
+    eprintln!(
+        "H9R: the first write returned lsn={next} {:?} after :28734 answered",
+        at.elapsed()
+    );
+    assert_eq!(next, lsn + 1, "Read set: the head is not :28734's");
+    drop(stopped5);
+    wait_port(G5.1);
+    env.cluster
+        .hold_state(G5.0, &url_of(G5), false)
+        .await
+        .expect("Read set: release :28735's state reads");
+    wait_for("Read set: all in_sync", Duration::from_secs(60), || async {
+        graph_states(env).await == vec!["in_sync"; 3]
+    })
+    .await;
+}
+
 /// Refused with lost replies: :28734 rejects the body while :28730 and
 /// :28735 apply it and lose the reply, so nobody confirms the entry. The
 /// resends meet `already` on the two that hold it and the call returns `Ok`.
@@ -1341,6 +1453,15 @@ async fn graph_states_of(env: &Env, set: &str) -> Vec<String> {
         .fetch_all(&env.pool)
         .await
         .expect("graph states")
+}
+
+/// The monitor's state for one graph node (`repl_node.state`).
+async fn node_state(env: &Env, node: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM repl_node WHERE node_id = $1")
+        .bind(node)
+        .fetch_one(&env.pool)
+        .await
+        .expect("node state")
 }
 
 /// `(state, reason)` of one graph copy's `repl_copy` row.

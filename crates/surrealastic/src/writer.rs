@@ -2434,6 +2434,7 @@ impl Writer {
         // past `down` it says once every `down` what it still waits for
         // (scale-audit H9Q).
         let mut noted_at = down;
+        let mut reads_every_copy = false;
         loop {
             if self.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
@@ -2578,6 +2579,29 @@ impl Writer {
             // and fence before issuing an lsn (D11, H9).
             if allow_pending && set.ack > 1 && !enough && !retry && started.elapsed() >= down {
                 return Ok((Vec::new(), gone, true));
+            }
+            // The read set was chosen from the node states the caller loaded
+            // once, and a copy on a `down` node is left out while the live
+            // members are a majority. Under a wait that choice goes stale: a
+            // member still counted live may be the one that never answers
+            // (the monitor marks two stopped nodes `down` one after the
+            // other), and the node that comes back is the one left out. Once
+            // a pass ends and the quorum is still not reached, read every
+            // copy that is not `removed`, so a node that comes back is seen
+            // (scale-audit H9R). A pass that made the quorum widens nothing:
+            // the claim returns on its next pass as before.
+            if set.ack > 1 && !reads_every_copy {
+                let answered: Vec<&Seen> = members
+                    .iter()
+                    .filter_map(|copy| confirmed.get(&copy.node_id))
+                    .collect();
+                if !quorum_reached(majority, members.len(), &answered) {
+                    live = copies
+                        .iter()
+                        .filter(|copy| copy.node_state != "removed")
+                        .collect();
+                    reads_every_copy = true;
+                }
             }
             if started.elapsed() >= noted_at {
                 let mut confirmed: Vec<&str> = confirmed.keys().map(String::as_str).collect();
