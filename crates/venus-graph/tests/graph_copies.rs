@@ -54,6 +54,7 @@ async fn graph_copies_live() {
     resent_until_ack(&env).await;
     divergent(&env).await;
     quorum_wait(&env).await;
+    quorum_fill_wait(&env).await;
     refused_body_with_lost_replies(&env).await;
     a_silent_survivor_is_quarantined(&env).await;
     monitor.shutdown().await;
@@ -777,6 +778,151 @@ async fn quorum_wait(env: &Env) {
     .await;
 }
 
+/// Quorum fill wait (scale-audit H9Q): the fill `resolve_quorum` runs for the
+/// copy behind the head is bounded. The `quorum_wait` shape — :28734 alone at
+/// the head, :28730 one behind — with both :28734 and :28735 stopped for the
+/// pending open, and `HoldSend` parking the entry the fill replays to :28730
+/// on its lane, so that fill never ends. The gate must still open within the
+/// fill's bound, with a writer line that says what the fill waited for, and
+/// once the lane is released the first write acks on :28730 and :28734.
+/// Before: the gate stayed closed for as long as the lane was parked, and
+/// nothing was printed.
+async fn quorum_fill_wait(env: &Env) {
+    // `QUORUM_FILL_WAIT` in `surrealastic::writer`.
+    const FILL_WAIT: Duration = Duration::from_secs(30);
+    let set = commit_set_id(&env.ws);
+    env.cluster
+        .set_fault(&set, G0.0, Some(Fault::DropConnection));
+    let lsn = write(env, "ahead-fill").await;
+    // The holders of the entry stop before the old writer goes, and the fault
+    // clears only after it: a catch-up the old writer left on :28730's lane
+    // (its lanes outlive it) can then neither read the entry nor send it
+    // unfaulted, and :28730 stays behind for the new writer.
+    let stopped = stop(&[G4.2, G5.2]);
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    env.cluster.set_fault(&set, G0.0, None);
+    assert!(
+        position(env, G0).await.0 < lsn,
+        "Quorum fill: :28730 is not behind"
+    );
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("expire lease");
+    let owner = Arc::new(GraphOwner::with_rerun(env.rerun_tx.clone()));
+    let layout = tokio::time::timeout(
+        Duration::from_secs(15),
+        open_writer_with(&env.cluster, &env.ws, "graph-writer-fill", owner),
+    )
+    .await
+    .expect("Quorum fill: open_writer_with must return with quorum_pending (D11)")
+    .expect("Quorum fill: open")
+    .expect("Quorum fill: lease");
+    *env.layout.lock().await = Some(layout);
+    // Every entry sent to :28730 for this set parks on its lane until this is
+    // cleared: the entry the fill replays included. No live entry is issued
+    // while the set is pending, so the fill is the first to meet the hold.
+    env.cluster.set_fault(&set, G0.0, Some(Fault::HoldSend));
+
+    let job = format!(
+        "job-quorum-fill-{}",
+        env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let docs = docs_for("after-quorum-fill", &next_ids(env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let pending_write = {
+        let layout = env.layout.lock().await;
+        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        tokio::spawn(async move { project(layout, &job, &docs).await })
+    };
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !pending_write.is_finished(),
+        "Quorum fill: the first write chose a reference from one copy"
+    );
+
+    // :28734 back alone: the quorum is read and the fill of :28730 runs; its
+    // replay of `lsn` parks on the lane. :28735 stays down, so the fill is the
+    // inline one and the write can ack only on :28730 and :28734.
+    let mut stopped = stopped;
+    let g4 = stopped.0.remove(0);
+    let _ = docker(&["start", &g4]);
+    wait_port(G4.1);
+    wait_for(
+        "Quorum fill: the fill's replay parked on :28730",
+        Duration::from_secs(30),
+        || async { env.cluster.hold_sends(&set, G0.0) >= 1 },
+    )
+    .await;
+    assert!(
+        !pending_write.is_finished(),
+        "Quorum fill: the write returned while the fill was parked"
+    );
+
+    // The gate must open within the fill's bound although the lane is parked.
+    let captured = capture_stderr();
+    let opened = wait_for_result(FILL_WAIT + Duration::from_secs(10), || async {
+        let layout = env.layout.lock().await;
+        !layout
+            .as_ref()
+            .expect("layout")
+            .is_quorum_pending(&set)
+            .await
+    })
+    .await;
+    let stderr = release_stderr(captured);
+    for line in stderr.lines().filter(|line| line.contains("surrealastic:")) {
+        eprintln!("H9Q: while the fill was parked: {line}");
+    }
+    if let Err(waited) = opened {
+        let layout = env.layout.lock().await;
+        let layout = layout.as_ref().expect("layout");
+        for node in [G0, G4, G5] {
+            eprintln!(
+                "H9Q: {} {:?} at {:?}, catching {}",
+                node.0,
+                graph_states(env).await,
+                position(env, node).await,
+                layout.is_catching(&set, node.0).await
+            );
+        }
+        panic!("Quorum fill: the gate did not open within the fill's bound ({waited:?})");
+    }
+    eprintln!("H9Q: the gate opened with :28730's fill still parked");
+    assert!(
+        !pending_write.is_finished(),
+        "Quorum fill: the write returned without :28730 or :28735"
+    );
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("quorum fill") && line.contains(&set))
+        .collect();
+    assert!(
+        notes.iter().any(|line| line.contains("catch-up job")),
+        "Quorum fill: the writer must say what the fill waited for; its lines: {notes:?}"
+    );
+
+    // Release the lane: the parked replay lands, the fill ends, and the entry
+    // the write queued behind it follows; the write acks on :28730 and :28734.
+    env.cluster.set_fault(&set, G0.0, None);
+    let next = tokio::time::timeout(Duration::from_secs(20), pending_write)
+        .await
+        .expect("Quorum fill: the write did not return once the lane was released")
+        .expect("Quorum fill: the write task ended")
+        .expect("Quorum fill: write ok");
+    assert_eq!(next, lsn + 1, "Quorum fill: the head is not :28734's");
+    drop(stopped);
+    wait_port(G5.1);
+    wait_for(
+        "Quorum fill: all in_sync",
+        Duration::from_secs(60),
+        || async { graph_states(env).await == vec!["in_sync"; 3] },
+    )
+    .await;
+}
+
 /// Refused with lost replies: :28734 rejects the body while :28730 and
 /// :28735 apply it and lose the reply, so nobody confirms the entry. The
 /// resends meet `already` on the two that hold it and the call returns `Ok`.
@@ -1332,6 +1478,24 @@ where
             return;
         }
         assert!(Instant::now() < deadline, "{what}: not within {within:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `wait_for` that gives up instead of panicking: `Err(how long it waited)`.
+async fn wait_for_result<F, Fut>(within: Duration, mut check: F) -> Result<(), Duration>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let started = Instant::now();
+    loop {
+        if check().await {
+            return Ok(());
+        }
+        if started.elapsed() >= within {
+            return Err(started.elapsed());
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
