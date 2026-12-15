@@ -27,6 +27,13 @@ use crate::store::{self, SetRow};
 /// has already issued (it can still be in flight there).
 const SOURCE_WAIT: Duration = Duration::from_secs(8);
 
+/// How long the fill `resolve_quorum` runs for a copy behind the head may wait
+/// for its catch-up job (scale-audit H9Q): half of the 60 s the first write is
+/// given once a majority answers again. A few entries take under a second. A
+/// snapshot of a large set goes on after this on the copy's lane, and the
+/// writes go on as they do after a fill that failed.
+const QUORUM_FILL_WAIT: Duration = Duration::from_secs(30);
+
 /// Claim reads of `_repl:state` that must fail before an `ack` 1 takeover
 /// treats a copy as unreachable. One miss is a glitch; a down copy fails twice.
 const STATE_MISS: u32 = 2;
@@ -1272,7 +1279,11 @@ impl Writer {
             // The reference is the log this fill reads. A later gap has no
             // chosen reference and picks its own source (M2).
             let from = reference.map(|seen| (seen.node.clone(), seen.url.clone(), seen.applied));
-            if self.catch_up_copy(&set_id, &row.node, from).await.is_ok() {
+            if self
+                .catch_up_copy(&set_id, &row.node, from, None)
+                .await
+                .is_ok()
+            {
                 at_head += 1;
             } else {
                 if !shard {
@@ -1474,7 +1485,10 @@ impl Writer {
                     Prefix::Yes => {}
                 }
             }
-            if let Err(err) = self.catch_up_copy(set_id, &row.node, from.clone()).await {
+            if let Err(err) = self
+                .catch_up_copy(set_id, &row.node, from.clone(), None)
+                .await
+            {
                 if shard && self.reference_answers(set, source).await {
                     continue;
                 }
@@ -2182,7 +2196,7 @@ impl Writer {
                     .filter(|src| src.node != seen.node)
                     .map(|src| (src.node.clone(), src.url.clone(), src.applied));
                 match self.prefix_of(&row, reference, seen).await {
-                    Prefix::Yes => self.catch_up_copy(set_id, &seen.node, from).await?,
+                    Prefix::Yes => self.catch_up_copy(set_id, &seen.node, from, None).await?,
                     Prefix::Divergent => {
                         self.mover.refill_shard(set_id, &seen.node).await?;
                     }
@@ -2274,7 +2288,7 @@ impl Writer {
                 continue;
             }
             match self.prefix_of(&row, reference, behind).await {
-                Prefix::Yes => self.catch_up_copy(set_id, &behind.node, from).await?,
+                Prefix::Yes => self.catch_up_copy(set_id, &behind.node, from, None).await?,
                 // A different history below the tip is step 8. Leave it out of
                 // the next entry; the copies that share the reference still move.
                 Prefix::Divergent => {
@@ -2416,6 +2430,10 @@ impl Writer {
         let mut confirmed: HashMap<String, Seen> = HashMap::new();
         let started = Instant::now();
         let down = self.cluster.config().down;
+        // The wait for a majority is the gate's own (D11) and has no bound;
+        // past `down` it says once every `down` what it still waits for
+        // (scale-audit H9Q).
+        let mut noted_at = down;
         loop {
             if self.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
@@ -2561,6 +2579,21 @@ impl Writer {
             if allow_pending && set.ack > 1 && !enough && !retry && started.elapsed() >= down {
                 return Ok((Vec::new(), gone, true));
             }
+            if started.elapsed() >= noted_at {
+                let mut confirmed: Vec<&str> = confirmed.keys().map(String::as_str).collect();
+                confirmed.sort_unstable();
+                let mut waiting: Vec<&str> =
+                    pending.iter().map(|copy| copy.node_id.as_str()).collect();
+                waiting.sort_unstable();
+                eprintln!(
+                    "surrealastic: quorum read {}: {}s without a majority (need {} of {}); confirmed {confirmed:?}, waiting for {waiting:?}, misses {misses:?}, moved out {moved_out:?}, retry {retry}",
+                    set.set_id,
+                    started.elapsed().as_secs(),
+                    majority,
+                    members.len()
+                );
+                noted_at = started.elapsed() + down;
+            }
             if !moved {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2591,7 +2624,17 @@ impl Writer {
             (rt.row.clone(), rt.shard)
         };
         let copies = store::load_copies(self.cluster.pool(), set_id).await?;
+        // The wait for the majority is the gate's own (D11: writes wait while
+        // the majority is out) and has no bound; it is said once when it was
+        // long, so a hang on this path names its wait (scale-audit H9Q).
+        let started = Instant::now();
         let (read, _gone, _) = self.fence_read_set(&set, &copies, false).await?;
+        let waited = started.elapsed();
+        if waited >= self.cluster.config().down {
+            eprintln!(
+                "surrealastic: quorum {set_id}: a majority answered {waited:?} into the resolve; electing and filling"
+            );
+        }
         let members = copies.iter().filter(|copy| quorum_member(copy)).count();
         let (reference, extras) = self
             .elect_reference(&set, members.max(1), &read, shard)
@@ -2655,8 +2698,22 @@ impl Writer {
                 continue;
             }
             let from = reference.map(|seen| (seen.node.clone(), seen.url.clone(), seen.applied));
-            if self.catch_up_copy(set_id, &row.node, from).await.is_ok() {
-                at_head += 1;
+            match self
+                .catch_up_copy(set_id, &row.node, from, Some(QUORUM_FILL_WAIT))
+                .await
+            {
+                Ok(()) => at_head += 1,
+                Err(err) => {
+                    // The fill did not complete: it failed, or it waited out
+                    // `QUORUM_FILL_WAIT` for a job that stalls (scale-audit
+                    // H9Q). As after a failed fill, the copy stays behind, the
+                    // job (if any) stays on its lane, and the set's writes go
+                    // on.
+                    eprintln!(
+                        "surrealastic: quorum {set_id}: the fill of {} did not complete ({err:#}); writes proceed with the copy behind",
+                        row.node
+                    );
+                }
             }
         }
         if let Some(rt) = self.sets.lock().await.get_mut(set_id) {
@@ -3143,6 +3200,26 @@ impl Writer {
         self.mover.retain(set_id).await
     }
 
+    /// The wait of `catch_up_copy`: the job it started (`done`), or, when a
+    /// job was already on the lane, until the copy is no longer catching.
+    async fn wait_for_catch_up(
+        &self,
+        set_id: &str,
+        node: &str,
+        done: Option<oneshot::Receiver<anyhow::Result<()>>>,
+    ) -> anyhow::Result<()> {
+        match done {
+            Some(done) => done
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("catch-up task ended"))),
+            None => {
+                while self.is_catching(set_id, node).await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(())
+            }
+        }
+    }
     /// Catch up every copy of `set_id` that is not in sync and has no catch-up
     /// running, and wait for them. An explicit request: the caller knows a
     /// copy may answer again. A copy that still cannot catch up stays `lagging`.
@@ -3161,7 +3238,7 @@ impl Writer {
         };
         let mut first = None;
         for node in nodes {
-            if let Err(err) = self.catch_up_copy(set_id, &node, None).await {
+            if let Err(err) = self.catch_up_copy(set_id, &node, None, None).await {
                 first.get_or_insert(err);
             }
         }
@@ -3174,23 +3251,34 @@ impl Writer {
     /// Catch one copy up on its lane and wait. `Ok` when it reached the head
     /// the job was given. If a catch-up is already running, wait for that job.
     /// `from` is the reference a claim fill reads. `None` lets the job pick
-    /// its own source, which a later gap does (M2).
+    /// its own source, which a later gap does (M2). `bound` ends the wait with
+    /// an error and a line naming the job it waited for; the quorum fill passes
+    /// one (scale-audit H9Q), every other caller waits as long as the job runs.
     pub(crate) async fn catch_up_copy(
         &self,
         set_id: &str,
         node: &str,
         from: Option<(String, String, i64)>,
+        bound: Option<Duration>,
     ) -> anyhow::Result<()> {
-        match self.mover.start(set_id, node, from).await? {
-            Some(done) => done
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("catch-up task ended"))),
-            None => {
-                while self.is_catching(set_id, node).await {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+        let (waited_for, done) = match self.mover.start(set_id, node, from).await? {
+            Some(done) => ("its catch-up job", Some(done)),
+            None => ("the catch-up job already on its lane", None),
+        };
+        let wait = self.wait_for_catch_up(set_id, node, done);
+        match bound {
+            None => wait.await,
+            Some(bound) => match tokio::time::timeout(bound, wait).await {
+                Ok(out) => out,
+                Err(_) => {
+                    eprintln!(
+                        "surrealastic: quorum fill {set_id} {node}: waited {bound:?} for {waited_for}"
+                    );
+                    Err(anyhow::anyhow!(
+                        "quorum fill {set_id} {node}: waited {bound:?} for {waited_for}"
+                    ))
                 }
-                Ok(())
-            }
+            },
         }
     }
 
@@ -5851,6 +5939,9 @@ impl Mover {
                 .copies
                 .get_mut(node)
                 .context("copy is not on this set")?;
+            if copy.catching {
+                return Ok(None);
+            }
             if copy.catching {
                 return Ok(None);
             }

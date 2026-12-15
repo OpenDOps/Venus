@@ -797,7 +797,12 @@ impl Layout {
             if matches!(state.as_deref(), Some("refused") | Some("failed")) {
                 continue;
             }
-            if let Err(err) = self.inner.writer.catch_up_copy(set_id, &node, None).await {
+            if let Err(err) = self
+                .inner
+                .writer
+                .catch_up_copy(set_id, &node, None, None)
+                .await
+            {
                 first.get_or_insert(err);
             }
         }
@@ -925,6 +930,12 @@ impl Layout {
     #[cfg(feature = "fault")]
     pub async fn is_catching(&self, set_id: &str, node: &str) -> bool {
         self.inner.writer.is_catching(set_id, node).await
+    }
+
+    /// Test hook: the set's writes still gate on `resolve_quorum` (D11, H9).
+    #[cfg(feature = "fault")]
+    pub async fn is_quorum_pending(&self, set_id: &str) -> bool {
+        self.inner.writer.is_quorum_pending(set_id).await
     }
 
     /// Test hook: the probe is skipping this copy after a failed catch-up.
