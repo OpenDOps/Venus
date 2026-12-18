@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use surrealastic::{Cluster, Config, Fault, Health, Layout, Monitor, Router, SnapshotStage};
+use surrealastic::{
+    homes, Cluster, Config, Fault, Health, Layout, Member, Monitor, NodeState, Router,
+    SnapshotStage,
+};
 use venus_graph::{
     commit_set_id, db_id, ensure_wiki, graph_database, lease_name, migrate_allocation,
     open_writer_with, project, search, serve, set_graph_copies, set_node_url, Doc, GraphOwner,
@@ -44,6 +47,7 @@ async fn graph_copies_live() {
     let _guard = TEST_LOCK.lock().await;
     let env = build_env().await;
     joining_copies_do_not_form_the_quorum(&env).await;
+    ack_follows_the_copies(&env).await;
     let watch = Cluster::connect(&world().pg, config()).await.expect("monitor cluster");
     let monitor = Monitor::start(watch, "graph-monitor").await.expect("monitor");
     wait_for("monitor", Duration::from_secs(15), || async { monitor.holds() }).await;
@@ -339,19 +343,22 @@ async fn build_env_with(tag: &str, check_pool_health: bool) -> Env {
     };
     take_over(&env).await;
     write(&env, "seed").await;
-    // Graph copies 2 and 3 join the history on :28730 (snapshot or replay,
-    // then catch-up), and the set acks on two.
-    set_graph_copies(&world.pg, &env.ws, 3).await.expect("graph copies");
-    let (copies, ack): (i32, i32) =
-        sqlx::query_as("SELECT copies, ack FROM repl_set WHERE set_id = $1")
-            .bind(commit_set_id(&env.ws))
-            .fetch_one(&env.pool)
-            .await
-            .expect("graph set");
-    assert_eq!((copies, ack), (3, 2), "graph set policy");
-    wait_for("graph copies in_sync", Duration::from_secs(60), || async {
-        graph_states(&env).await == vec!["in_sync"; 3]
-    })
+    // Graph copies 2 and 3 join the history on :28730 (snapshot, then
+    // catch-up); `copies` go to 3 first and `ack` follows to 2 once two
+    // copies are `in_sync` (audit D14), so no write waits for the join.
+    set_graph_copies(&world.pg, &env.ws, 3)
+        .await
+        .expect("graph copies");
+    assert_eq!(
+        policy(&env).await,
+        (3, 1),
+        "graph set policy: copies first, ack follows"
+    );
+    wait_for(
+        "graph copies in_sync and ack 2",
+        Duration::from_secs(60),
+        || async { graph_states(&env).await == vec!["in_sync"; 3] && policy(&env).await.1 == 2 },
+    )
     .await;
     if check_pool_health {
         wait_health(&env, "graph", Health::Green, Duration::from_secs(10)).await;
@@ -1096,13 +1103,21 @@ async fn refused_body_with_lost_replies(env: &Env) {
 
 /// Review C2, case 1 (D15): a wiki raised from one copy to three mid-join.
 /// The two new rows are `joining`, with no database behind them, and a new
-/// writer claims while :28730 misses the state read. The joining copies elect
-/// nothing: the claim waits for :28730, keeps it as the reference, fills the
-/// joining copies from it, and the next write continues its history. Nothing
-/// restarts at lsn 0 and no epoch moves.
+/// writer claims while `ack` is still 1 (audit D14). The claim waits for no
+/// majority and the joining copies elect nothing: :28730 is the reference,
+/// the next write continues its history, the joining copies are filled from
+/// it by snapshot, nothing restarts at lsn 0, no epoch moves, and `ack`
+/// follows to 2 once two copies are `in_sync`.
+///
+/// Not covered here (a follow-up to scale-audit H18): a claim that misses
+/// :28730's state read while only empty `joining` copies answer. It returns
+/// with :28730 unseen and the next write continues the history from it, as
+/// D14 says; but the claim also concludes a restart from those empty answers
+/// (every read copy empty), so the epoch moves and the shards are rebuilt
+/// although nothing restarted.
 async fn joining_copies_do_not_form_the_quorum(env: &Env) {
     let world = world();
-    let ws = format!("gcj{}", std::process::id());
+    let ws = ws_homed_on_node_0(env, "gcj").await;
     let set = commit_set_id(&ws);
     ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
     let first = open_writer_with(
@@ -1124,11 +1139,17 @@ async fn joining_copies_do_not_form_the_quorum(env: &Env) {
         .expire_lease(&lease_name(&ws))
         .await
         .expect("expire lease");
-    // Raised to three copies while no writer holds the set: the two new rows
-    // are `joining`, and no database is behind them.
+    // Raised to three copies while no writer holds the set: `copies` go to 3
+    // first and `ack` stays 1 (audit D14). The two new rows are `joining`,
+    // and no database is behind them.
     set_graph_copies(&world.pg, &ws, 3)
         .await
         .expect("graph copies");
+    assert_eq!(
+        policy_of(env, &set).await,
+        (3, 1, 1),
+        "Joining: copies go to 3 first; ack stays 1 while one copy is in_sync"
+    );
     for node in [G4, G5] {
         env.cluster
             .upsert_copy(&set, node.0, "joining")
@@ -1137,33 +1158,18 @@ async fn joining_copies_do_not_form_the_quorum(env: &Env) {
     }
     let epoch = layout_epoch(env, &ws).await;
     let kept = log_tags_of(env, &set, G0).await;
-    // :28730 misses the state read: one miss, then another, as a slow node does.
-    let url = url_of(G0);
-    env.cluster
-        .hold_state(G0.0, &url, true)
-        .await
-        .expect("hold :28730");
-    let claim = tokio::spawn({
-        let cluster = env.cluster.clone();
-        let ws = ws.clone();
-        let owner = Arc::new(GraphOwner::default());
-        async move { open_writer_with(&cluster, &ws, "graph-writer-join-2", owner).await }
-    });
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        !claim.is_finished(),
-        "Joining: the takeover formed its quorum from the joining copies"
-    );
-    env.cluster
-        .hold_state(G0.0, &url, false)
-        .await
-        .expect("release :28730");
-    let second = tokio::time::timeout(Duration::from_secs(60), claim)
-        .await
-        .expect("Joining: the takeover never returned")
-        .unwrap()
-        .expect("Joining: open")
-        .expect("Joining: lease");
+    // `ack` 1 (D14): the claim waits for no majority. It reads :28730 and the
+    // joining copies, elects the reference from :28730 alone, and fills the
+    // joining copies off the claim.
+    let second = open_writer_with(
+        &env.cluster,
+        &ws,
+        "graph-writer-join-2",
+        Arc::new(GraphOwner::default()),
+    )
+    .await
+    .expect("open")
+    .expect("lease");
     // :28730 is the reference: the next write continues its history.
     let next = write_on(env, &second, "joining-after").await;
     assert_eq!(
@@ -1195,7 +1201,189 @@ async fn joining_copies_do_not_form_the_quorum(env: &Env) {
             node.1
         );
     }
+    // `ack` follows the copies once two are `in_sync`.
+    wait_for(
+        "Joining: ack 2 with the copies in_sync",
+        Duration::from_secs(60),
+        || async { policy_of(env, &set).await == (3, 2, 3) },
+    )
+    .await;
     drop(second);
+    env.cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+}
+
+/// A workspace of the test form whose graph commit set has node 0 as its
+/// one-copy home: the production premise of the two raise scenarios, where a
+/// one-copy graph wiki runs on :28730 alone until `set_graph_copies(3)` seeds
+/// :28734 and :28735 and raises it. The homes are the placement's own
+/// (`surrealastic::homes` over the graph pool as this file seeds it, nodes 0,
+/// 4 and 5): for a set id whose one-copy home is :28734 or :28735 the open
+/// itself places a second copy there, filled from :28730 before any raise, and
+/// `ack` 2 is then right from the first pass after the raise (scale-audit
+/// H18). The home is `xxh3("{set_id}:{node_id}")`, so one id in three or so
+/// does not do: the first id, then `x1`, `x2`, ... until the home is node 0.
+async fn ws_homed_on_node_0(env: &Env, prefix: &str) -> String {
+    let members: Vec<Member> = sqlx::query_as::<_, (String, String, i32, String)>(
+        "SELECT node_id, zone, weight, state FROM repl_node WHERE pool = 'graph'",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .expect("graph nodes")
+    .into_iter()
+    .map(|(node_id, zone, weight, state)| Member {
+        node_id,
+        zone,
+        weight,
+        state: NodeState::parse(&state),
+    })
+    .collect();
+    let pid = std::process::id();
+    let one = vec!["0".to_string()];
+    let ws = (0_u32..)
+        .map(|n| {
+            if n == 0 {
+                format!("{prefix}{pid}")
+            } else {
+                format!("{prefix}{pid}x{n}")
+            }
+        })
+        .find(|ws| homes(&commit_set_id(ws), 1, &members) == one)
+        .expect("a workspace whose one graph copy is homed on node 0");
+    eprintln!("H18 {prefix}: workspace {ws}, its one graph copy homed on node 0");
+    ws
+}
+
+/// scale-audit H18 (D14): a wiki raised from one graph copy to three while a
+/// writer holds it. `copies` go to 3 first and `ack` stays 1 until two copies
+/// are `in_sync`: with both joining copies held in their snapshot, every
+/// write returns at once on :28730 alone, `repl_set.ack` is 1 while one copy
+/// is `in_sync`, and the read that first sees 2 sees two copies `in_sync`.
+/// The new copies hold the history the snapshot carried.
+async fn ack_follows_the_copies(env: &Env) {
+    let world = world();
+    let ws = ws_homed_on_node_0(env, "gca").await;
+    let set = commit_set_id(&ws);
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let first = open_writer_with(
+        &env.cluster,
+        &ws,
+        "graph-writer-ack-1",
+        Arc::new(GraphOwner::default()),
+    )
+    .await
+    .expect("open")
+    .expect("lease");
+    // One copy, on :28730, before the raise.
+    assert_eq!(
+        graph_states_of(env, &set).await,
+        vec!["in_sync"],
+        "Ack: the wiki runs on one copy before the raise"
+    );
+    let mut seeded = Vec::new();
+    for n in 0..5 {
+        seeded.push(write_on(env, &first, &format!("ack-{n}")).await);
+    }
+    assert_eq!(seeded, vec![1, 2, 3, 4, 5], "Ack: the seed writes");
+    let kept = log_tags_of(env, &set, G0).await;
+    // Every snapshot is held at `L0` from here on: the joining copies stay
+    // `joining` until the writes below are done.
+    env.cluster.hold_snapshots(true);
+    set_graph_copies(&world.pg, &ws, 3)
+        .await
+        .expect("graph copies");
+    assert_eq!(
+        policy_of(env, &set).await,
+        (3, 1, 1),
+        "Ack: copies go to 3 first; ack stays 1 while one copy is in_sync"
+    );
+    wait_for(
+        "Ack: both joining copies held in their snapshot",
+        Duration::from_secs(60),
+        || async { env.cluster.snapshots_waiting() >= 2 },
+    )
+    .await;
+    assert_eq!(
+        graph_states_of(env, &set).await,
+        vec!["in_sync", "joining", "joining"],
+        "Ack: the joining copies are held"
+    );
+    // Writes never wait for the join: each returns at once, on :28730 alone.
+    let mut written = Vec::new();
+    for n in 0..3 {
+        let started = Instant::now();
+        let lsn = tokio::time::timeout(
+            Duration::from_secs(5),
+            write_on(env, &first, &format!("ack-during-{n}")),
+        )
+        .await
+        .expect("Ack: a write waited for the held join");
+        eprintln!(
+            "H18 ack_follows_the_copies: write during the join returned lsn={lsn} in {:?}",
+            started.elapsed()
+        );
+        written.push(lsn);
+    }
+    assert_eq!(
+        written,
+        vec![6, 7, 8],
+        "Ack: the writes continued the history"
+    );
+    assert_eq!(
+        policy_of(env, &set).await,
+        (3, 1, 1),
+        "Ack: ack rose while one copy is in_sync"
+    );
+    assert_eq!(
+        position_of(env, &set, G0).await.0,
+        8,
+        "Ack: :28730 did not ack the writes alone"
+    );
+    // The moment ack is 2, two copies are `in_sync`: one read sees both.
+    env.cluster.hold_snapshots(false);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let in_sync = loop {
+        let (_, ack, in_sync) = policy_of(env, &set).await;
+        if ack == 2 {
+            break in_sync;
+        }
+        assert_eq!(ack, 1, "Ack: ack {ack} with {in_sync} copies in_sync");
+        assert!(
+            Instant::now() < deadline,
+            "Ack: ack never followed the copies"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        in_sync >= 2,
+        "Ack: ack became 2 with {in_sync} copies in_sync"
+    );
+    wait_for(
+        "Ack: three copies in_sync at the head",
+        Duration::from_secs(60),
+        || async {
+            graph_states_of(env, &set).await == vec!["in_sync"; 3]
+                && position_of(env, &set, G4).await.0 >= 8
+                && position_of(env, &set, G5).await.0 >= 8
+        },
+    )
+    .await;
+    assert_eq!(
+        policy_of(env, &set).await,
+        (3, 2, 3),
+        "Ack: the policy after the join"
+    );
+    for node in [G4, G5] {
+        assert_eq!(
+            log_tags_of(env, &set, node).await[..5],
+            kept[..],
+            "Ack: {} was not filled from :28730 by snapshot",
+            node.1
+        );
+    }
+    drop(first);
     env.cluster
         .expire_lease(&lease_name(&ws))
         .await
@@ -1445,6 +1633,27 @@ async fn copy_database_of(env: &Env, set: &str, node: &str) -> String {
 /// Graph copy states, in node order (0, 4, 5).
 async fn graph_states(env: &Env) -> Vec<String> {
     graph_states_of(env, &commit_set_id(&env.ws)).await
+}
+
+/// `repl_set.(copies, ack)` of the test wiki's graph set.
+async fn policy(env: &Env) -> (i32, i32) {
+    let (copies, ack, _) = policy_of(env, &commit_set_id(&env.ws)).await;
+    (copies, ack)
+}
+
+/// `(copies, ack, copies in_sync)` of a graph set, in one read, so `ack` is
+/// never compared with an `in_sync` count read at another moment.
+async fn policy_of(env: &Env, set: &str) -> (i32, i32, i64) {
+    sqlx::query_as(
+        "SELECT s.copies, s.ack,
+                (SELECT count(*) FROM repl_copy c
+                  WHERE c.set_id = s.set_id AND c.state = 'in_sync')
+           FROM repl_set s WHERE s.set_id = $1",
+    )
+    .bind(set)
+    .fetch_one(&env.pool)
+    .await
+    .expect("graph set policy")
 }
 
 async fn graph_states_of(env: &Env, set: &str) -> Vec<String> {

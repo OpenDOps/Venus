@@ -6807,3 +6807,208 @@ async fn a_down_copy_does_not_skip_lost() {
     cluster.hold_snapshot_at(None);
     divergent_ends(&cluster, d).await;
 }
+
+// ---------------------------------------------------------------------------
+// scale-audit H18 (D13): an empty copy of a long set starts from a snapshot.
+// ---------------------------------------------------------------------------
+
+/// The backlog of the two tests below: two `REPL_CATCHUP_BATCH` windows and
+/// one entry, so the source is more than one batch ahead of an empty copy.
+fn long_head() -> i64 {
+    2 * i64::from(config().catchup_batch) + 1
+}
+
+/// Drop a plain set's databases on :28731, :28732 and the graph node.
+async fn drop_set_on_three(cluster: &Cluster, database: &str) {
+    drop_set(cluster, database).await;
+    for (node, url) in [G] {
+        let _ = remove_database(cluster, node, url, NS, database).await;
+        remove_built(cluster, database, (node, url)).await;
+    }
+}
+
+/// scale-audit H18 (D13): a `joining` copy of a set whose source is past 0
+/// starts from a snapshot of the source instead of a replay of the whole log:
+/// one export and import (one snapshot, under the node's build cap), then a
+/// catch-up that reads only `L0 + 1..=head`, while `_repl_log:1` is still
+/// retained. The backlog is 1001 entries. The same backlog replayed entry by
+/// entry (:28732, a copy past 0 that missed it) is the reference: the
+/// snapshot path finishes in a fraction of that time.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_joining_copy_starts_from_a_snapshot() {
+    let _guard = lock();
+    graph_up();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    cluster
+        .upsert_node(G.0, "search", G.1, "z0", 1, "up")
+        .await
+        .unwrap();
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let batch = i64::from(cluster.config().catchup_batch);
+    let head = long_head();
+    // :28732 holds entry 1, then misses 2..=head while stopped: a copy past
+    // 0 still replays what it missed.
+    write_n(&writer, &set_id, 1, 1).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await < 1 {
+        assert!(Instant::now() < deadline, ":28732 never reached 1");
+        let _ = writer.catch_up(&set_id).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let _stopped = Stopped::search_1();
+        cluster.disconnect(B.0).await;
+        write_n(&writer, &set_id, 2, head).await;
+    }
+    wait_port(28732);
+    let started = Instant::now();
+    writer.catch_up(&set_id).await.expect("catch-up");
+    let replay = started.elapsed();
+    let reads = writer.catch_up_reads(&set_id).await;
+    assert_eq!(
+        reads,
+        vec![(2, batch + 1), (batch + 2, head)],
+        "a copy past 0 replays what it missed: {reads:?}"
+    );
+    assert_eq!(cluster.snapshots(), 0, "a copy past 0 does not snapshot");
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        head,
+        ":28732 position"
+    );
+
+    // A `joining` copy on the graph node, as placement adds one (step 12):
+    // its row is `joining` and no database is behind it. The next claim
+    // fills it off the claim. Every snapshot is held at `L0` from here on.
+    cluster.upsert_copy(&set_id, G.0, "joining").await.unwrap();
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    cluster.hold_snapshots(true);
+    let writer = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cluster.snapshots_waiting() == 0 && applied(&cluster, G, &database).await == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the joining copy neither snapshotted nor replayed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reads = writer.catch_up_reads(&set_id).await;
+    assert_eq!(
+        cluster.snapshots(),
+        1,
+        "a joining copy of a set past 0 starts from a snapshot, not a replay of the log: reads {reads:?}"
+    );
+    assert_eq!(
+        cluster.builds_running(G.0),
+        1,
+        "one build slot on the joining node"
+    );
+    // The source moves past `L0` while the snapshot is held: the catch-up
+    // after it starts at `L0 + 1`.
+    let l0 = applied(&cluster, A, &database).await;
+    write_n(&writer, &set_id, head + 1, head + 5).await;
+    cluster.hold_snapshots(false);
+    let started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state(&cluster, &set_id, G.0).await != "in_sync"
+        || applied(&cluster, G, &database).await < head + 5
+    {
+        assert!(Instant::now() < deadline, "the joining copy never finished");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snapshot = started.elapsed();
+    eprintln!(
+        "H18 a_joining_copy_starts_from_a_snapshot: replay of {} entries {replay:?}; snapshot at L0 {l0} then replay of 5 {snapshot:?}",
+        head - 1
+    );
+    let reads = writer.catch_up_reads(&set_id).await;
+    assert_eq!(
+        reads,
+        vec![(l0 + 1, head + 5)],
+        "the catch-up starts at L0 + 1: {reads:?}"
+    );
+    assert_eq!(
+        applied(&cluster, G, &database).await,
+        head + 5,
+        "the joining copy's position"
+    );
+    let want: Vec<i64> = (1..=head + 5).collect();
+    let log = log_ids(
+        &cluster,
+        G.0,
+        G.1,
+        NS,
+        &live(&cluster, G.0, &database).await,
+        1,
+        head + 10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(log, want, "the snapshot did not carry the log");
+    assert_eq!(
+        rows(&cluster, G, &database).await,
+        rows(&cluster, A, &database).await,
+        "rows differ"
+    );
+    assert_eq!(
+        cluster.builds_peak(G.0),
+        1,
+        "one build at a time on the joining node"
+    );
+    assert!(
+        snapshot < replay,
+        "the snapshot path took {snapshot:?}, the replay of the same backlog {replay:?}"
+    );
+    drop(writer);
+    drop_set_on_three(&cluster, &database).await;
+}
+
+/// scale-audit H18 (D13): a copy wiped while the log still starts at 1 and
+/// more than `REPL_CATCHUP_BATCH` entries behind is brought back by a
+/// snapshot too. A short one (`wiped_log_kept`: six entries) still replays
+/// from 1, and a copy past 0 still replays while the log holds its rows.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_wiped_copy_of_a_long_set_starts_from_a_snapshot() {
+    let _guard = lock();
+    wait_port(28732);
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    let head = long_head();
+    write_n(&writer, &set_id, 1, head).await;
+    // `ack` 1 returns on the fastest copy: :28731, the source, must hold
+    // every entry before :28732 is wiped.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, A, &database).await < head {
+        assert!(Instant::now() < deadline, ":28731 never reached {head}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    remove_database(&cluster, B.0, B.1, NS, &database)
+        .await
+        .unwrap();
+    write_n(&writer, &set_id, head + 1, head + 1).await;
+    until_in_sync(&cluster, &set_id, &database, head + 1).await;
+    let reads = writer.catch_up_reads(&set_id).await;
+    assert_eq!(
+        cluster.snapshots(),
+        1,
+        "an empty copy more than a batch behind starts from a snapshot, not a replay from 1: reads {reads:?}"
+    );
+    assert!(
+        reads.iter().all(|(from, _)| *from > head),
+        "nothing at or below the head was replayed: {reads:?}"
+    );
+    copies_agree(&cluster, &set_id, &database, head + 1).await;
+    drop(writer);
+    drop_set(&cluster, &database).await;
+}

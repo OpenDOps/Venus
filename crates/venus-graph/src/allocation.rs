@@ -36,9 +36,11 @@ pub fn graph_ack(copies: i32) -> i32 {
 
 /// Give a wiki's graph `copies` copies, acked on a majority (step 13). Seeds
 /// graph nodes 4 and 5 when more than one copy is wanted. An existing commit
-/// set is raised in place; its writer's placement then adds the new copies as
-/// `joining`, filled by snapshot from an in-sync copy plus catch-up. Never
-/// lowers the count.
+/// set is raised in place: `copies` first, while `ack` stays where it was
+/// until the writer's placement sees a majority of the copies `in_sync` and
+/// promotes it (scale-audit D14), so no write waits for the join. Placement
+/// adds the new copies as `joining`, filled by snapshot from an in-sync copy
+/// plus catch-up. Never lowers the count.
 pub async fn set_graph_copies(database_url: &str, ws: &str, copies: i32) -> anyhow::Result<()> {
     validate_workspace_id(ws)?;
     let pool = PgPool::connect(database_url)
@@ -54,16 +56,17 @@ fn validate_graph_copies(ws: &str, copies: i32) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `copies` only: `ack` follows once the new copies are `in_sync` (the
+/// writer's placement promotes it to [`graph_ack`], scale-audit D14).
 async fn graph_copies_pool(pool: &PgPool, ws: &str, copies: i32) -> anyhow::Result<()> {
     validate_workspace_id(ws)?;
     validate_graph_copies(ws, copies)?;
     if copies > 1 {
         seed(pool, GRAPH_NODES).await?;
     }
-    sqlx::query("UPDATE repl_set SET copies = $2, ack = $3 WHERE set_id = $1 AND copies < $2")
+    sqlx::query("UPDATE repl_set SET copies = $2 WHERE set_id = $1 AND copies < $2")
         .bind(commit_set_id(ws))
         .bind(copies)
-        .bind(graph_ack(copies))
         .execute(pool)
         .await
         .context("raise graph copies")?;

@@ -1813,6 +1813,19 @@ impl Inner {
                 let _ = self.writer.start_catch_up(set_id, &copy.node_id).await;
             }
         }
+        // `ack` follows the copies (scale-audit D14). A graph set raised from
+        // one copy keeps `ack` 1 while its new copies join, so no write waits
+        // for them; once a majority of the wanted copies that are neither a
+        // replaced home nor absent are `in_sync`, `ack` rises to that
+        // majority. Search sets ack on one copy and are never promoted.
+        if set.pool == "graph" && set.ack < set.copies / 2 + 1 {
+            let counted: Vec<String> = wanted
+                .iter()
+                .filter(|node| !replaced(node) && !absent.contains(node))
+                .cloned()
+                .collect();
+            self.promote_ack(&set, &counted).await?;
+        }
         let ready = wanted
             .iter()
             .filter(|node| !replaced(node) && !absent.contains(node))
@@ -1877,6 +1890,41 @@ impl Inner {
         } else {
             cache.remove(set_id);
         }
+        Ok(())
+    }
+
+    /// Raise a graph set's `ack` to the majority of its copies once that many
+    /// of `counted` (its wanted copies that are neither a replaced home nor
+    /// absent) are `in_sync` (scale-audit D14). One statement: the count and
+    /// the write are the same read, so a copy that leaves `in_sync` in between
+    /// keeps `ack` where it was. The live set takes the new `ack` at once.
+    async fn promote_ack(&self, set: &store::SetRow, counted: &[String]) -> anyhow::Result<()> {
+        // A majority of `copies`: 1 of 1, 2 of 3 (`graph_ack` in venus-graph).
+        let majority = set.copies / 2 + 1;
+        let ack = sqlx::query_scalar::<_, i32>(
+            "UPDATE repl_set SET ack = $3
+              WHERE set_id = $1 AND pool = 'graph' AND copies = $2 AND ack < $3
+                AND (SELECT count(*) FROM repl_copy c
+                      WHERE c.set_id = $1 AND c.state = 'in_sync' AND c.node_id = ANY($4)) >= $3
+              RETURNING ack",
+        )
+        .bind(&set.set_id)
+        .bind(set.copies)
+        .bind(majority)
+        .bind(counted)
+        .fetch_optional(self.cluster.pool())
+        .await
+        .context("promote graph ack")?;
+        let Some(ack) = ack else {
+            return Ok(());
+        };
+        eprintln!(
+            "surrealastic: placement {}: ack {} -> {}: a majority of its copies is in_sync",
+            set.set_id, set.ack, ack
+        );
+        self.writer
+            .refresh_policy(&store::SetRow { ack, ..set.clone() })
+            .await;
         Ok(())
     }
 
