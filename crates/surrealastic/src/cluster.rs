@@ -115,6 +115,10 @@ struct Inner {
     /// Test hook: the most `_layout_item` rows one refill held at once.
     #[cfg(feature = "fault")]
     refill_page_peak: std::sync::atomic::AtomicUsize,
+    /// Test hook: every item key a refill's `_layout_item` read returned a
+    /// `body` for, in read order.
+    #[cfg(feature = "fault")]
+    refill_body_keys: std::sync::Mutex<Vec<i64>>,
     /// Test hooks: log size alerts, and row checks that found copies differ.
     #[cfg(feature = "fault")]
     log_alerts: std::sync::atomic::AtomicU64,
@@ -421,6 +425,8 @@ impl Cluster {
                 reject_again: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(feature = "fault")]
                 refill_page_peak: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(feature = "fault")]
+                refill_body_keys: std::sync::Mutex::new(Vec::new()),
                 #[cfg(feature = "fault")]
                 log_alerts: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "fault")]
@@ -869,6 +875,28 @@ impl Cluster {
         self.inner
             .refill_page_peak
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook point: a refill's `_layout_item` read returned the row of
+    /// `key`, body included.
+    #[cfg(feature = "fault")]
+    pub(crate) fn note_refill_body(&self, key: i64) {
+        self.inner
+            .refill_body_keys
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(key);
+    }
+
+    /// Test hook: every item key a refill read returned a `body` for, in
+    /// read order.
+    #[cfg(feature = "fault")]
+    pub fn refill_body_keys(&self) -> Vec<i64> {
+        self.inner
+            .refill_body_keys
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     /// Test hook point: a claim between its first fill pass and the recheck.
