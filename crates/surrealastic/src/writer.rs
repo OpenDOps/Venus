@@ -488,9 +488,10 @@ struct CopyRt {
     /// Most entries ever in flight at once on this copy's lane.
     #[cfg_attr(not(feature = "fault"), allow(dead_code))]
     peak: Arc<AtomicU32>,
-    /// Last `lsn` this copy still shares with the reference. Set when the copy
-    /// has an extra tail and is `failed`. A commit-set rebuild reads the log
-    /// after this lsn (divergence.md step 4).
+    /// Last `lsn` this copy still shares with the reference, as the claim or
+    /// a catch-up that found it divergent recorded it. A commit-set rebuild
+    /// takes its own common point against the copy it exports from
+    /// (divergence.md step 4, scale-audit M24).
     #[cfg_attr(not(feature = "fault"), allow(dead_code))]
     common: Option<i64>,
     /// The lsn this copy's last catch-up job was refused at. A job refused
@@ -590,8 +591,6 @@ struct CatchUp {
     shard: bool,
     /// This set is a layout commit set. The rebuild reports the extra tail.
     commit: bool,
-    /// Highest lsn this copy still shares with the reference.
-    common: Option<i64>,
     /// This copy was recorded as a survivor of the restarted history (review
     /// D8, C2). A catch-up that finds data on it keeps it instead.
     survivor: bool,
@@ -3740,6 +3739,14 @@ impl Writer {
         }
     }
 
+    /// Test hook: the nodes this writer treats as `down`, as the layout's
+    /// probe hands them (`set_down_nodes`): their copies get no live entry
+    /// and are no rebuild source (scale-audit M24).
+    #[cfg(feature = "fault")]
+    pub fn force_down(&self, nodes: &[&str]) {
+        self.set_down_nodes(nodes.iter().map(|node| node.to_string()).collect());
+    }
+
     /// Test hook: the common point recorded when this copy was quarantined.
     #[cfg(feature = "fault")]
     pub async fn common_point(&self, set_id: &str, node: &str) -> Option<i64> {
@@ -4361,8 +4368,9 @@ impl Mover {
             return;
         }
         // Mark `failed` before returning so no later write targets this copy
-        // and readers stop using it after `NOTIFY repl_map`. Both `common`
-        // log reads and the rebuild/refill run off the write path (review H19).
+        // and readers stop using it after `NOTIFY repl_map`. The rebuild (which
+        // reads the common point against its own source inside the snapshot,
+        // scale-audit M24) and the refill run off the write path (review H19).
         fail_at(
             &self.cluster,
             &self.sets,
@@ -4381,162 +4389,6 @@ impl Mover {
             Inherited::Rebuild
         };
         spawn_repair(self.clone(), set_id.to_string(), node.to_string(), kind);
-    }
-
-    /// Populate `copy.common` via `common_against` if not yet set, off the
-    /// write path before `rebuild` (review H19).
-    async fn ensure_common(&self, set_id: &str, node: &str) {
-        if self.is_survivor(set_id, node) {
-            return;
-        }
-        let has_common = self
-            .sets
-            .lock()
-            .await
-            .get(set_id)
-            .and_then(|set| set.copies.get(node))
-            .is_some_and(|copy| copy.common.is_some());
-        if has_common {
-            return;
-        }
-        let common = self.common_against(set_id, node).await;
-        if common.is_some() {
-            let mut sets = self.sets.lock().await;
-            if let Some(copy) = sets
-                .get_mut(set_id)
-                .and_then(|set| set.copies.get_mut(node))
-            {
-                if copy.common.is_none() {
-                    copy.common = common;
-                }
-            }
-        }
-    }
-
-    /// Common point of `node` and an in-sync copy, when both logs can be read.
-    async fn common_against(&self, set_id: &str, node: &str) -> Option<i64> {
-        let (namespace, copy_url, copy_db, reference) = {
-            let sets = self.sets.lock().await;
-            let set = sets.get(set_id)?;
-            let copy = set.copies.get(node)?;
-            let reference = set
-                .copies
-                .iter()
-                .find(|(id, other)| id.as_str() != node && other.state == "in_sync")
-                .or_else(|| set.copies.iter().find(|(id, _)| id.as_str() != node))?;
-            (
-                set.row.namespace.clone(),
-                copy.url.clone(),
-                copy.db(),
-                (
-                    reference.0.clone(),
-                    reference.1.url.clone(),
-                    reference.1.db(),
-                ),
-            )
-        };
-        let bound = Duration::from_secs(2);
-        let copy = tokio::time::timeout(bound, self.cluster.maint_conn(node, &copy_url))
-            .await
-            .ok()?
-            .ok()?;
-        let source =
-            tokio::time::timeout(bound, self.cluster.maint_conn(&reference.0, &reference.1))
-                .await
-                .ok()?
-                .ok()?;
-        let (copy_at, _) =
-            match tokio::time::timeout(bound, crate::link::state_of(&copy, &namespace, &copy_db))
-                .await
-            {
-                Ok(Ok(val)) => val,
-                _ => {
-                    self.cluster.drop_maint_conn(node, &copy).await;
-                    return None;
-                }
-            };
-        let (source_at, _) = match tokio::time::timeout(
-            bound,
-            crate::link::state_of(&source, &namespace, &reference.2),
-        )
-        .await
-        {
-            Ok(Ok(val)) => val,
-            _ => {
-                self.cluster.drop_maint_conn(&reference.0, &source).await;
-                return None;
-            }
-        };
-        let tip = copy_at.min(source_at);
-        if tip == 0 {
-            return Some(0);
-        }
-        let read_pair = |from: i64, to: i64| {
-            let source = &source;
-            let copy = &copy;
-            let namespace = &namespace;
-            let ref_node = &reference.0;
-            let ref_db = &reference.2;
-            let copy_db = &copy_db;
-            async move {
-                let left = match tokio::time::timeout(
-                    bound,
-                    crate::link::log_fences(source, namespace, ref_db, from, to),
-                )
-                .await
-                {
-                    Ok(Ok(val)) => val,
-                    _ => {
-                        self.cluster.drop_maint_conn(ref_node, source).await;
-                        return None;
-                    }
-                };
-                let right = match tokio::time::timeout(
-                    bound,
-                    crate::link::log_fences(copy, namespace, copy_db, from, to),
-                )
-                .await
-                {
-                    Ok(Ok(val)) => val,
-                    _ => {
-                        self.cluster.drop_maint_conn(node, copy).await;
-                        return None;
-                    }
-                };
-                Some((left, right))
-            }
-        };
-        let (left_tip, right_tip) = read_pair(tip, tip).await?;
-        if let (Some(l), Some(r)) = (left_tip.get(&tip), right_tip.get(&tip)) {
-            if l == r {
-                return Some(tip);
-            }
-        }
-        let mut lowest_shared = if left_tip.contains_key(&tip) && right_tip.contains_key(&tip) {
-            Some(tip)
-        } else {
-            None
-        };
-        let batch = i64::from(self.cluster.config().catchup_batch.max(1));
-        let mut high = tip - 1;
-        while high >= 1 {
-            let low = (high - batch + 1).max(1);
-            let (left, right) = read_pair(low, high).await?;
-            for lsn in (low..=high).rev() {
-                match (left.get(&lsn), right.get(&lsn)) {
-                    (Some(l), Some(r)) if l == r => return Some(lsn),
-                    (Some(_), Some(_)) => lowest_shared = Some(lsn),
-                    _ => {}
-                }
-            }
-            if left.is_empty() || right.is_empty() {
-                break;
-            }
-            high = low - 1;
-        }
-        // No shared row (both logs trimmed past each other): `lost` gets only
-        // what this copy holds above the reference's tip (review M1).
-        Some(lowest_shared.map(|lsn| lsn - 1).unwrap_or(source_at))
     }
 
     /// This copy rejected a body another copy committed (recover.md step 3).
@@ -5975,7 +5827,6 @@ impl Mover {
                     copy.state
                 );
             }
-            let common = copy.common;
             // The job reads the log from this copy's next entry, or from
             // just past what is already deleted (then it snapshots).
             let pin_from = (copy.applied + 1).max(set.trimmed + 1);
@@ -5999,7 +5850,6 @@ impl Mover {
                     rebuild: false,
                     shard,
                     commit,
-                    common,
                     survivor: self.is_survivor(set_id, node),
                     owner: self.owner.clone(),
                     schema,
@@ -6110,7 +5960,6 @@ impl Mover {
             if copy.catching {
                 return Ok(());
             }
-            let common = copy.common;
             copy.catching = true;
             copy.behind_since = None;
             copy.tx
@@ -6124,7 +5973,6 @@ impl Mover {
                     rebuild: true,
                     shard,
                     commit,
-                    common,
                     survivor: false,
                     owner: self.owner.clone(),
                     schema,
@@ -6896,6 +6744,90 @@ async fn divergence_point(
     Ok(Some(floor))
 }
 
+/// Bound on each read that finds the common point of a copy and the copy its
+/// rebuild exports from.
+const COMMON_POINT_BOUND: Duration = Duration::from_secs(2);
+
+async fn fences_within(
+    conn: &crate::link::Conn,
+    namespace: &str,
+    database: &str,
+    from: i64,
+    to: i64,
+) -> anyhow::Result<BTreeMap<i64, i64>> {
+    tokio::time::timeout(
+        COMMON_POINT_BOUND,
+        crate::link::log_fences(conn, namespace, database, from, to),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("log rows {from}..={to} did not answer within {COMMON_POINT_BOUND:?}")
+    })?
+    .with_context(|| format!("log rows {from}..={to}"))
+}
+
+/// The highest lsn the copy (at `copy_at`) and the source still share, for
+/// the extra tail a commit-set rebuild reports (divergence.md step 4). The
+/// tip rows are compared first; a mismatch pages down in `batch` windows, as
+/// the claim does (review H12). A copy that only trails the source shares its
+/// own tip. Two logs that share no row (trimmed past each other) leave the
+/// copy everything above the source's tip (review M1). A read that fails or
+/// does not answer within `COMMON_POINT_BOUND` is an error: the rebuild is
+/// retried rather than completed without `lost` (scale-audit M24).
+async fn common_point_with(
+    copy: &crate::link::Conn,
+    copy_db: &str,
+    copy_at: i64,
+    source: &crate::link::Conn,
+    source_db: &str,
+    namespace: &str,
+    batch: i64,
+) -> anyhow::Result<i64> {
+    let (source_at, _) = tokio::time::timeout(
+        COMMON_POINT_BOUND,
+        crate::link::state_of(source, namespace, source_db),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("the source's state did not answer within {COMMON_POINT_BOUND:?}")
+    })?
+    .context("source state")?;
+    let tip = copy_at.min(source_at);
+    if tip == 0 {
+        return Ok(0);
+    }
+    let left_tip = fences_within(source, namespace, source_db, tip, tip).await?;
+    let right_tip = fences_within(copy, namespace, copy_db, tip, tip).await?;
+    if let (Some(l), Some(r)) = (left_tip.get(&tip), right_tip.get(&tip)) {
+        if l == r {
+            return Ok(tip);
+        }
+    }
+    let mut lowest_shared = if left_tip.contains_key(&tip) && right_tip.contains_key(&tip) {
+        Some(tip)
+    } else {
+        None
+    };
+    let mut high = tip - 1;
+    while high >= 1 {
+        let low = (high - batch + 1).max(1);
+        let left = fences_within(source, namespace, source_db, low, high).await?;
+        let right = fences_within(copy, namespace, copy_db, low, high).await?;
+        for lsn in (low..=high).rev() {
+            match (left.get(&lsn), right.get(&lsn)) {
+                (Some(l), Some(r)) if l == r => return Ok(lsn),
+                (Some(_), Some(_)) => lowest_shared = Some(lsn),
+                _ => {}
+            }
+        }
+        if left.is_empty() || right.is_empty() {
+            break;
+        }
+        high = low - 1;
+    }
+    Ok(lowest_shared.map(|lsn| lsn - 1).unwrap_or(source_at))
+}
+
 fn node_is_down(down: &std::sync::Mutex<HashSet<String>>, node: &str) -> bool {
     down.lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -7659,8 +7591,10 @@ impl LaneCopy {
         .context("snapshot export")?;
         self.cluster.note_dump(dump.len());
         // The extra tail is still on the live database. `lost` reads it here,
-        // and that database is removed only after the switch.
-        report_lost(self, job).await?;
+        // and that database is removed only after the switch. The common
+        // point comes from `source`, the copy this snapshot exports from: the
+        // catch-up opened it and `L0` proved it answers (scale-audit M24).
+        report_lost(self, job, source, source_db).await?;
         self.cluster
             .snapshot_hold_point(crate::cluster::SnapshotStage::Export, &job.stopped)
             .await
@@ -7811,10 +7745,7 @@ fn spawn_repair(mover: Mover, set_id: String, node: String, kind: Inherited) {
         loop {
             let result = match kind {
                 Inherited::Refill => mover.refill_shard(&set_id, &node).await,
-                Inherited::Rebuild => {
-                    mover.ensure_common(&set_id, &node).await;
-                    mover.rebuild(&set_id, &node).await
-                }
+                Inherited::Rebuild => mover.rebuild(&set_id, &node).await,
                 Inherited::Refused => mover.repair_refused(&set_id, &node).await,
                 Inherited::VersionRecheck | Inherited::RefusedAgain => {
                     mover.recheck_version(&set_id, &node).await
@@ -7899,13 +7830,24 @@ fn normalize_info(value: &serde_json::Value) -> String {
     sort(value).to_string()
 }
 
-/// Tags on this copy after the common point. `hole` is skipped. A plain set
-/// and a catch-up that is not a rebuild do not call the owner.
-async fn report_lost(lane: &LaneCopy, job: &CatchUp) -> anyhow::Result<()> {
+/// Tags on this copy after the common point with `source`, the copy the
+/// snapshot exports from (scale-audit M24: one choice, so the common point
+/// and the exported history come from the same copy). `hole` is skipped. A
+/// plain set, a catch-up that is not a rebuild, a commit set without an
+/// owner, and a copy with nothing above the common point do not call the
+/// owner. A common point that cannot be read fails the snapshot before
+/// anything is removed: the rebuild is retried, never completed without
+/// `lost`.
+async fn report_lost(
+    lane: &LaneCopy,
+    job: &CatchUp,
+    source: &crate::link::Conn,
+    source_db: &str,
+) -> anyhow::Result<()> {
     if !job.rebuild || !job.commit {
         return Ok(());
     }
-    let (Some(common), Some(owner)) = (job.common, job.owner.clone()) else {
+    let Some(owner) = job.owner.clone() else {
         return Ok(());
     };
     let conn = lane.cluster.maint_conn(&lane.node_id, &lane.url).await?;
@@ -7913,10 +7855,25 @@ async fn report_lost(lane: &LaneCopy, job: &CatchUp) -> anyhow::Result<()> {
     let (applied, _) = crate::link::state_of(&conn, &lane.namespace, &database)
         .await
         .context("extra tail state")?;
+    let batch = i64::from(lane.cluster.config().catchup_batch.max(1));
+    let common = common_point_with(
+        &conn,
+        &database,
+        applied,
+        source,
+        source_db,
+        &lane.namespace,
+        batch,
+    )
+    .await?;
+    // Nothing above the common point: this copy holds no extra tail (a
+    // `refused` copy rebuilt in place, say), and `lost` has nothing to re-run.
+    if applied <= common {
+        return Ok(());
+    }
     // No body is selected, and only the divergent tail above `common` is paged
     // in `REPL_CATCHUP_BATCH` windows (review H3, H12). Any unreadable page
     // fails the snapshot before `lost` is called.
-    let batch = i64::from(lane.cluster.config().catchup_batch.max(1));
     let mut rows: Vec<(i64, String)> = Vec::new();
     let mut from = common + 1;
     while from <= applied {
