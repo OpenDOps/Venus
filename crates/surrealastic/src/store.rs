@@ -10,6 +10,27 @@ use sqlx::PgPool;
 #[cfg(feature = "fault")]
 static COPY_STATE_WRITES: AtomicU64 = AtomicU64::new(0);
 
+/// Test hook: `set_copy_state` calls still to fail (review L9).
+#[cfg(feature = "fault")]
+static COPY_STATE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: the next `count` writes of a copy's state fail as a Postgres
+/// error would, before the transaction opens.
+#[cfg(feature = "fault")]
+pub fn fail_copy_states(count: u64) {
+    COPY_STATE_FAILURES.store(count, Ordering::Relaxed);
+}
+
+/// Test hook point: `true` when this `set_copy_state` should fail.
+#[cfg(feature = "fault")]
+fn take_copy_state_failure() -> bool {
+    COPY_STATE_FAILURES
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok()
+}
+
 use crate::place::Health;
 
 const DDL: &str = r#"
@@ -1106,7 +1127,12 @@ pub async fn set_copy_state(
     fence: i64,
 ) -> anyhow::Result<bool> {
     #[cfg(feature = "fault")]
-    COPY_STATE_WRITES.fetch_add(1, Ordering::Relaxed);
+    {
+        COPY_STATE_WRITES.fetch_add(1, Ordering::Relaxed);
+        if take_copy_state_failure() {
+            anyhow::bail!("injected copy state failure");
+        }
+    }
     let mut tx = pool.begin().await.context("set copy state begin")?;
     if !lock_lease(&mut tx, lease, holder, fence).await? {
         tx.rollback().await.ok();

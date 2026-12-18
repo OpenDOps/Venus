@@ -3439,6 +3439,116 @@ async fn an_unseen_copy_stops_blocking_after_down() {
     drop_set(&cluster, &database).await;
 }
 
+/// scale-audit L9: "silent for `down`" counts from the copy's last sighting,
+/// not from the claim. :28732 is unseen at the claim, answers once (behind
+/// the head, so the admit fails after the sighting and the copy stays
+/// unseen), and is silent again: the claim is already older than `down`, but
+/// the copy is left out only `down` after that answer.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_unseen_copy_is_silent_for_down_since_it_was_last_seen() {
+    let _guard = lock();
+    let cluster = cluster_with(quick_down()).await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let first = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&first, &set_id, 1, 3).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await < 3 {
+        assert!(Instant::now() < deadline, ":28732 never reached 3");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first.stop_renew();
+    drop(first);
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    // Behind the head with nothing on disk: its admit needs a catch-up.
+    remove_database(&cluster, B.0, B.1, NS, &database)
+        .await
+        .unwrap();
+    cluster.hold_state(B.0, B.1, true).await.unwrap();
+    let next = cluster.claim(&set_id, "w2").await.unwrap().unwrap();
+    let early = next
+        .write(&set_id, doc(4), "t")
+        .await
+        .expect_err("the next lsn did not wait for the silent copy");
+    assert!(format!("{early:#}").contains("unseen"), "{early:#}");
+    // The claim is older than `down`. :28732 answers: it was seen. A copy
+    // still in `unseen` cannot start a catch-up (`Mover::start` refuses it),
+    // so the admit fails after the sighting and the copy stays unseen. Had
+    // it stayed silent it would be left out now, and the write would go
+    // through.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    cluster.hold_state(B.0, B.1, false).await.unwrap();
+    let seen = next
+        .write(&set_id, doc(4), "t")
+        .await
+        .expect_err("L9: an unseen copy behind the head is not admitted at once");
+    assert!(format!("{seen:#}").contains("unseen"), "{seen:#}");
+    // Silent again at once. Less than `down` since it answered, it still
+    // blocks, however old the claim is.
+    cluster.hold_state(B.0, B.1, true).await.unwrap();
+    let again = next
+        .write(&set_id, doc(4), "t")
+        .await
+        .expect_err("L9: a copy silent for less than `down` since it was seen still blocks");
+    assert!(format!("{again:#}").contains("unseen"), "{again:#}");
+    assert_ne!(
+        state(&cluster, &set_id, B.0).await,
+        "lagging",
+        "L9: left out before `down` since its last sighting"
+    );
+    // `down` after that answer it is left out, as an unseen copy always was.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(timeout_write(&next, &set_id, 4).await.unwrap(), 4);
+    assert_eq!(state(&cluster, &set_id, B.0).await, "lagging");
+    cluster.hold_state(B.0, B.1, false).await.unwrap();
+    next.catch_up(&set_id).await.expect("catch up :28732");
+    until_in_sync(&cluster, &set_id, &database, 4).await;
+    drop(next);
+    drop_set(&cluster, &database).await;
+}
+
+/// scale-audit L9: lsn 8 makes :28732 `lagging` (8 entries behind, its sends
+/// held), and its state row is written in Postgres after the entry was
+/// issued. That write fails: the entry may still commit, so the write returns
+/// its lsn. An error there re-ran the job at a new lsn while a copy could
+/// still hold the first body.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_failed_lagging_state_write_does_not_fail_the_write() {
+    let _guard = lock();
+    let mut config = config();
+    config.lag_entries = 8;
+    let cluster = cluster_with(config).await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    cluster.set_fault(&set_id, B.0, Some(Fault::HoldSend));
+    write_n(&writer, &set_id, 1, 7).await;
+    cluster.fail_copy_states(1);
+    let lsn = timeout_write(&writer, &set_id, 8)
+        .await
+        .expect("L9: a failed state write must not fail the write");
+    assert_eq!(lsn, 8, "L9: the write returns its lsn");
+    // The hook was spent on that copy's row: the row is as it was.
+    assert_eq!(
+        state(&cluster, &set_id, B.0).await,
+        "in_sync",
+        "L9: the lagging row was written, so the hook missed it"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, A, &database).await < 8 {
+        assert!(Instant::now() < deadline, ":28731 never reached 8");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cluster.set_fault(&set_id, B.0, None);
+    drop(writer);
+    drop_set(&cluster, &database).await;
+}
+
 /// step 11 review, issue 4: the position sweep stores :28732 at 3. Its volume
 /// is then wiped, and it is silent when the next writer claims, so the claim
 /// takes its position from `repl_copy.applied_lsn` (3), not from the copy

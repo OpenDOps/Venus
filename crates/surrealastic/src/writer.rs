@@ -533,9 +533,9 @@ struct SetRt {
     /// answers or leaves the set: the next entry would reuse a tip still on
     /// that disk (recover-5 H5).
     unseen: HashSet<String>,
-    /// When the copies in `unseen` were last all read and missed (the claim,
-    /// or the last admit that dropped none). A copy that has not answered for
-    /// `config.down` since stops blocking (review M3, D8).
+    /// When the copies in `unseen` last went unread: the claim, or the last
+    /// admit one of them answered (review L9). A copy that has not answered
+    /// for `config.down` since stops blocking (review M3, D8).
     unseen_since: Instant,
     /// Owner plus layout DDL. Applied when catch-up replays a wiped copy from 1.
     schema: Vec<String>,
@@ -2018,6 +2018,7 @@ impl Writer {
         let members = store::load_copies(self.cluster.pool(), set_id).await?;
         let mut blocked = Vec::new();
         let mut answered = Vec::new();
+        let mut seen = false;
         for node in &unseen {
             let Some(member) = members.iter().find(|copy| copy.node_id == *node) else {
                 continue;
@@ -2059,6 +2060,16 @@ impl Writer {
                 pg_state: member.state.clone(),
                 row: true,
             });
+            seen = true;
+        }
+        if seen {
+            // An unseen copy answered. Should it fall silent again before it
+            // leaves `unseen`, its silence counts from this sighting, not from
+            // the claim (review L9).
+            let mut sets = self.sets.lock().await;
+            if let Some(set) = sets.get_mut(set_id) {
+                set.unseen_since = Instant::now();
+            }
         }
         if !blocked.is_empty() {
             // Silent for `down`, while another copy of the set is a target:
@@ -3942,22 +3953,17 @@ impl Writer {
             }
             break (entry, waits, lags, ack, unsettle, closed);
         };
+        // The entry is issued: a lagging copy's state row that Postgres
+        // refuses is logged, not returned. An error here dropped `unsettle`
+        // and re-ran the job at a new lsn while a copy could still commit the
+        // first body (review L9, C1). As the resend branch below.
         for node in &lags {
-            store::set_copy_state(
-                self.cluster.pool(),
-                set_id,
-                node,
-                "lagging",
-                &self.lease,
-                &self.holder,
-                self.fence,
-            )
-            .await?;
-            self.lagged_at
-                .lock()
-                .await
-                .entry(node.clone())
-                .or_insert(entry.lsn);
+            if let Err(mark_err) = self.mark_lagging(set_id, node, entry.lsn).await {
+                eprintln!(
+                    "surrealastic: mark_lagging {set_id} {node} lsn {}: {mark_err:#}",
+                    entry.lsn
+                );
+            }
         }
 
         let mut pending = waits.len();
@@ -7424,9 +7430,13 @@ impl LaneCopy {
         }
         while applied < to {
             // Subscribe before the source read so an apply on the source
-            // during that read cannot be missed.
+            // during that read cannot be missed. Enabled at once: the source
+            // wakes waiters with `notify_waiters`, which keeps no permit, so
+            // one before the first poll would be lost and the wait would run
+            // to `SOURCE_WAIT` (review L9).
             let wait = self.applied.notified();
             tokio::pin!(wait);
+            wait.as_mut().enable();
             if job.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
             }
