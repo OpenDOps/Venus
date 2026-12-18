@@ -6559,3 +6559,251 @@ async fn catch_up_pages_large_entries_by_bytes() {
     drop(writer);
     drop_set(&cluster, &database).await;
 }
+
+// ---------------------------------------------------------------------------
+// scale-audit M24: the common point of a live `divergent` reply is taken
+// against the copy the rebuild exports from, never one that is behind or
+// down, and a commit set's extra tail always reaches `lost`.
+// ---------------------------------------------------------------------------
+
+/// `ack` 2, three copies: :28731, :28732 and the graph node. A commit set,
+/// so a rebuild reports its extra tail to `lost`. The graph container is
+/// started here (as `the_fill_reads_the_reference` does).
+async fn three_copy_commit_set(cluster: &Cluster) -> (String, String) {
+    graph_up();
+    wait_port(28730);
+    let db_id = format!("d{}", uuid_ish());
+    let set_id = format!("{db_id}:commit");
+    let database = format!("recover_{}", uuid_ish());
+    cluster
+        .upsert_layout(&LayoutRow {
+            db_id: db_id.clone(),
+            commit_set: set_id.clone(),
+            epoch: 1,
+            shard_count: 1,
+            shard_count_next: None,
+            replica_count: 2,
+            shard_ack: 1,
+        })
+        .await
+        .unwrap();
+    for ((node, url), zone) in [A, B, G].into_iter().zip(["z1", "z2", "z0"]) {
+        cluster
+            .upsert_node(node, "search", url, zone, 1, "up")
+            .await
+            .unwrap();
+    }
+    cluster
+        .upsert_set(&SetRow {
+            set_id: set_id.clone(),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: database.clone(),
+            copies: 3,
+            ack: 2,
+            lease: format!("writer:{set_id}"),
+        })
+        .await
+        .unwrap();
+    for (node, _) in [A, B, G] {
+        cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
+    }
+    cluster.ensure(&set_id).await.unwrap();
+    (set_id, database)
+}
+
+struct Divergent {
+    set_id: String,
+    database: String,
+    writer: Arc<Writer>,
+    hooks: Arc<Rec>,
+    /// The write of 6. The graph copy answers it `divergent` once its hold
+    /// is released.
+    write: tokio::task::JoinHandle<anyhow::Result<i64>>,
+    /// :28732, stopped while the set is in use (`None` when it keeps answering).
+    stopped: Option<Stopped>,
+}
+
+/// scale-audit M24. Both copies the claim reads are `in_sync` at 5. The graph
+/// copy, paused at the claim, holds an extra entry 6 under another fence.
+/// After the claim :28732 is put back to 2 (the writer's memory follows) and
+/// marked `down`, as the monitor does for a node that just stopped answering;
+/// `stop_b` also stops its container. :28731 loses the reply to the write of
+/// 6, so it is `lagging` in memory; the graph copy's reply is held until
+/// then. Released by the caller, it answers `divergent`: the rebuild that
+/// follows must take its common point from the copy it exports from (:28731,
+/// at 5), not from the copy that is behind and `down`.
+async fn live_divergent_over_a_down_copy(cluster: &Cluster, stop_b: bool) -> Divergent {
+    let (set_id, database) = three_copy_commit_set(cluster).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 5).await;
+    let fence2 = log_fence_of(cluster, B, &database, 2).await;
+    writer.stop_renew();
+    cluster
+        .expire_lease(&format!("writer:{set_id}"))
+        .await
+        .unwrap();
+    drop(writer);
+    raw(
+        cluster,
+        G.0,
+        G.1,
+        NS,
+        &database,
+        "UPSERT _repl_log:6 CONTENT { fence: 0, tag: 'only-g', body: { statements: [] }, at: time::now() };
+         UPDATE _repl:state SET applied_lsn = 6, applied_fence = 0;",
+    )
+    .await
+    .unwrap();
+    let hooks = recording();
+    let next = {
+        let _paused = Paused::service("surreal-graph");
+        cluster
+            .claim_with(&set_id, "w2", Some(Arc::clone(&hooks) as Arc<dyn Owner>))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    raw(
+        cluster,
+        B.0,
+        B.1,
+        NS,
+        &database,
+        &format!(
+            "DELETE _repl_log:3..=5;
+             UPDATE _repl:state SET applied_lsn = 2, applied_fence = {fence2};"
+        ),
+    )
+    .await
+    .unwrap();
+    next.stale_applied(&set_id, B.0, 2).await;
+    next.force_down(&[B.0]);
+    cluster.set_fault(&set_id, A.0, Some(Fault::DropReplyOnce));
+    cluster.set_fault(&set_id, G.0, Some(Fault::HoldSend));
+    let stopped = if stop_b {
+        Some(Stopped::search_1())
+    } else {
+        None
+    };
+    let writer = Arc::new(next);
+    let write = tokio::spawn({
+        let writer = Arc::clone(&writer);
+        let set_id = set_id.clone();
+        async move { writer.write(&set_id, doc(6), "t").await }
+    });
+    // :28731 lost its reply (it is `lagging` in memory) and the graph copy's
+    // send waits in the hold.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state(cluster, &set_id, A.0).await != "lagging" || cluster.hold_sends(&set_id, G.0) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the write did not reach :28731 and the graph copy"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Divergent {
+        set_id,
+        database,
+        writer,
+        hooks,
+        write,
+        stopped,
+    }
+}
+
+/// The write of 6 returns once the rebuilt graph copy holds it, and that
+/// copy is `in_sync`. :28732 is started again and the set is removed.
+async fn divergent_ends(cluster: &Cluster, d: Divergent) {
+    let Divergent {
+        set_id,
+        database,
+        writer,
+        write,
+        stopped,
+        ..
+    } = d;
+    let reached = tokio::time::timeout(Duration::from_secs(60), write)
+        .await
+        .expect("the write of 6 did not return")
+        .expect("the write task panicked");
+    assert_eq!(reached.expect("the write of 6 failed"), 6);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state(cluster, &set_id, G.0).await != "in_sync" {
+        assert!(
+            Instant::now() < deadline,
+            "the graph copy did not come back in sync"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(writer);
+    drop(stopped);
+    for (node, url) in [A, B, G] {
+        let _ = remove_database(cluster, node, url, NS, &database).await;
+    }
+    drop_set(cluster, &database).await;
+    remove_built(cluster, &database, G).await;
+}
+
+/// scale-audit M24 (behind copy). The copy the claim read at 5 is `down` in
+/// the writer and behind (2), and it is the only other `in_sync` copy in
+/// memory when the graph copy answers `divergent`. The rebuild's common
+/// point is the most advanced copy's position (5): `lost` receives entry 6's
+/// tag alone, not the tags of 3..=5, which the set already acked.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_behind_copy_does_not_lower_the_common_point() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let d = live_divergent_over_a_down_copy(&cluster, false).await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    cluster.set_fault(&d.set_id, G.0, None);
+    wait_stage(&cluster, SnapshotStage::Export).await;
+    assert_eq!(
+        d.hooks.lost.load(Ordering::Relaxed),
+        1,
+        "lost was not called once"
+    );
+    assert_eq!(
+        d.hooks.tags.lock().unwrap().clone(),
+        vec![vec!["only-g".to_string()]],
+        "lost received tags the set had already acked"
+    );
+    assert!(
+        log_tag(&cluster, G, &d.database, 6)
+            .await
+            .contains("only-g"),
+        "the extra entry was removed before lost"
+    );
+    cluster.hold_snapshot_at(None);
+    divergent_ends(&cluster, d).await;
+}
+
+/// scale-audit M24 (down copy). The same, with the behind copy's node
+/// stopped, so a common point read against it fails. The rebuild, whose
+/// source is the copy at 5, still reaches `lost` before the divergent
+/// database goes: it never completes silently without it.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_down_copy_does_not_skip_lost() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let d = live_divergent_over_a_down_copy(&cluster, true).await;
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    cluster.set_fault(&d.set_id, G.0, None);
+    wait_stage(&cluster, SnapshotStage::Export).await;
+    assert_eq!(
+        d.hooks.lost.load(Ordering::Relaxed),
+        1,
+        "the rebuild skipped the extra tail: lost was not called"
+    );
+    assert_eq!(
+        d.hooks.tags.lock().unwrap().clone(),
+        vec![vec!["only-g".to_string()]],
+        "lost received tags the set had already acked"
+    );
+    cluster.hold_snapshot_at(None);
+    divergent_ends(&cluster, d).await;
+}
