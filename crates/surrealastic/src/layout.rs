@@ -2864,23 +2864,31 @@ impl Inner {
                     .await
                     .context("refill schema")?;
             }
-            // One key page of `_layout_item` at a time: filtered to this shard,
-            // packed, and written before the next page is read, so a refill
-            // never holds the item table (review L5). The cursor is set to
-            // `L0` once every page has landed, then the tail after `L0`.
+            // One key page of `_layout_item` at a time, in two reads: the ids
+            // of the page, then the bodies of the keys this shard holds among
+            // them, by key. The bodies are packed and written before the next
+            // page is read, so a refill never holds the item table (review
+            // L5), and it does not pull the other shards' bodies over the
+            // socket (review L14). The cursor is set to `L0` once every page
+            // has landed, then the tail after `L0`.
             let docs = self.cluster.config().entry_docs;
             let bytes = self.cluster.config().entry_bytes;
             let mut pages = ItemPages::open(&self.cluster, &fill.source).await?;
-            while let Some(page) = pages.next().await? {
+            while let Some(keys) = pages.next().await? {
+                let mut held = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if fill.holds(key)? {
+                        held.push(key);
+                    }
+                }
+                if held.is_empty() {
+                    continue;
+                }
+                let page = pages.bodies(&held).await?;
                 // The commit each item was written at: what a park records.
                 let commits: HashMap<i64, i64> =
                     page.iter().map(|row| (row.key, row.commit)).collect();
-                let mut items = Vec::new();
-                for row in page {
-                    if fill.holds(row.key)? {
-                        items.push(row.into_item());
-                    }
-                }
+                let items: Vec<Item> = page.into_iter().map(StoredItem::into_item).collect();
                 #[cfg(feature = "fault")]
                 self.cluster.note_refill_page(items.len());
                 for pack in pack_items(&items, docs, bytes) {
@@ -4261,9 +4269,12 @@ fn item_from(row: &Value) -> anyhow::Result<Item> {
     })
 }
 
-/// `_layout_item` of a commit set, one key page (`REPL_CATCHUP_BATCH` rows)
-/// at a time, from an in-sync copy. A refill writes each page before it reads
-/// the next, so the item table is never held whole (review L5).
+/// `_layout_item` of a commit set, one key page (`REPL_CATCHUP_BATCH` ids) at
+/// a time, from an in-sync copy, read in two phases: the ids of the page,
+/// then the bodies of the keys the caller keeps among them, by key. A refill
+/// writes each page before it reads the next, so the item table is never held
+/// whole (review L5), and one shard's refill does not read the other shards'
+/// bodies (review L14).
 struct ItemPages {
     conn: Arc<crate::link::Conn>,
     namespace: String,
@@ -4272,6 +4283,9 @@ struct ItemPages {
     /// The key the next page starts at. `None` before the first page.
     from: Option<i64>,
     done: bool,
+    /// Test hook: the rows each read returned a body for.
+    #[cfg(feature = "fault")]
+    cluster: Cluster,
 }
 
 impl ItemPages {
@@ -4284,13 +4298,15 @@ impl ItemPages {
             batch: cluster.config().catchup_batch.max(1),
             from: None,
             done: false,
+            #[cfg(feature = "fault")]
+            cluster: cluster.clone(),
         })
     }
 
-    /// The next page, `None` after the last one. Pages by key: each page
-    /// starts after the last key read, so a row is read once even while
-    /// commits are being written. The id is the key.
-    async fn next(&mut self) -> anyhow::Result<Option<Vec<StoredItem>>> {
+    /// The next page, `None` after the last one: the keys of `batch` rows,
+    /// ids only. Pages by key: each page starts after the last key read, so a
+    /// row is read once even while commits are being written. The id is the key.
+    async fn next(&mut self) -> anyhow::Result<Option<Vec<i64>>> {
         if self.done {
             return Ok(None);
         }
@@ -4299,9 +4315,7 @@ impl ItemPages {
             Some(key) => format!("_layout_item:{key}.."),
         };
         let batch = self.batch;
-        let sql = format!(
-            "SELECT item, tag, rids, body, commit, <string> id AS id FROM {range} LIMIT {batch};"
-        );
+        let sql = format!("SELECT <string> id AS id FROM {range} LIMIT {batch};");
         let value =
             crate::link::query_logged(&self.conn, &self.namespace, &self.database, &sql).await?;
         let rows = match value {
@@ -4316,6 +4330,42 @@ impl ItemPages {
         let count = rows.len();
         let mut page = Vec::with_capacity(rows.len());
         for row in rows {
+            page.push(
+                json_i64(&row, "key")
+                    .or_else(|| record_key(row.get("id")))
+                    .context("item key")?,
+            );
+        }
+        if (count as u32) < batch {
+            self.done = true;
+        }
+        // Ids are integers: the next page starts at the key after the last one.
+        match page.last().copied().context("item page")?.checked_add(1) {
+            Some(next) => self.from = Some(next),
+            None => self.done = true,
+        }
+        Ok(Some(page))
+    }
+
+    /// The rows of `keys` with their bodies, read by key. A key deleted since
+    /// its page was read has no row here and is not returned.
+    async fn bodies(&self, keys: &[i64]) -> anyhow::Result<Vec<StoredItem>> {
+        let targets = keys
+            .iter()
+            .map(|key| format!("_layout_item:{key}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql =
+            format!("SELECT item, tag, rids, body, commit, <string> id AS id FROM {targets};");
+        let value =
+            crate::link::query_logged(&self.conn, &self.namespace, &self.database, &sql).await?;
+        let rows = match value {
+            Value::Array(rows) => rows,
+            Value::Null => Vec::new(),
+            other => vec![other],
+        };
+        let mut page = Vec::with_capacity(rows.len());
+        for row in rows {
             let key = json_i64(&row, "key")
                 .or_else(|| record_key(row.get("id")))
                 .context("item key")?;
@@ -4323,6 +4373,8 @@ impl ItemPages {
             // row: the shard is not rebuilt without the document (review H3).
             let body = Body::from_logged(row.get("body").unwrap_or(&Value::Null))
                 .with_context(|| format!("logged body of _layout_item:{key} does not parse"))?;
+            #[cfg(feature = "fault")]
+            self.cluster.note_refill_body(key);
             crate::body::reject_reserved_tables(&body.sql())
                 .with_context(|| format!("logged body of _layout_item:{key}"))?;
             let rids: Vec<String> = row
@@ -4352,20 +4404,7 @@ impl ItemPages {
                 commit: json_i64(&row, "commit").unwrap_or(0),
             });
         }
-        if (count as u32) < batch {
-            self.done = true;
-        }
-        // Ids are integers: the next page starts at the key after the last one.
-        match page
-            .last()
-            .map(|item| item.key)
-            .context("item page")?
-            .checked_add(1)
-        {
-            Some(next) => self.from = Some(next),
-            None => self.done = true,
-        }
-        Ok(Some(page))
+        Ok(page)
     }
 }
 

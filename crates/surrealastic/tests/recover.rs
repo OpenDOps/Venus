@@ -5778,6 +5778,79 @@ async fn refill_after_trim() {
     drop_lay(&cluster, &lay).await;
 }
 
+/// Rows of `row` on `(node, url)`'s live copy of `database`.
+async fn row_count(cluster: &Cluster, (node, url): (&str, &str), database: &str) -> i64 {
+    let database = live(cluster, node, database).await;
+    let text = raw(
+        cluster,
+        node,
+        url,
+        NS,
+        &database,
+        "SELECT VALUE count() FROM row GROUP ALL;",
+    )
+    .await
+    .unwrap_or_default();
+    text.trim()
+        .trim_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(0)
+}
+
+/// scale-audit L14: a refill reads `_layout_item` in two phases, the ids first
+/// and then the bodies of the keys the shard holds, so the refill of one shard
+/// does not pull every item's body over the socket. 20k item rows with 2 KB
+/// bodies on the commit set, half of them shard 0's: the refill of shard 1
+/// returns no `body` for an even key, and one for every odd key.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_refill_reads_only_the_shards_item_bodies() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (layout, lay) = open_layout(&cluster, 2, "w", None).await;
+    let text = "x".repeat(2048);
+    for from in (0..20_000).step_by(250) {
+        let mut sql = String::new();
+        for key in from..from + 250 {
+            sql.push_str(&format!(
+                "UPSERT _layout_item:{key} CONTENT {{ item: 'item{key}', tag: 'job', rids: ['row:{key}'], body: {{ statements: ['UPSERT row:{key} CONTENT $p0;'], params: {{ p0: {{ text: '{text}' }} }} }}, commit: 1 }};\n"
+            ));
+        }
+        raw(&cluster, G.0, G.1, NS, &lay.commit_db, &sql)
+            .await
+            .expect("seed the item table");
+    }
+    let database = lay.shards[1].1.clone();
+    layout.refill(1).await.expect("refill shard 1");
+    for node in [A, B] {
+        let count = row_count(&cluster, node, &database).await;
+        assert_eq!(count, 10_000, "{}: shard 1 does not hold its items", node.0);
+    }
+    assert_eq!(
+        row_count(&cluster, A, &lay.shards[0].1).await,
+        0,
+        "shard 0 was written"
+    );
+    let keys = cluster.refill_body_keys();
+    let even = || keys.iter().copied().filter(|key| key % 2 == 0);
+    assert!(
+        even().next().is_none(),
+        "the refill of shard 1 read the body of {} even keys, e.g. {:?}",
+        even().count(),
+        even().take(8).collect::<Vec<_>>()
+    );
+    let odd: std::collections::BTreeSet<i64> =
+        keys.iter().copied().filter(|key| key % 2 == 1).collect();
+    assert_eq!(
+        odd.len(),
+        10_000,
+        "the refill did not read every odd key's body"
+    );
+    drop(layout);
+    drop_lay(&cluster, &lay).await;
+}
+
 /// Stop :28732, trim, and claim again once it is back. The floor row is still
 /// on :28731, so :28732 is caught up. Nothing is refilled.
 #[tokio::test]
