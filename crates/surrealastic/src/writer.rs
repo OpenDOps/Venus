@@ -587,6 +587,10 @@ struct CatchUp {
     /// Snapshot from the reference first. A plain copy with an extra tail is
     /// rebuilt this way; a shard is not (divergence.md step 3).
     rebuild: bool,
+    /// The copy's row is `joining`: placement added it (steps 12 and 13), so
+    /// an empty one is filled from a snapshot as soon as the source is past 0
+    /// (scale-audit D13).
+    joining: bool,
     /// A layout shard. A missing source is replayed from the commit set.
     shard: bool,
     /// This set is a layout commit set. The rebuild reports the extra tail.
@@ -3168,8 +3172,10 @@ impl Writer {
     }
 
     /// Take a set's `copies` and `ack` from `repl_set` as it is now. Placement
-    /// calls this each pass: a graph set raised from 1 copy to 3 must ack on 2
-    /// from the next write, not keep the `ack` it had at claim (step 13).
+    /// calls this each pass: a graph set raised from 1 copy to 3 takes the new
+    /// `copies` at once, and `ack` 2 from the pass that promotes it, once two
+    /// of its copies are `in_sync` (step 13, scale-audit D14), not the `ack`
+    /// it had at claim.
     pub(crate) async fn refresh_policy(&self, row: &SetRow) {
         if let Err(err) = store::validate_set(row) {
             eprintln!("surrealastic: ignoring invalid policy update: {err:#}");
@@ -5827,6 +5833,7 @@ impl Mover {
                     copy.state
                 );
             }
+            let joining = copy.state == "joining";
             // The job reads the log from this copy's next entry, or from
             // just past what is already deleted (then it snapshots).
             let pin_from = (copy.applied + 1).max(set.trimmed + 1);
@@ -5848,6 +5855,7 @@ impl Mover {
                     holder: self.holder.clone(),
                     writer_fence: self.fence,
                     rebuild: false,
+                    joining,
                     shard,
                     commit,
                     survivor: self.is_survivor(set_id, node),
@@ -5971,6 +5979,7 @@ impl Mover {
                     holder: self.holder.clone(),
                     writer_fence: self.fence,
                     rebuild: true,
+                    joining: false,
                     shard,
                     commit,
                     survivor: false,
@@ -7269,8 +7278,10 @@ impl LaneCopy {
     /// Bring this copy to `job.to`: read its position, then `_repl_log` from
     /// the source after it, at most `REPL_CATCHUP_BATCH` entries per range
     /// read, and send each slice before reading the next. A copy at 0 (new or
-    /// wiped) gets the replication tables, then the owner schema, then replays
-    /// from 1.
+    /// wiped) gets the replication tables, then the owner schema, then starts
+    /// from a snapshot of the source when the source is past 0 (`joining`) or
+    /// more than one batch ahead, replaying from `L0 + 1` (scale-audit D13);
+    /// below that it replays from 1.
     async fn catch_up(&self, job: &CatchUp) -> anyhow::Result<i64> {
         // Drop the previous job's ranges for this set. Production does not
         // compile the log; under `fault` only the current job is kept.
@@ -7382,6 +7393,33 @@ impl LaneCopy {
                 .context("rebuild source after snapshot")?;
             if now > to {
                 to = now;
+            }
+        }
+        if !job.rebuild && applied == 0 {
+            // An empty copy starts from a snapshot of the source instead of a
+            // replay of its whole log (scale-audit D13): a `joining` copy
+            // (placement added it) whenever the source is past 0, any other
+            // once the source is more than one batch ahead. Only `L0 + 1..=to`
+            // is replayed after it, while `_repl_log:1` is still retained.
+            // A short backlog replays from 1: no export for one batch of work.
+            // The source's position is read here, not remembered: one that is
+            // still at 0 has nothing to fill this copy with.
+            let (source_at, _) = crate::link::state_of(&source, &self.namespace, &source_db)
+                .await
+                .context("catch-up source state")?;
+            if source_at > 0 && (job.joining || source_at > batch) {
+                let (l0, l0_fence) = self
+                    .snapshot(job, &source, &source_url, &source_db, 1)
+                    .await?;
+                applied = l0;
+                fence = l0_fence;
+                snapshotted = true;
+                let (now, _) = crate::link::state_of(&source, &self.namespace, &source_db)
+                    .await
+                    .context("catch-up source after snapshot")?;
+                if now > to {
+                    to = now;
+                }
             }
         }
         while applied < to {

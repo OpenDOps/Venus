@@ -6285,8 +6285,10 @@ async fn a_refused_again_copy_is_replaced_on_the_next_node_after_the_delay() {
 /// `lagging` copy. The third search node (:28733) joins the pool as the spare.
 /// A home of the two-copy commit set goes `down` (its row; the probe is held)
 /// past `REPL_REALLOCATE_DELAY_MS`: the spare gets a `joining` copy, whose fill
-/// is held. The home's row goes back `up` while its copy is still `lagging`, so
-/// the spare's copy is no longer wanted and `ready` is false. The stray
+/// is held at its snapshot (a `joining` copy starts from a snapshot of the
+/// source, scale-audit D13). The home's row goes back `up` while its copy is
+/// still `lagging`, so the spare's copy is no longer wanted and `ready` is
+/// false. The stray
 /// `joining` row goes anyway: before the change it stayed, and `probe_set` kept
 /// scheduling its catch-up, until the home reached `in_sync`. Then the home
 /// goes `down` the same way and is `removed` while its copy is still
@@ -6431,8 +6433,9 @@ async fn an_aborted_joining_copy_is_removed() {
         .expect("a member that is no home");
     assert_ne!(spare, home);
     // A home `down` past the delay: its copy `lagging`, and a `joining` copy
-    // on the spare whose fill is held.
-    cluster.set_fault(&commit_set, &spare, Some(Fault::HoldSend));
+    // on the spare whose fill is held. A `joining` copy starts from a snapshot
+    // of the source (scale-audit D13): every snapshot is held at `L0`.
+    cluster.hold_snapshots(true);
     layout.hold_probe(true);
     node_row(&pool, &home, "down").await;
     until(&format!("{home} is lagging"), || {
@@ -6457,12 +6460,9 @@ async fn an_aborted_joining_copy_is_removed() {
     .await;
     until("the spare's fill is held", || {
         let cluster = &cluster;
-        let commit_set = commit_set.clone();
-        let spare = spare.clone();
-        async move { cluster.hold_sends(&commit_set, &spare) > 0 }
+        async move { cluster.snapshots_waiting() > 0 }
     })
     .await;
-    let held = cluster.hold_sends(&commit_set, &spare);
     // Back `up`, still `lagging` (the probe is held): the spare's copy is no
     // longer wanted and `ready` is false. The stray goes anyway.
     node_row(&pool, &home, "up").await;
@@ -6488,7 +6488,7 @@ async fn an_aborted_joining_copy_is_removed() {
         "the stray went before the home was in_sync (before ready)"
     );
     // Released: the home catches up from the other home; both sets settle.
-    cluster.set_fault(&commit_set, &spare, None);
+    cluster.hold_snapshots(false);
     layout.hold_probe(false);
     until("the homes are served again", || {
         let pool = &pool;
@@ -6500,7 +6500,7 @@ async fn an_aborted_joining_copy_is_removed() {
     // The home `down` again the same way, then `removed` while its copy is
     // still `lagging`: the spare is a home now and its new fill is held, so
     // `ready` is false. The `lagging` row goes anyway.
-    cluster.set_fault(&commit_set, &spare, Some(Fault::HoldSend));
+    cluster.hold_snapshots(true);
     layout.hold_probe(true);
     node_row(&pool, &home, "down").await;
     until(&format!("{home} is lagging again"), || {
@@ -6525,9 +6525,7 @@ async fn an_aborted_joining_copy_is_removed() {
     .await;
     until("the spare's fill is held again", || {
         let cluster = &cluster;
-        let commit_set = commit_set.clone();
-        let spare = spare.clone();
-        async move { cluster.hold_sends(&commit_set, &spare) > held }
+        async move { cluster.snapshots_waiting() > 0 }
     })
     .await;
     assert!(cluster.remove_node(&home).await.unwrap(), "remove {home}");
@@ -6547,7 +6545,7 @@ async fn an_aborted_joining_copy_is_removed() {
         "the lagging copy went before the spare was in_sync (before ready)"
     );
     // Released: the spare fills from the other home.
-    cluster.set_fault(&commit_set, &spare, None);
+    cluster.hold_snapshots(false);
     layout.hold_probe(false);
     until("the spare is in_sync", || {
         let pool = &pool;
