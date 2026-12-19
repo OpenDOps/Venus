@@ -260,6 +260,9 @@ impl Router {
     }
 
     /// Read one set. `min_commit` checks `_layout:cursor`. `min_lsn` checks `_repl:state`.
+    /// The statement is one `SELECT` that writes nothing (`accept_read`), and
+    /// it travels on a socket signed in as the namespace's reader: refused
+    /// before it is sent here, refused by the engine past that (scale-audit M18).
     pub async fn read_set(
         &self,
         set_id: &str,
@@ -268,6 +271,7 @@ impl Router {
         min_lsn: Option<i64>,
         timeout: Duration,
     ) -> Result<String, String> {
+        crate::layout::accept_read(query).map_err(|err| format!("{err:#}"))?;
         *self
             .inner
             .dials
@@ -508,7 +512,7 @@ impl Router {
             let mut retried = false;
             loop {
                 let conn = cluster
-                    .maint_conn(&node, &url)
+                    .read_conn(&node, &url, &namespace)
                     .await
                     .map_err(|err| QueryErr {
                         kind: fail_kind_error(&err),
@@ -521,7 +525,7 @@ impl Router {
                         let text = format!("{err:#}");
                         if kind == FailKind::Link {
                             map.dialed.lock().await.remove(&node);
-                            cluster.drop_maint_pool(&node).await;
+                            cluster.drop_read_pools(&node).await;
                             if !retried {
                                 retried = true;
                                 continue;
@@ -602,10 +606,11 @@ impl Router {
 
     async fn drop_node(&self, node: &str) {
         // Eject for routing only (H10, D4): never disconnect the live write
-        // socket that writer lanes use. Drop stale maintenance sockets for
-        // this node so a node restart does not leave dead sockets in the pool.
+        // socket that writer lanes use, nor the maintenance sockets a catch-up
+        // or a refill holds. Drop this node's read-only sockets so a node
+        // restart does not leave dead sockets in the pool the router reads on.
         self.inner.dialed.lock().await.remove(node);
-        self.inner.cluster.drop_maint_pool(node).await;
+        self.inner.cluster.drop_read_pools(node).await;
     }
 
     async fn stop_read(
@@ -956,6 +961,11 @@ impl QueryErr {
 }
 
 fn fail_kind_error(err: &anyhow::Error) -> FailKind {
+    // The node answered the sign-in with a refusal: it is up, and neither an
+    // ejection nor another copy helps. The caller gets the reason (scale-audit M18).
+    if crate::link::signin_refused(err) {
+        return FailKind::Statement;
+    }
     if let Some(send) = err
         .chain()
         .find_map(|cause| cause.downcast_ref::<crate::link::SendError>())

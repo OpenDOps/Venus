@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use surrealdb::engine::remote::ws::{Client, Ws, Wss};
-use surrealdb::opt::auth::Root;
+use surrealdb::opt::auth::{Namespace, Root};
 use surrealdb::opt::Config as SdConfig;
 use surrealdb::opt::WebsocketConfig;
 use surrealdb::Surreal;
@@ -23,6 +23,12 @@ pub struct Conn {
     db: Surreal<Client>,
     gate: Mutex<()>,
     url: String,
+    /// The namespace a read-only socket signed in to. `None`: the root
+    /// sign-in, the live write socket and the maintenance pool (scale-audit M18).
+    namespace: Option<String>,
+    /// The read-only user `ensure` gives every namespace of this socket, and
+    /// its password: the `SURREAL_READER_*` pair the socket was dialed with.
+    reader: (String, String),
     /// Next `_repl:state` read throws once, so a claim cannot treat a failed
     /// statement as an empty copy (recover-5 H1).
     #[cfg(feature = "fault")]
@@ -211,7 +217,43 @@ fn socket_config() -> anyhow::Result<SdConfig> {
         .map_err(|err| transport_context(err, "websocket config"))
 }
 
-pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>> {
+/// Who a socket signs in as (scale-audit M18). The live write socket, the
+/// maintenance pool and the snapshot connections are `Root`: they write. The
+/// router's and the monitor's sockets are `Reader`: the namespace's `Viewer`
+/// user that [`ensure`] defines on every copy, so the engine itself refuses a
+/// write over them.
+#[derive(Clone, Copy)]
+pub(crate) enum Signin<'a> {
+    Root,
+    Reader { namespace: &'a str },
+}
+
+/// A sign-in the node refused: an unknown user or a wrong password. The node
+/// answered, so it is neither a transport nor a resource error: the router
+/// returns it as the read's error and keeps the node eligible, and the monitor
+/// counts the node as alive.
+#[derive(Debug)]
+pub(crate) struct SigninRefused {
+    text: String,
+}
+
+impl std::fmt::Display for SigninRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "signin refused: {}", self.text)
+    }
+}
+
+impl std::error::Error for SigninRefused {}
+
+pub(crate) fn signin_refused(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<SigninRefused>())
+}
+
+pub(crate) async fn dial_as(
+    url: &str,
+    config: &Config,
+    who: Signin<'_>,
+) -> anyhow::Result<Surreal<Client>> {
     let sd = socket_config()?;
     let db = if let Some(rest) = url.strip_prefix("wss://") {
         let addr = rest.trim_end_matches('/');
@@ -240,12 +282,32 @@ pub async fn dial(url: &str, config: &Config) -> anyhow::Result<Surreal<Client>>
             .await
             .map_err(|err| transport_context(err, &format!("ws {addr}")))?
     };
-    db.signin(Root {
-        username: &config.surreal_user,
-        password: &config.surreal_pass,
-    })
-    .await
-    .map_err(|err| transport_context(err, "signin"))?;
+    let signed_in = match who {
+        Signin::Root => {
+            db.signin(Root {
+                username: &config.surreal_user,
+                password: &config.surreal_pass,
+            })
+            .await
+        }
+        Signin::Reader { namespace } => {
+            db.signin(Namespace {
+                namespace,
+                username: &config.surreal_reader_user,
+                password: &config.surreal_reader_pass,
+            })
+            .await
+        }
+    };
+    if let Err(err) = signed_in {
+        // A node starting or stopping refuses nothing: its sign-in fails the
+        // way any other query on it does, and the next dial tries again.
+        let text = format!("{err:#}");
+        if transient_message(&text) {
+            return Err(transport_context(err, "signin"));
+        }
+        return Err(anyhow::Error::new(SigninRefused { text }));
+    }
     Ok(db)
 }
 
@@ -307,11 +369,29 @@ pub(crate) async fn dial_conn(
     config: &Config,
     dials: &std::sync::atomic::AtomicU64,
 ) -> anyhow::Result<Arc<Conn>> {
+    dial_conn_as(url, config, Signin::Root, dials).await
+}
+
+pub(crate) async fn dial_conn_as(
+    url: &str,
+    config: &Config,
+    who: Signin<'_>,
+    dials: &std::sync::atomic::AtomicU64,
+) -> anyhow::Result<Arc<Conn>> {
     dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let namespace = match who {
+        Signin::Root => None,
+        Signin::Reader { namespace } => Some(namespace.to_string()),
+    };
     Ok(Arc::new(Conn {
-        db: dial(url, config).await?,
+        db: dial_as(url, config, who).await?,
         gate: Mutex::new(()),
         url: url.to_string(),
+        namespace,
+        reader: (
+            config.surreal_reader_user.clone(),
+            config.surreal_reader_pass.clone(),
+        ),
         #[cfg(feature = "fault")]
         fail_state: AtomicBool::new(false),
         #[cfg(feature = "fault")]
@@ -349,6 +429,32 @@ pub async fn cached(
     Ok(conn)
 }
 
+/// [`cached`] for the node's read-only socket of `namespace` (scale-audit M18):
+/// the monitor's probe socket. A socket cached for another namespace, or for
+/// another URL, is replaced.
+pub(crate) async fn cached_reader(
+    map: &Mutex<HashMap<String, Arc<Conn>>>,
+    node_id: &str,
+    namespace: &str,
+    url: &str,
+    config: &Config,
+    dials: &std::sync::atomic::AtomicU64,
+) -> anyhow::Result<Arc<Conn>> {
+    {
+        let guard = map.lock().await;
+        if let Some(conn) = guard.get(node_id) {
+            if conn.url == url && conn.namespace.as_deref() == Some(namespace) {
+                return Ok(Arc::clone(conn));
+            }
+        }
+    }
+    let conn = dial_conn_as(url, config, Signin::Reader { namespace }, dials).await?;
+    map.lock()
+        .await
+        .insert(node_id.to_string(), Arc::clone(&conn));
+    Ok(conn)
+}
+
 fn quoted(name: &str) -> anyhow::Result<String> {
     crate::guard::quote_ident(name)
 }
@@ -378,13 +484,49 @@ pub fn db_reads(database: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// `value` as a SurrealQL string literal. A single-quoted string escapes a
+/// backslash and a quote with a backslash; doubling a quote is a parse error
+/// in 2.x, so a password carrying `\` must not be quoted that way (M2's rule
+/// for operator strings, applied to the reader's).
+fn string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            _ => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The read-only user of this namespace (scale-audit M18): the router's and
+/// the monitor's sign-in, with the `SURREAL_READER_*` pair of the process
+/// that first ensures the namespace on a node. `IF NOT EXISTS`, like the rest
+/// of `ensure`: it writes once, and two ensures that overlap on one node
+/// never conflict on it (a definition that rewrites the user failed a claim
+/// that way). A changed pair needs the user removed on each node first.
+/// `Viewer` reads every table; a write on its sockets is refused by the
+/// engine (`DEFINE`, `REMOVE` with an error, data writes by changing nothing).
+fn reader_definition(user: &str, pass: &str) -> anyhow::Result<String> {
+    let user = quoted(user)?;
+    let pass = string_literal(pass);
+    Ok(format!(
+        "DEFINE USER IF NOT EXISTS {user} ON NAMESPACE PASSWORD {pass} ROLES VIEWER;"
+    ))
+}
+
 pub async fn ensure(conn: &Conn, namespace: &str, database: &str) -> anyhow::Result<()> {
     let ns = quoted(namespace)?;
     let db = quoted(database)?;
+    let reader = reader_definition(&conn.reader.0, &conn.reader.1)?;
     let sql = format!(
         r#"
 DEFINE NAMESPACE IF NOT EXISTS {ns};
 USE NS {ns};
+{reader}
 DEFINE DATABASE IF NOT EXISTS {db};
 USE NS {ns} DB {db};
 DEFINE TABLE IF NOT EXISTS _repl SCHEMAFULL;
@@ -1663,7 +1805,7 @@ mod tests {
     #[tokio::test]
     async fn dial_refuses_https_downgrade() {
         let cfg = crate::config::Config::from_env();
-        let err = super::dial("https://127.0.0.1:1", &cfg)
+        let err = super::dial_as("https://127.0.0.1:1", &cfg, super::Signin::Root)
             .await
             .expect_err("https:// must be refused");
         let msg = format!("{err:#}").to_ascii_lowercase();
@@ -1709,5 +1851,53 @@ mod tests {
         let cap = u64::try_from(super::MAX_MESSAGE_BYTES).unwrap();
         assert!(cap > largest_reply, "cap {cap} must exceed {largest_reply}");
         super::socket_config().expect("the SDK accepts its own buffer defaults");
+    }
+
+    /// scale-audit M18: a SurrealQL string escapes a backslash and a quote
+    /// with a backslash; a doubled quote is a parse error in 2.x.
+    #[test]
+    fn a_password_literal_escapes_backslash_and_quote() {
+        assert_eq!(super::string_literal("plain"), "'plain'");
+        assert_eq!(super::string_literal(""), "''");
+        assert_eq!(super::string_literal("p'ass\\w"), "'p\\'ass\\\\w'");
+    }
+
+    /// scale-audit M18: the reader's name is a quoted identifier (M2's rule)
+    /// and its password an escaped literal, so neither can end the statement.
+    #[test]
+    fn the_reader_definition_quotes_the_name_and_escapes_the_password() {
+        let sql = super::reader_definition("venus_reader", "p'ass\\w").unwrap();
+        assert_eq!(
+            sql,
+            "DEFINE USER IF NOT EXISTS venus_reader ON NAMESPACE PASSWORD 'p\\'ass\\\\w' ROLES VIEWER;"
+        );
+        let sql = super::reader_definition("re'ader", "x").unwrap();
+        assert_eq!(
+            sql,
+            "DEFINE USER IF NOT EXISTS ⟨re'ader⟩ ON NAMESPACE PASSWORD 'x' ROLES VIEWER;"
+        );
+        let sql = super::reader_definition("x'; REMOVE DATABASE v; --", "x").unwrap();
+        assert_eq!(
+            sql,
+            "DEFINE USER IF NOT EXISTS ⟨x'; REMOVE DATABASE v; --⟩ ON NAMESPACE PASSWORD 'x' ROLES VIEWER;"
+        );
+        assert!(super::reader_definition("x⟩ y", "x").is_err());
+        assert!(super::reader_definition("", "x").is_err());
+    }
+
+    #[test]
+    fn a_refused_signin_is_not_a_transport_error() {
+        let err = anyhow::Error::new(super::SigninRefused {
+            text: "There was a problem with authentication".to_string(),
+        })
+        .context("dial");
+        assert!(super::signin_refused(&err));
+        assert_eq!(
+            format!("{err:#}"),
+            "dial: signin refused: There was a problem with authentication"
+        );
+        assert!(!super::signin_refused(&anyhow::anyhow!(
+            "ws 127.0.0.1:1: refused"
+        )));
     }
 }

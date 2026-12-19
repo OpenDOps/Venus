@@ -1117,6 +1117,10 @@ fn scopeguard_stop(name: String) -> RemoveContainer {
     RemoveContainer(name)
 }
 
+/// A statement error whose text carries link words is returned verbatim and
+/// leaves the node eligible. The statement is a `SELECT` whose function fails
+/// with the words in its text: the router sends reads only, so a `THROW`
+/// statement is refused before it is sent (scale-audit M18).
 #[tokio::test]
 async fn thrown_link_words_do_not_eject_node() {
     let _guard = lock();
@@ -1130,13 +1134,13 @@ async fn thrown_link_words_do_not_eject_node() {
     let err = router
         .read_set(
             &set_id,
-            r#"THROW "connection closed";"#,
+            "SELECT type::thing('connection closed') AS x FROM item:1;",
             None,
             None,
             Duration::from_secs(5),
         )
         .await
-        .expect_err("THROW must return an error");
+        .expect_err("the failing SELECT must return an error");
     assert!(
         err.contains("connection closed"),
         "statement error must be returned verbatim, got: {err}"

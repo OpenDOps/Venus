@@ -70,6 +70,14 @@ pub struct Config {
     pub backup_at: String,
     pub surreal_user: String,
     pub surreal_pass: String,
+    /// `SURREAL_READER_USER` / `SURREAL_READER_PASS`: the user the router's
+    /// and the monitor's sockets sign in as (scale-audit M18). `link::ensure`
+    /// defines it on every namespace a copy of this process is ensured in,
+    /// with the `Viewer` role, so the engine refuses a write over those
+    /// sockets. Dev and test default `venus_reader` / `venus_reader`; set both
+    /// beside `SURREAL_USER` / `SURREAL_PASS`.
+    pub surreal_reader_user: String,
+    pub surreal_reader_pass: String,
     /// Namespace-scoped user for `POST /import` during snapshot rebuilds
     /// (review H5). Defined `ON NAMESPACE` with `ROLES OWNER` before import.
     pub import_user: String,
@@ -204,6 +212,8 @@ impl Config {
             backup_at: lookup_string(&mut get, "REPL_BACKUP_AT", "03:00"),
             surreal_user: lookup_string(&mut get, "SURREAL_USER", "venus"),
             surreal_pass: lookup_string(&mut get, "SURREAL_PASS", "venus"),
+            surreal_reader_user: lookup_string(&mut get, "SURREAL_READER_USER", "venus_reader"),
+            surreal_reader_pass: lookup_string(&mut get, "SURREAL_READER_PASS", "venus_reader"),
             import_user: lookup_string(&mut get, "REPL_IMPORT_USER", "_repl_import"),
             import_pass: lookup_string(&mut get, "REPL_IMPORT_PASS", ""),
             tls_ca: lookup_string(&mut get, "REPL_TLS_CA", ""),
@@ -230,10 +240,14 @@ impl Config {
 /// Refuse a credential with a control character (review M2). `SURREAL_USER`
 /// is the first half of Basic auth's `user:pass` pair, so it may not hold `:`
 /// either. `REPL_IMPORT_PASS` may be empty (it falls back to `SURREAL_PASS`).
+/// The reader pair reaches SurrealQL as a quoted name and an escaped literal
+/// (scale-audit M18), never a header.
 fn validate_credentials(cfg: &Config) -> anyhow::Result<()> {
     for (name, value) in [
         ("SURREAL_USER", &cfg.surreal_user),
         ("SURREAL_PASS", &cfg.surreal_pass),
+        ("SURREAL_READER_USER", &cfg.surreal_reader_user),
+        ("SURREAL_READER_PASS", &cfg.surreal_reader_pass),
         ("REPL_IMPORT_USER", &cfg.import_user),
         ("REPL_IMPORT_PASS", &cfg.import_pass),
     ] {
@@ -409,6 +423,8 @@ mod tests {
         for name in [
             "SURREAL_USER",
             "SURREAL_PASS",
+            "SURREAL_READER_USER",
+            "SURREAL_READER_PASS",
             "REPL_IMPORT_USER",
             "REPL_IMPORT_PASS",
         ] {
@@ -425,6 +441,25 @@ mod tests {
         let ok = Config::try_from_lookup(|_| None).expect("defaults are valid");
         assert_eq!(ok.surreal_user, "venus");
         assert_eq!(ok.import_pass, "");
+    }
+
+    /// scale-audit M18: the reader pair has dev defaults of the root pair's
+    /// shape, reads its two variables, and falls back on an empty value like
+    /// `SURREAL_USER`.
+    #[test]
+    fn reader_credentials_default_and_override() {
+        let defaults = Config::from_lookup(|_| None);
+        assert_eq!(defaults.surreal_reader_user, "venus_reader");
+        assert_eq!(defaults.surreal_reader_pass, "venus_reader");
+        let custom = Config::from_lookup(|k| match k {
+            "SURREAL_READER_USER" => Some("graph_reader".to_string()),
+            "SURREAL_READER_PASS" => Some("p'ass\\word".to_string()),
+            _ => None,
+        });
+        assert_eq!(custom.surreal_reader_user, "graph_reader");
+        assert_eq!(custom.surreal_reader_pass, "p'ass\\word");
+        let empty = Config::from_lookup(|k| (k == "SURREAL_READER_PASS").then(String::new));
+        assert_eq!(empty.surreal_reader_pass, "venus_reader");
     }
 
     #[test]

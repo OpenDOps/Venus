@@ -35,8 +35,12 @@ struct Inner {
     conns: Mutex<HashMap<String, Arc<Conn>>>,
     /// Per-node maintenance pool (`MAINT_POOL_SIZE` sockets) for catch-up
     /// reads, refill writes, `_layout_commit`/`_layout_item` pages, retention,
-    /// row verify, and router reads. Live entries stay alone on `conns` (H10).
+    /// and row verify. Live entries stay alone on `conns` (H10).
     maint_conns: Mutex<HashMap<String, Arc<MaintPool>>>,
+    /// Per-node-and-namespace pool of read-only sockets (`MAINT_POOL_SIZE`
+    /// each), signed in as the namespace's reader: the router reads here and
+    /// nothing else does (scale-audit M18). Keyed `node \u{1f} namespace`.
+    read_conns: Mutex<HashMap<String, Arc<MaintPool>>>,
     maint_dials: std::sync::atomic::AtomicU64,
     /// Test hook: maintenance queries to these nodes wait this long first.
     #[cfg(feature = "fault")]
@@ -149,6 +153,13 @@ struct MapWatch {
 /// process: 1 live entry at a time on the gated live socket (`conns`), plus up
 /// to `MAINT_POOL_SIZE` concurrent maintenance/read queries on `maint_conns`.
 pub(crate) const MAINT_POOL_SIZE: usize = 4;
+
+/// The key of one read-only pool in `read_conns`: the node, then the
+/// namespace its sockets signed in to. A node id is `[0-9]+`, so the separator
+/// cannot be in either part.
+fn read_pool_key(node_id: &str, namespace: &str) -> String {
+    format!("{node_id}\u{1f}{namespace}")
+}
 
 struct MaintPool {
     url: String,
@@ -384,6 +395,7 @@ impl Cluster {
                 node_loads: std::sync::atomic::AtomicU64::new(0),
                 conns: Mutex::new(HashMap::new()),
                 maint_conns: Mutex::new(HashMap::new()),
+                read_conns: Mutex::new(HashMap::new()),
                 maint_dials: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "fault")]
                 slow_maintenance: std::sync::Mutex::new(HashMap::new()),
@@ -1199,19 +1211,54 @@ impl Cluster {
     /// sockets per node). Prefers an idle socket, dials lazily up to the cap,
     /// and falls back to round-robin when all slots are busy (H10).
     pub(crate) async fn maint_conn(&self, node_id: &str, url: &str) -> anyhow::Result<Arc<Conn>> {
+        self.pooled(
+            &self.inner.maint_conns,
+            node_id,
+            url,
+            crate::link::Signin::Root,
+        )
+        .await
+    }
+
+    /// A socket from the read-only pool of `namespace` on `node_id` (at most
+    /// `MAINT_POOL_SIZE` sockets per namespace), signed in as the namespace's
+    /// reader (scale-audit M18). The router's reads; the same preference for
+    /// an idle socket and the same cap as the maintenance pool.
+    pub(crate) async fn read_conn(
+        &self,
+        node_id: &str,
+        url: &str,
+        namespace: &str,
+    ) -> anyhow::Result<Arc<Conn>> {
+        self.pooled(
+            &self.inner.read_conns,
+            &read_pool_key(node_id, namespace),
+            url,
+            crate::link::Signin::Reader { namespace },
+        )
+        .await
+    }
+
+    async fn pooled(
+        &self,
+        map: &Mutex<HashMap<String, Arc<MaintPool>>>,
+        key: &str,
+        url: &str,
+        who: crate::link::Signin<'_>,
+    ) -> anyhow::Result<Arc<Conn>> {
         let pool = {
-            let mut map = self.inner.maint_conns.lock().await;
-            let replace = map.get(node_id).is_none_or(|p| p.url != url);
+            let mut map = map.lock().await;
+            let replace = map.get(key).is_none_or(|p| p.url != url);
             if replace {
                 let fresh = Arc::new(MaintPool {
                     url: url.to_string(),
                     conns: Mutex::new(Vec::new()),
                     next: std::sync::atomic::AtomicUsize::new(0),
                 });
-                map.insert(node_id.to_string(), Arc::clone(&fresh));
+                map.insert(key.to_string(), Arc::clone(&fresh));
                 fresh
             } else {
-                Arc::clone(map.get(node_id).unwrap())
+                Arc::clone(map.get(key).unwrap())
             }
         };
         {
@@ -1226,7 +1273,8 @@ impl Cluster {
             }
         }
         let fresh =
-            crate::link::dial_conn(url, &self.inner.config, &self.inner.maint_dials).await?;
+            crate::link::dial_conn_as(url, &self.inner.config, who, &self.inner.maint_dials)
+                .await?;
         let mut conns = pool.conns.lock().await;
         if conns.len() < MAINT_POOL_SIZE {
             conns.push(Arc::clone(&fresh));
@@ -1243,6 +1291,18 @@ impl Cluster {
     /// or node restart), without touching the live write socket `conns`.
     pub(crate) async fn drop_maint_pool(&self, node_id: &str) {
         self.inner.maint_conns.lock().await.remove(node_id);
+    }
+
+    /// Remove every read-only socket of `node_id`, all namespaces (a link
+    /// error or a node restart), without touching the live socket or the
+    /// maintenance pool a catch-up holds.
+    pub(crate) async fn drop_read_pools(&self, node_id: &str) {
+        let prefix = read_pool_key(node_id, "");
+        self.inner
+            .read_conns
+            .lock()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
     }
 
     /// Remove one failed or timed-out maintenance socket from `node_id`'s pool.
@@ -1429,6 +1489,7 @@ impl Cluster {
     pub async fn disconnect(&self, node_id: &str) {
         self.inner.conns.lock().await.remove(node_id);
         self.inner.maint_conns.lock().await.remove(node_id);
+        self.drop_read_pools(node_id).await;
     }
 
     pub async fn upsert_node(
