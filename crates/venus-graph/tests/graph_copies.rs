@@ -38,6 +38,10 @@ struct Env {
     bodies: Mutex<std::collections::HashMap<String, Vec<Doc>>>,
 }
 
+/// The tests run one at a time: they stop, pause, and wipe shared containers.
+/// Which one runs first is the scheduler's, so no test waits on the pool's
+/// health (another workspace's `failed` copy is not its business): each waits
+/// on its own set (`wait_health`), and each leaves the nodes `up` in Postgres.
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// One test: the scenarios stop, pause, and wipe shared containers, so they
@@ -62,6 +66,14 @@ async fn graph_copies_live() {
     quorum_read_set(&env).await;
     refused_body_with_lost_replies(&env).await;
     a_silent_survivor_is_quarantined(&env).await;
+    // Every container runs again, but the last scenarios stopped or paused
+    // :28734 and :28735 long enough for `suspect` and `down`. The monitor's
+    // next good probe writes `up`, and it must land before the monitor is shut
+    // down: the next test opens its writer and reads on those rows.
+    wait_for("nodes 4 and 5 up", Duration::from_secs(15), || async {
+        node_state(&env, G4.0).await == "up" && node_state(&env, G5.0).await == "up"
+    })
+    .await;
     monitor.shutdown().await;
 }
 
@@ -72,7 +84,7 @@ async fn graph_copies_live() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn divergent_reply_does_not_block_write() {
     let _guard = TEST_LOCK.lock().await;
-    let env = build_env_with("h19", true).await;
+    let env = build_env_with("h19").await;
     let set = commit_set_id(&env.ws);
     let head = position(&env, G0).await.0;
 
@@ -226,10 +238,7 @@ async fn serve_reclaims_writer_lease() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn serve_returns_and_search_answers_without_graph_quorum() {
     let _guard = TEST_LOCK.lock().await;
-    // Earlier tests in the same binary (`graph_copies_live`) intentionally leave
-    // failed copies on their own workspaces, so check this workspace's 3 copies
-    // rather than whole-pool health.
-    let env = build_env_with("h9q", false).await;
+    let env = build_env_with("h9q").await;
     let lsn = write(&env, "h9quorumword").await;
     wait_for(
         "H9: search sees seed before outage",
@@ -305,17 +314,27 @@ async fn serve_returns_and_search_answers_without_graph_quorum() {
         "H9: search must answer from surviving copies while graph quorum is out"
     );
 
-    drop(served);
+    // :28734 and :28735 come back while `served`'s monitor still probes, so it
+    // writes them `up` again. It had marked them `down`, and nothing else
+    // does: a later test opens its writer and reads on those rows (the claim
+    // dials no `down` node), and its set never reads Green while they are.
     drop(stopped);
     wait_port(G4.1);
     wait_port(G5.1);
+    wait_for(
+        "H9: nodes 4 and 5 up again",
+        Duration::from_secs(15),
+        || async { node_state(&env, G4.0).await == "up" && node_state(&env, G5.0).await == "up" },
+    )
+    .await;
+    drop(served);
 }
 
 async fn build_env() -> Env {
-    build_env_with("", true).await
+    build_env_with("").await
 }
 
-async fn build_env_with(tag: &str, check_pool_health: bool) -> Env {
+async fn build_env_with(tag: &str) -> Env {
     let world = world();
     let ws = format!("gcp{}{tag}", std::process::id());
     wait_sql(&world.pg).await;
@@ -360,9 +379,9 @@ async fn build_env_with(tag: &str, check_pool_health: bool) -> Env {
         || async { graph_states(&env).await == vec!["in_sync"; 3] && policy(&env).await.1 == 2 },
     )
     .await;
-    if check_pool_health {
-        wait_health(&env, "graph", Health::Green, Duration::from_secs(10)).await;
-    }
+    // Green: the three copies are `in_sync` on nodes Postgres says are `up`,
+    // the rows the writer's claim and the router's reads go by.
+    wait_health(&env, Health::Green, Duration::from_secs(10)).await;
     write(&env, "joined").await;
     env
 }
@@ -412,7 +431,7 @@ async fn majority_ack(env: &Env) {
         .expect("Majority ack: the write waited with two copies up");
     assert!(position(env, G0).await.0 >= lsn, "Majority ack: :28730 did not ack {lsn}");
     assert!(position(env, G4).await.0 >= lsn, "Majority ack: :28734 did not ack {lsn}");
-    wait_health(env, "graph", Health::Yellow, Duration::from_secs(15)).await;
+    wait_health(env, Health::Yellow, Duration::from_secs(15)).await;
     let stopped4 = stop(&[G4.2]);
     let pending = tokio::spawn({
         let docs = docs_for("one-of-three", &next_ids(env));
@@ -431,7 +450,7 @@ async fn majority_ack(env: &Env) {
         .read_set(&commit_set_id(&env.ws), "SELECT VALUE id FROM page LIMIT 1", None, None, Duration::from_secs(2))
         .await;
     assert!(read.is_ok(), "Majority ack: reads stopped with one copy: {read:?}");
-    wait_health(env, "graph", Health::Red, Duration::from_secs(15)).await;
+    wait_health(env, Health::Red, Duration::from_secs(15)).await;
     drop(stopped4);
     wait_port(G4.1);
     let lsn = tokio::time::timeout(Duration::from_secs(30), pending)
@@ -446,7 +465,7 @@ async fn majority_ack(env: &Env) {
         graph_states(env).await == vec!["in_sync"; 3]
     })
     .await;
-    wait_health(env, "graph", Health::Green, Duration::from_secs(10)).await;
+    wait_health(env, Health::Green, Duration::from_secs(10)).await;
 }
 
 /// Fresh read: :28735 holds every send, so it stays behind. A read with
@@ -1830,14 +1849,21 @@ where
     }
 }
 
-async fn wait_health(env: &Env, pool: &str, want: Health, within: Duration) {
+/// `env`'s own graph set reaches `want` (`Cluster::health`: its `in_sync`
+/// copies on `up` nodes). Not the pool's: another test's workspace keeps a
+/// `failed` copy on purpose, and this file's scenarios read one workspace.
+async fn wait_health(env: &Env, want: Health, within: Duration) {
+    let set = commit_set_id(&env.ws);
     let deadline = Instant::now() + within;
     loop {
-        let health = env.cluster.pool_health(pool).await.expect("health");
+        let health = env.cluster.health(&set).await.expect("health");
         if health == want {
             return;
         }
-        assert!(Instant::now() < deadline, "Health {pool}: {health:?}, want {want:?}");
+        assert!(
+            Instant::now() < deadline,
+            "Health of {set}: {health:?}, want {want:?}"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
