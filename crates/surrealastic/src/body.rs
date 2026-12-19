@@ -4,6 +4,7 @@
 
 use anyhow::{bail, Context};
 use serde_json::{Map, Value};
+use std::sync::OnceLock;
 
 /// Statements plus the parameters they close over. Built, never hand-written.
 #[derive(Debug, Clone, Default)]
@@ -13,6 +14,13 @@ pub struct Body {
     /// Statement indices where `split_bytes` is allowed to cut (document
     /// boundaries, review H8 / D3). Empty means any statement boundary.
     boundaries: Vec<usize>,
+    /// The rendered statements, the digest and the body rule's verdict, each
+    /// built once per body however many copies it is sent to (scale-audit
+    /// M13). Every method that changes the statements or the parameters
+    /// resets them ([`Body::invalidate`]).
+    sql: OnceLock<String>,
+    digest: OnceLock<String>,
+    rule: OnceLock<Result<(), String>>,
 }
 
 impl PartialEq for Body {
@@ -22,6 +30,17 @@ impl PartialEq for Body {
 }
 
 impl Eq for Body {}
+
+/// SurrealDB 2.x answers `UPSERT`, `UPDATE`, `RELATE`, `INSERT` and `CREATE`
+/// with the rows they wrote when they run outside a transaction, as a
+/// refill's or a replay's body does (checked on the compose image's 2.7.0);
+/// with the clause each answers an empty array. The clause ends every such
+/// write the builder emits; `DELETE` answers an empty array by default and
+/// keeps its text (scale-audit M13).
+const RETURN_NONE: &str = " RETURN NONE";
+
+/// The statement heads whose statement `statement()` appends [`RETURN_NONE`] to.
+const WRITE_HEADS: &[&str] = &["upsert", "update", "relate", "insert", "create"];
 
 impl Body {
     pub fn new() -> Self {
@@ -33,10 +52,11 @@ impl Body {
     /// work instead of panicking (review M6).
     pub fn try_upsert(self, id: &str, content: Value) -> anyhow::Result<Self> {
         let mut body = self;
+        body.invalidate();
         let name = body.bind(content);
         let id = record_id(id)?;
         body.statements
-            .push(format!("UPSERT {id} CONTENT ${name};"));
+            .push(format!("UPSERT {id} CONTENT ${name}{RETURN_NONE};"));
         Ok(body)
     }
 
@@ -49,6 +69,7 @@ impl Body {
     /// `delete` for an id built from text the caller was given (review M6).
     pub fn try_delete(self, id: &str) -> anyhow::Result<Self> {
         let mut body = self;
+        body.invalidate();
         let id = record_id(id)?;
         body.statements.push(format!("DELETE {id};"));
         Ok(body)
@@ -62,6 +83,7 @@ impl Body {
     /// `delete_range` for a table name built from text the caller was given.
     pub fn try_delete_range(self, table: &str, from: i64, to: i64) -> anyhow::Result<Self> {
         let mut body = self;
+        body.invalidate();
         let table = ident(table)?;
         body.statements
             .push(format!("DELETE {table}:{from}..={to};"));
@@ -82,12 +104,14 @@ impl Body {
         content: Value,
     ) -> anyhow::Result<Self> {
         let mut body = self;
+        body.invalidate();
         let id = record_id(id)?;
         let inn = record_id(inn)?;
         let out = record_id(out)?;
         let name = body.bind(content);
-        body.statements
-            .push(format!("RELATE {inn}->{id}->{out} CONTENT ${name};"));
+        body.statements.push(format!(
+            "RELATE {inn}->{id}->{out} CONTENT ${name}{RETURN_NONE};"
+        ));
         Ok(body)
     }
 
@@ -111,19 +135,59 @@ impl Body {
 
     /// Rendered statements. Parameters stay bound, not interpolated.
     pub fn sql(&self) -> String {
-        self.statements.join("\n")
+        self.sql_text().to_string()
+    }
+
+    /// The rendered statements, built once per body (scale-audit M13): the
+    /// rule, the script and the wire text read one text for every copy.
+    pub(crate) fn sql_text(&self) -> &str {
+        self.sql.get_or_init(|| self.statements.join("\n"))
     }
 
     pub fn params(&self) -> &Map<String, Value> {
         &self.params
     }
 
-    /// Object stored in `_repl_log.body`: the statements and their parameters.
+    /// The statements as the log row's `body.statements`. The row's
+    /// `body.params` is built on the server from the parameters the body's
+    /// own statements already bind (scale-audit M13), so the request carries
+    /// each parameter once.
+    pub(crate) fn statements_value(&self) -> Value {
+        Value::Array(
+            self.statements
+                .iter()
+                .map(|statement| Value::String(statement.clone()))
+                .collect(),
+        )
+    }
+
+    /// Object stored in a log row or an item row: the statements and their
+    /// parameters.
     pub fn logged(&self) -> Value {
         serde_json::json!({
             "statements": self.statements,
             "params": self.params,
         })
+    }
+
+    /// The body rule ([`accept_sql`]) on this body, run once per body however
+    /// many times it is asked (scale-audit M13): `Writer::write` asks before
+    /// the entry is issued, every copy's send asks again.
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        match self
+            .rule
+            .get_or_init(|| accept_sql(self.sql_text()).map_err(|err| format!("{err:#}")))
+        {
+            Ok(()) => Ok(()),
+            Err(text) => bail!("{text}"),
+        }
+    }
+
+    /// Drop what was built from the statements and the parameters.
+    fn invalidate(&mut self) {
+        self.sql = OnceLock::new();
+        self.digest = OnceLock::new();
+        self.rule = OnceLock::new();
     }
 
     /// Rebuild a body that was stored in a log row or an item row. A value
@@ -153,6 +217,7 @@ impl Body {
             statements,
             params,
             boundaries: Vec::new(),
+            ..Self::default()
         })
     }
 
@@ -163,33 +228,63 @@ impl Body {
     /// enter with their keys sorted, at every depth: a body read back from a
     /// log row comes in the store's order, not the writer's.
     pub fn digest(&self) -> String {
-        let params = sorted(&Value::Object(self.params.clone()));
-        let bytes =
-            serde_json::to_vec(&serde_json::json!([self.statements, params])).unwrap_or_default();
-        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes))
+        self.digest_text().to_string()
     }
 
-    /// One statement that already passes the body rule.
+    /// The digest, built once per body (scale-audit M13).
+    pub(crate) fn digest_text(&self) -> &str {
+        self.digest.get_or_init(|| {
+            let params = sorted(&Value::Object(self.params.clone()));
+            let bytes = serde_json::to_vec(&serde_json::json!([self.statements, params]))
+                .unwrap_or_default();
+            format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes))
+        })
+    }
+
+    /// One statement that already passes the body rule. A write that ends the
+    /// text gets `RETURN NONE` (scale-audit M13) unless it already carries a
+    /// `RETURN`, `TIMEOUT` or `PARALLEL` clause, after which the clause would
+    /// not parse; a `LET`, a `FOR` block or a `SELECT` cannot take the clause
+    /// and is kept as written.
     pub fn statement(mut self, sql: &str) -> anyhow::Result<Self> {
+        self.invalidate();
         let sql = sql.trim().trim_end_matches(';').trim();
         if sql.is_empty() {
             bail!("empty statement");
         }
         accept_sql(sql)?;
         let stripped = strip_string_literals(sql);
-        for part in split_top_level_statements(&stripped) {
+        let mut parts = split_top_level_statements(&stripped);
+        parts.retain(|part| !part.trim().is_empty());
+        for part in &parts {
             let head = part.split_whitespace().next().unwrap_or("");
             if head.eq_ignore_ascii_case("define") || head.eq_ignore_ascii_case("remove") {
                 bail!("statement refuses DDL; use Body::define");
             }
         }
-        self.statements.push(format!("{sql};"));
+        let last = parts
+            .last()
+            .copied()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let head = last.split_whitespace().next().unwrap_or("");
+        let write = WRITE_HEADS.contains(&head);
+        let own_clause = ["return", "timeout", "parallel"]
+            .iter()
+            .any(|word| has_standalone_word(&last, word));
+        let clause = if write && !own_clause {
+            RETURN_NONE
+        } else {
+            ""
+        };
+        self.statements.push(format!("{sql}{clause};"));
         Ok(self)
     }
 
     /// A schema change. Only `DEFINE` and `REMOVE` statements.
-    pub fn define(self, sql: &str) -> anyhow::Result<Self> {
-        let mut body = self;
+    pub fn define(mut self, sql: &str) -> anyhow::Result<Self> {
+        self.invalidate();
         for part in sql.split(';') {
             let part = part.trim();
             if part.is_empty() {
@@ -203,9 +298,9 @@ impl Body {
                 check_remove_target(part)?;
             }
             accept_sql(part)?;
-            body.statements.push(format!("{part};"));
+            self.statements.push(format!("{part};"));
         }
-        Ok(body)
+        Ok(self)
     }
 
     /// Mark the end of one document/unit so `split_bytes` cuts only at marked
@@ -221,6 +316,7 @@ impl Body {
 
     /// Splice another body, rebinding its parameters so names do not clash.
     pub fn append(mut self, other: &Body) -> Self {
+        self.invalidate();
         let base = self.statements.len();
         let mut map = std::collections::HashMap::new();
         for (key, value) in &other.params {
@@ -317,15 +413,33 @@ impl Body {
     }
 
     fn bind(&mut self, value: Value) -> String {
+        self.invalidate();
         let name = format!("p{}", self.params.len());
         self.params.insert(name.clone(), value);
         name
     }
 }
 
+// How many times the body rule ran on this thread: once per body, however
+// many copies it is sent to (scale-audit M13). Fault builds only. A test's
+// `#[tokio::test]` runtime is single-threaded, so every send of its writer
+// runs on the test's own thread and two reads of this bracket exactly what
+// that writer did; another test's leftovers run on their own threads.
+#[cfg(feature = "fault")]
+thread_local! {
+    static RULE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "fault")]
+pub(crate) fn accept_sql_calls() -> u64 {
+    RULE_RUNS.with(|runs| runs.get())
+}
+
 /// Refuse a body that would not give the same result on every copy.
 /// Builder output passes. Nothing is sent when this returns an error.
 pub fn accept_sql(sql: &str) -> anyhow::Result<()> {
+    #[cfg(feature = "fault")]
+    RULE_RUNS.with(|runs| runs.set(runs.get() + 1));
     reject_repl_tables(sql)?;
     let stripped = strip_string_literals(sql);
     let lower = stripped.to_ascii_lowercase();
@@ -824,9 +938,10 @@ mod tests {
                 .split('$')
                 .nth(1)
                 .unwrap()
-                .trim_end_matches(';')
-                .to_string();
-            assert_eq!(joined.params()[&name], json!({"v": value}), "{statement}");
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert_eq!(joined.params()[name], json!({"v": value}), "{statement}");
         }
     }
 
@@ -940,6 +1055,116 @@ mod tests {
             "a longer body has the same digest"
         );
         assert_ne!(Body::new().digest(), body.digest(), "the empty body");
+    }
+
+    /// scale-audit M13: every `UPSERT` and `RELATE` the builder emits ends with
+    /// `RETURN NONE`, so a guarded write's reply carries the guard's objects
+    /// and not every row the body wrote (SurrealDB 2.x answers those writes
+    /// with their rows; `DELETE` answers an empty array and keeps its text).
+    /// A hand-written statement takes the clause when its last statement is
+    /// such a write without a clause of its own; a `LET`, a `FOR` block, a
+    /// `SELECT`, a `DELETE`, and a write that already has a `RETURN`,
+    /// `TIMEOUT` or `PARALLEL` clause are kept as written. The builder's
+    /// output passes the body rule.
+    #[test]
+    fn a_builder_write_ends_with_return_none() {
+        let upsert = Body::new().upsert("row:a", json!({ "n": 1 }));
+        assert!(upsert.sql().ends_with("RETURN NONE;"), "{}", upsert.sql());
+        assert!(upsert.sql().contains("CONTENT $p0 RETURN NONE;"));
+        let relate = Body::new().insert_relation("edge:1", "row:a", "row:b", json!({ "k": "v" }));
+        assert!(
+            relate.sql().ends_with("CONTENT $p0 RETURN NONE;"),
+            "{}",
+            relate.sql()
+        );
+        for sql in [
+            "UPSERT row:c SET n = 1;",
+            "INSERT INTO row [{ id: row:c, n: 1 }];",
+            "LET $rows = (SELECT item FROM _layout_item:k); IF $rows != NONE { THROW \"key collision\"; }; UPSERT _layout_item:k CONTENT { item: 1 };",
+        ] {
+            let body = Body::new().statement(sql).expect("a write");
+            assert!(
+                body.sql().ends_with("RETURN NONE;"),
+                "{sql} -> {}",
+                body.sql()
+            );
+        }
+        for sql in [
+            "LET $x = (SELECT * FROM row:c);",
+            "FOR $r IN [row:c] { DELETE type::record($r); }",
+            "SELECT * FROM row:c;",
+            "DELETE row:c;",
+            "DELETE row:1..=4;",
+            "UPSERT row:c SET n = 1 TIMEOUT 1s;",
+            "DELETE row:c PARALLEL;",
+        ] {
+            let body = Body::new().statement(sql).expect("kept as written");
+            assert!(!body.sql().contains("RETURN"), "{sql} -> {}", body.sql());
+        }
+        let own = Body::new()
+            .statement("UPSERT row:c SET n = 1 RETURN AFTER;")
+            .expect("a write with its own clause");
+        assert_eq!(own.sql(), "UPSERT row:c SET n = 1 RETURN AFTER;");
+        let built = upsert
+            .append(&relate)
+            .delete_range("row", 1, 4)
+            .delete("row:b")
+            .statement("DELETE row:c;")
+            .expect("delete");
+        super::accept_sql(&built.sql()).expect("the builder's output passes the rule");
+        assert_eq!(
+            built
+                .statements()
+                .iter()
+                .filter(|s| s.ends_with("RETURN NONE;"))
+                .count(),
+            2,
+            "the upsert and the relation; the deletes answer nothing on 2.7.0"
+        );
+    }
+
+    /// scale-audit M13: the rule's verdict, the rendered statements and the
+    /// digest are built once per body, accepted or refused, and a builder
+    /// method resets them.
+    #[cfg(feature = "fault")]
+    #[test]
+    fn the_rule_and_the_digest_are_built_once_per_body() {
+        let body = Body::new().upsert("row:a", json!({ "n": 1 }));
+        let runs = super::accept_sql_calls();
+        body.check().expect("the builder's body passes");
+        body.check()
+            .expect("and passes again without running the rule");
+        assert_eq!(
+            super::accept_sql_calls() - runs,
+            1,
+            "the rule ran again on the same body"
+        );
+        let refused = Body::from_logged(&json!({
+            "statements": ["DELETE _repl:state;"],
+            "params": {}
+        }))
+        .expect("a logged body");
+        assert!(refused.check().is_err());
+        assert!(refused.check().is_err());
+        assert_eq!(
+            super::accept_sql_calls() - runs,
+            2,
+            "a refused body runs the rule once too"
+        );
+        let sql = body.sql_text().to_string();
+        let digest = body.digest_text().to_string();
+        let grown = body.upsert("row:b", json!({ "n": 2 }));
+        assert_ne!(grown.sql_text(), sql, "the rendered text follows the body");
+        assert_ne!(grown.digest_text(), digest);
+        assert!(grown.sql_text().contains("UPSERT row:b"));
+        let mut bound = Body::new().upsert("row:c", json!({ "n": 1 }));
+        let digest = bound.digest_text().to_string();
+        bound.bind_value(json!(1));
+        assert_ne!(
+            bound.digest_text(),
+            digest,
+            "a parameter bound after the digest was taken changes it"
+        );
     }
 
     /// review H5: a statement targeting `_repl` or `_repl_log` is refused.

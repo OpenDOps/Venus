@@ -15,7 +15,6 @@ use surrealdb::opt::WebsocketConfig;
 use surrealdb::Surreal;
 use tokio::sync::Mutex;
 
-use crate::body::accept_sql;
 use crate::config::Config;
 use crate::guard::{classify, script, ApplyReply, ApplyStatus, Entry, FIRST_BODY_STATEMENT};
 
@@ -569,14 +568,14 @@ pub async fn run_body(
     database: &str,
     body: &crate::body::Body,
 ) -> anyhow::Result<()> {
-    accept_sql(&body.sql())?;
+    body.check()?;
     #[cfg(feature = "fault")]
     note_db(database);
     let sql = format!(
         "USE NS {} DB {}; {}",
         quoted(namespace)?,
         quoted(database)?,
-        body.sql()
+        body.sql_text()
     );
     let _gate = conn.gate.lock().await;
     let mut query = conn.db.query(sql);
@@ -609,6 +608,13 @@ pub async fn apply(
 /// that fails after it has an unknown outcome. When `timeout` is `Some`, it
 /// starts after `conn.gate` is acquired so queuing behind another entry on the
 /// same node does not consume the send budget (H10).
+///
+/// Everything that depends on the entry alone is built once per entry, not
+/// once per copy: the rule's verdict, the rendered statements and the digest
+/// are cached on the body (`Body::check`, `sql_text`, `digest_text`), and the
+/// log row's `body` is derived on the server from the parameters the body's
+/// own statements bind (`script`), so the request carries each parameter
+/// once (scale-audit M13).
 pub(crate) async fn apply_past_the_gate(
     conn: &Conn,
     namespace: &str,
@@ -618,9 +624,9 @@ pub(crate) async fn apply_past_the_gate(
     sent: Option<&std::sync::atomic::AtomicBool>,
     timeout: Option<Duration>,
 ) -> Result<ApplyReply, SendError> {
-    accept_sql(&entry.body.sql()).map_err(SendError::Body)?;
+    entry.body.check().map_err(SendError::Body)?;
     if entry.tag == "define" {
-        crate::body::accept_define_sql(&entry.body.sql()).map_err(SendError::Body)?;
+        crate::body::accept_define_sql(entry.body.sql_text()).map_err(SendError::Body)?;
     }
     let sql = script(namespace, database, entry).map_err(SendError::Body)?;
     let _gate = conn.gate.lock().await;
@@ -634,8 +640,8 @@ pub(crate) async fn apply_past_the_gate(
         .bind(("wfence", writer_fence))
         .bind(("tag", entry.tag.clone()))
         .bind(("at", entry.at.clone()))
-        .bind(("logbody", entry.body.logged()))
-        .bind(("digest", entry.body.digest()));
+        .bind(("logstmts", entry.body.statements_value()))
+        .bind(("digest", entry.body.digest_text().to_string()));
     for (key, value) in entry.body.params() {
         query = query.bind((key.clone(), value.clone()));
     }
@@ -672,18 +678,51 @@ fn classify_statement_error(index: usize, text: &str) -> Option<ApplyStatus> {
     }
 }
 
+// The reply a guarded write got on this thread, measured as the text of
+// every result, in bytes, before anything is skipped: what the copy sent
+// back. Fault builds only (scale-audit M13). Per thread, like
+// `body::accept_sql_calls`: a single-threaded test runtime keeps every send
+// of its writer on the test's own thread.
+#[cfg(feature = "fault")]
+thread_local! {
+    static REPLY_TEXT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static REPLY_RESULTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "fault")]
+pub(crate) fn reply_text_bytes() -> u64 {
+    REPLY_TEXT_BYTES.with(|bytes| bytes.get())
+}
+
+#[cfg(feature = "fault")]
+pub(crate) fn reply_results() -> u64 {
+    REPLY_RESULTS.with(|results| results.get())
+}
+
 fn parse_reply(response: &mut surrealdb::Response) -> Result<ApplyReply, SendError> {
     let mut fallback = String::new();
     let mut real_err: Option<surrealdb::Error> = None;
     let mut missed = 0_u32;
+    #[cfg(feature = "fault")]
+    REPLY_RESULTS.with(|results| results.set(results.get() + response.num_statements() as u64));
     for index in 0usize..4096 {
         match response.take::<surrealdb::Value>(index) {
             Ok(value) => {
                 missed = 0;
-                let text = value.to_string();
-                if text == "NONE" {
+                #[cfg(feature = "fault")]
+                REPLY_TEXT_BYTES
+                    .with(|bytes| bytes.set(bytes.get() + value.to_string().len() as u64));
+                // `NONE` is every `LET`'s and `IF`'s answer, an empty array
+                // is what a write ending in `RETURN NONE` answers, and an
+                // array is never a reply: none of them is formatted
+                // (scale-audit M13). Only the guard's `RETURN` objects do.
+                if matches!(
+                    value.into_inner_ref(),
+                    surrealdb::sql::Value::None | surrealdb::sql::Value::Array(_)
+                ) {
                     continue;
                 }
+                let text = value.to_string();
                 if let Some(reply) = reply_from_text(&text) {
                     return Ok(reply);
                 }
@@ -746,15 +785,19 @@ fn reply_from_text(text: &str) -> Option<ApplyReply> {
     })
 }
 
+/// The status in a reply's text. The text comes from the guard's own script,
+/// whose key is `status`, so the key is found as written and nothing is
+/// lowercased but the word (scale-audit M13).
 fn status_word(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    let at = lower.find("status")?;
-    let rest = text[at + "status".len()..]
-        .trim_start_matches(|c: char| c == ':' || c == ' ' || c == '"' || c == '\'' || c == '=');
-    let rest = rest.to_ascii_lowercase();
-    if rest.starts_with("already") {
+    let at = text.find("status")?;
+    let rest = text[at + "status".len()..].trim_start_matches([':', ' ', '"', '\'', '=']);
+    let starts = |word: &str| {
+        rest.get(..word.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(word))
+    };
+    if starts("already") {
         Some("already")
-    } else if rest.starts_with("ok") {
+    } else if starts("ok") {
         Some("ok")
     } else {
         None
@@ -1267,10 +1310,12 @@ async fn query_json_with(
         let Ok(value) = response.take::<surrealdb::Value>(index) else {
             continue;
         };
-        let text = value.to_string();
-        if text == "NONE" {
+        // `NONE` is read off the value, before the whole result is formatted
+        // (scale-audit M13; the result-set copies are L12's).
+        if matches!(value.into_inner_ref(), surrealdb::sql::Value::None) {
             continue;
         }
+        let text = value.to_string();
         if let Ok(json) = surrealdb::value::from_value::<serde_json::Value>(value.clone()) {
             return Ok(json);
         }
@@ -1720,6 +1765,31 @@ mod tests {
         assert_eq!(parsed["statements"][0], "UPSERT row:1 SET n = $p0;");
         assert_eq!(parsed["params"]["p0"], "a");
         assert_eq!(parsed["at"], "2026-10-08T00:00:00Z");
+    }
+
+    /// scale-audit M13: the reply text is the guard's own object, whose key
+    /// is `status` as the script writes it; the status word is read without
+    /// lowercasing the text.
+    #[test]
+    fn the_status_word_is_read_from_the_guard_reply() {
+        use super::{reply_from_text, status_word, ApplyStatus};
+        let ok = "{ applied_fence: 7, applied_lsn: 4, status: 'ok' }";
+        let reply = reply_from_text(ok).expect("an ok reply");
+        assert!(matches!(reply.status, ApplyStatus::Ok));
+        assert_eq!((reply.applied_lsn, reply.applied_fence), (4, 7));
+        let already = "{ status: 'already', applied_lsn: 4, applied_fence: 7 }";
+        let reply = reply_from_text(already).expect("an already reply");
+        assert!(matches!(reply.status, ApplyStatus::Already));
+        assert_eq!((reply.applied_lsn, reply.applied_fence), (4, 7));
+        assert_eq!(status_word("{ status: 'already' }"), Some("already"));
+        assert_eq!(status_word("{ status: \"OK\" }"), Some("ok"));
+        assert_eq!(
+            status_word("{ Status: 'ok' }"),
+            None,
+            "the key is found as the script writes it"
+        );
+        assert_eq!(status_word("{ applied_lsn: 1 }"), None);
+        assert_eq!(status_word(""), None);
     }
 
     #[test]
