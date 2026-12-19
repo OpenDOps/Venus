@@ -3780,10 +3780,16 @@ fn commit_error(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn accept_read(query: &str) -> anyhow::Result<()> {
+/// A read is one `SELECT` that writes nothing (scale-audit M18). Called by
+/// `Layout::read` and by the router before a statement is sent; the read-only
+/// sign-in of the router's and the monitor's sockets is the line behind it.
+pub(crate) fn accept_read(query: &str) -> anyhow::Result<()> {
     let sql = query.trim().trim_end_matches(';').trim();
     if sql.is_empty() || sql.contains(';') {
         anyhow::bail!("read is one select");
+    }
+    if let Some(word) = write_keyword(sql) {
+        anyhow::bail!("read refuses {word}");
     }
     let lower = sql.to_ascii_lowercase();
     let Some(after) = lower.strip_prefix("select") else {
@@ -3793,6 +3799,72 @@ fn accept_read(query: &str) -> anyhow::Result<()> {
         anyhow::bail!("read is one select");
     }
     Ok(())
+}
+
+/// The write keywords a read refuses wherever they stand outside a string
+/// literal: a `SELECT` can wrap a write in its `FROM` or `WHERE`, and `LET`
+/// or `SLEEP` are not a read either. The first one found, upper-cased. A word
+/// after `$` is a parameter's name.
+const WRITE_KEYWORDS: [&str; 10] = [
+    "UPDATE", "DELETE", "CREATE", "INSERT", "UPSERT", "RELATE", "DEFINE", "REMOVE", "LET", "SLEEP",
+];
+
+fn write_keyword(sql: &str) -> Option<&'static str> {
+    let bytes = sql.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == b'\'' || b == b'"' {
+            at = literal_end(bytes, at);
+        } else if b == b'`' {
+            at = ident_end(bytes, at + 1, b'`');
+        } else if let Some(rest) = sql.get(at..).filter(|rest| rest.starts_with('⟨')) {
+            at = rest['⟨'.len_utf8()..]
+                .find('⟩')
+                .map_or(bytes.len(), |n| at + '⟨'.len_utf8() + n + '⟩'.len_utf8());
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+            let is_param = start > 0 && bytes[start - 1] == b'$';
+            if !is_param {
+                let word = sql[start..at].to_ascii_uppercase();
+                if let Some(found) = WRITE_KEYWORDS.iter().find(|kw| **kw == word) {
+                    return Some(found);
+                }
+            }
+        } else {
+            at += 1;
+        }
+    }
+    None
+}
+
+/// The index just past the quoted identifier whose interior starts at `at`:
+/// the closing delimiter ends it, and so does the end of the text.
+fn ident_end(bytes: &[u8], at: usize, close: u8) -> usize {
+    match bytes[at..].iter().position(|b| *b == close) {
+        Some(n) => at + n + 1,
+        None => bytes.len(),
+    }
+}
+
+/// The index just past the string literal that starts at `at` (`'` or `"`):
+/// a backslash escapes the next character, the quote ends the literal.
+fn literal_end(bytes: &[u8], at: usize) -> usize {
+    let quote = bytes[at];
+    let mut i = at + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i] == quote {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
 }
 
 /// One shared item tag is the log entry tag. A mixed or empty pack stays `layout`.
@@ -4787,6 +4859,56 @@ mod tests {
             "UPDATE row SET n = 1",
         ] {
             assert!(accept_read(sql).is_err(), "{sql}");
+        }
+    }
+
+    /// scale-audit M18: a read is one `SELECT` that writes nothing, wherever
+    /// the write keyword stands, and the refusal names it. A keyword inside a
+    /// string literal, or after `$`, is text.
+    #[test]
+    fn a_read_refuses_a_write_anywhere() {
+        for (sql, word) in [
+            ("UPDATE row SET n = 1", "UPDATE"),
+            ("update row set n = 1", "UPDATE"),
+            (
+                "SELECT * FROM (UPDATE row SET n = 1 RETURN AFTER)",
+                "UPDATE",
+            ),
+            ("SELECT * FROM row WHERE n IN (DELETE row)", "DELETE"),
+            ("SELECT VALUE n FROM (CREATE row:2 SET n = 2)", "CREATE"),
+            ("SELECT * FROM (INSERT INTO row { id: 3, n: 3 })", "INSERT"),
+            ("SELECT * FROM (UPSERT row:4 SET n = 4)", "UPSERT"),
+            ("SELECT * FROM (RELATE row:1->rel->row:2)", "RELATE"),
+            ("SELECT * FROM (DEFINE TABLE x SCHEMALESS)", "DEFINE"),
+            ("SELECT * FROM (REMOVE TABLE row)", "REMOVE"),
+            ("SELECT * FROM (LET $x = 1)", "LET"),
+            ("SELECT * FROM (SLEEP 1s)", "SLEEP"),
+            ("SELECT SLEEP FROM row", "SLEEP"),
+            ("SELECT time::sleep(1s) FROM row", "SLEEP"),
+            (
+                "SELECT * FROM row WHERE note = 'a' + update + 'b'",
+                "UPDATE",
+            ),
+            ("SELECT * FROM ⟨it's⟩, (UPDATE row SET n = 1)", "UPDATE"),
+            ("SELECT * FROM `it's`, (DELETE row)", "DELETE"),
+        ] {
+            let err = accept_read(sql).expect_err(sql);
+            assert_eq!(err.to_string(), format!("read refuses {word}"), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM row",
+            "SELECT text FROM heading WHERE text @1@ 'update delete create' ORDER BY score DESC LIMIT 5",
+            "SELECT key, norm FROM mention WHERE norm = 'create' LIMIT 20",
+            "SELECT * FROM heading:['update', 'h1']",
+            "SELECT type::string(id) AS rid, updated_at, created_by FROM page",
+            "SELECT * FROM row WHERE note = \"an 'update' inside\"",
+            "SELECT * FROM row WHERE note = 'it\\'s created'",
+            "SELECT * FROM row WHERE note = 'it \\\\ update'",
+            "SELECT $update AS p",
+            "SELECT d'2026-01-01T00:00:00Z' AS at FROM row",
+            "SELECT * FROM ⟨créated⟩ WHERE é = 1",
+        ] {
+            accept_read(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
         }
     }
 

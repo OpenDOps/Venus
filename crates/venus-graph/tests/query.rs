@@ -60,6 +60,9 @@ async fn query_live() {
     postgres_down(&env).await;
     listen_drop(&env).await;
     map_reload(&env).await;
+    a_router_read_that_writes_is_refused(env).await;
+    the_reader_sign_in_cannot_write(env).await;
+    the_router_signs_in_as_the_reader(env).await;
 }
 
 async fn env() -> &'static Env {
@@ -489,6 +492,9 @@ async fn short_cursor(env: &Env) {
     );
 }
 
+/// A hedge that fails ejects only that copy and leaves the first copy running.
+/// The first copy is held 300 ms by a paused container and released: `SLEEP`
+/// is not a statement the router sends (scale-audit M18).
 #[cfg(feature = "fault")]
 async fn hedge_error_keeps_primary(env: &Env) {
     settle(env).await;
@@ -501,16 +507,30 @@ async fn hedge_error_keeps_primary(env: &Env) {
         .await;
     let before = env.router.hedges();
     let started = Instant::now();
-    let text = env
-        .router
-        .read_set(
-            &set,
-            "SLEEP 300ms; SELECT text FROM heading",
-            None,
-            None,
-            Duration::from_secs(2),
-        )
+    let service = if choice == "1" {
+        "surreal-search-0"
+    } else {
+        "surreal-search-1"
+    };
+    let paused = pause(&[service]);
+    let router = env.router.clone();
+    let set_id = set.clone();
+    let read = tokio::spawn(async move {
+        router
+            .read_set(
+                &set_id,
+                "SELECT text FROM heading",
+                None,
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(paused);
+    let text = read
         .await
+        .expect("Hedge error: the read task")
         .expect("Hedge error");
     assert!(
         text.contains("Alphaheading") || text.contains("alpha"),
@@ -836,18 +856,23 @@ async fn pack_lag(env: &Env) {
     }
 }
 
+/// A read the caller drops releases its in-flight count, and the next read
+/// is not stuck behind it. The dropped read cannot answer: the set's copies
+/// point at the blackhole address until `reload` (`SLEEP` is not a statement
+/// the router sends, scale-audit M18).
 async fn cancel_releases(env: &Env) {
     settle(env).await;
     env.router.testing_reset().await;
     let set = commit_set_id(&env.ws);
     let choice = env.router.first_choice(&set).await.expect("Cancel");
+    env.router.testing_copy_urls(&set, BLACKHOLE).await;
     let router = env.router.clone();
     let set_id = set.clone();
     let slow = tokio::spawn(async move {
         router
             .read_set(
                 &set_id,
-                "SLEEP 5s; SELECT text FROM heading LIMIT 1",
+                "SELECT text FROM heading LIMIT 1",
                 None,
                 None,
                 Duration::from_secs(2),
@@ -863,6 +888,7 @@ async fn cancel_releases(env: &Env) {
     slow.abort();
     let _ = slow.await;
     assert_eq!(env.router.testing_load(&choice), 0, "Cancel inflight");
+    env.router.reload().await;
     let started = Instant::now();
     let text = env
         .router
@@ -1246,6 +1272,179 @@ async fn map_reload(env: &Env) {
         assert!(Instant::now() < deadline, "Map reload {nodes:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// The read-only sign-in of the router and the monitor (scale-audit M18): the
+/// `Config` defaults, which every search node and graph node is given by
+/// `Cluster::ensure` before its first copy is read.
+const READER: (&str, &str) = ("venus_reader", "venus_reader");
+
+/// scale-audit M18: the router sends reads only. A write, alone or wrapped in
+/// a `SELECT`'s subquery, is refused before it is sent, and the row is as it
+/// was. Before the fix the router sent the `UPDATE` as root and it landed.
+async fn a_router_read_that_writes_is_refused(env: &Env) {
+    settle(env).await;
+    env.router.testing_reset().await;
+    let set = commit_set_id(&env.ws);
+    let probe = format!("SELECT VALUE text FROM heading:['{DOC1}', 'h1']");
+    let before = env
+        .router
+        .read_set(&set, &probe, None, None, Duration::from_secs(2))
+        .await
+        .expect("Refused write: probe");
+    assert!(before.contains("Betaheading"), "Refused write {before}");
+    for (sql, refused) in [
+        (
+            "UPDATE heading SET text = 'written by the router'",
+            "update",
+        ),
+        (
+            "SELECT * FROM (UPDATE heading SET text = 'written by the router' RETURN AFTER)",
+            "update",
+        ),
+        ("SELECT * FROM (DELETE heading)", "delete"),
+        ("SELECT * FROM (REMOVE TABLE heading)", "remove"),
+    ] {
+        let err = env
+            .router
+            .read_set(&set, sql, None, None, Duration::from_secs(2))
+            .await
+            .expect_err("Refused write: the router sent a write");
+        assert!(
+            err.to_ascii_lowercase().contains(refused),
+            "Refused write {sql}: {err}"
+        );
+        let nodes = env.router.candidate_nodes(&set).await;
+        assert!(!nodes.is_empty(), "Refused write ejected {nodes:?}");
+    }
+    let after = env
+        .router
+        .read_set(&set, &probe, None, None, Duration::from_secs(2))
+        .await
+        .expect("Refused write: probe");
+    assert_eq!(before, after, "Refused write: a router read wrote");
+}
+
+/// scale-audit M18: the router's and the monitor's sign-in is the namespace's
+/// `Viewer` user, and the engine holds the role. Over that sign-in a write
+/// changes nothing and DDL is refused. Before the fix no such user existed:
+/// the sign-in itself failed, every connection being root.
+async fn the_reader_sign_in_cannot_write(env: &Env) {
+    let database = graph_database(&env.ws);
+    let heading = format!("SELECT text FROM heading:['{DOC1}', 'h1']");
+    let before = sql(28730, &format!("USE NS graph DB {database}; {heading};"));
+    assert!(before.contains("Betaheading"), "Reader {before}");
+    let db = surrealdb::Surreal::new::<surrealdb::engine::remote::ws::Ws>((
+        "127.0.0.1:28730",
+        surrealdb::opt::Config::new(),
+    ))
+    .await
+    .expect("Reader: dial the graph node");
+    db.signin(surrealdb::opt::auth::Namespace {
+        namespace: "graph",
+        username: READER.0,
+        password: READER.1,
+    })
+    .await
+    .expect("Reader: the reader user is defined on namespace graph (scale-audit M18)");
+    db.use_ns("graph").await.expect("Reader: ns");
+    db.use_db(&database).await.expect("Reader: db");
+    let mut read = db
+        .query(heading.as_str())
+        .await
+        .expect("Reader: the read was sent");
+    let rows: Vec<serde_json::Value> = read.take(0).unwrap();
+    assert_eq!(rows.len(), 1, "Reader: the reader reads {rows:?}");
+    assert!(rows[0]["text"].is_string(), "Reader: {rows:?}");
+
+    let written = db
+        .query("UPDATE heading SET text = 'written by the reader'")
+        .await
+        .expect("Reader: the write was sent");
+    match written.check() {
+        Ok(mut response) => {
+            let rows: Vec<serde_json::Value> = response.take(0).unwrap();
+            assert!(rows.is_empty(), "Reader: the reader updated {rows:?}");
+        }
+        Err(err) => assert!(
+            err.to_string().contains("Not enough permissions"),
+            "Reader: {err}"
+        ),
+    }
+    let ddl = db
+        .query("DEFINE TABLE reader_probe SCHEMALESS")
+        .await
+        .expect("Reader: the DDL was sent")
+        .check()
+        .expect_err("Reader: the reader defined a table");
+    assert!(
+        ddl.to_string().contains("Not enough permissions"),
+        "Reader: {ddl}"
+    );
+    let after = sql(28730, &format!("USE NS graph DB {database}; {heading};"));
+    assert_eq!(
+        untimed(&before),
+        untimed(&after),
+        "Reader: the reader wrote to the graph set"
+    );
+    let probe = sql(28730, &format!("USE NS graph DB {database}; INFO FOR DB;"));
+    assert!(
+        !probe.contains("reader_probe"),
+        "Reader: the reader defined a table {probe}"
+    );
+}
+
+/// An `/sql` reply without the engine's per-statement `time`, so two read-backs
+/// of the same rows compare equal.
+fn untimed(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("\"time\":\"") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let end = after[8..]
+            .find('"')
+            .map(|n| 8 + n + 1)
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// scale-audit M18: the router's own sockets are the reader's. With a
+/// password the nodes do not know, a read fails with the sign-in refusal
+/// itself, and the node stays eligible: root would have answered, and a link
+/// error would have ejected the node and retried elsewhere.
+async fn the_router_signs_in_as_the_reader(env: &Env) {
+    let set = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC0));
+    let mut config = config();
+    config.surreal_reader_pass = "not-the-reader-password".to_string();
+    let cluster = Cluster::connect(&env.pg, config)
+        .await
+        .expect("Reader router");
+    let router = Router::start(cluster).await.expect("Reader router");
+    let before = router.candidate_nodes(&set).await;
+    assert!(!before.is_empty(), "Reader router {before:?}");
+    let err = router
+        .read_set(
+            &set,
+            "SELECT text FROM heading LIMIT 1",
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("Reader router: a wrong reader password must fail the read");
+    assert!(err.contains("signin refused"), "Reader router {err}");
+    assert_eq!(
+        router.candidate_nodes(&set).await,
+        before,
+        "Reader router: a sign-in refusal ejected a node"
+    );
+    // A hedge may leave before the refusal arrives: it is a second read, not
+    // an ejection, and at most one goes per read.
+    assert!(router.hedges() <= 1, "Reader router");
 }
 
 fn shard_of(doc_id: &str) -> i32 {

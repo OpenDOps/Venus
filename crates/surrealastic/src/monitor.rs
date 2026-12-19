@@ -252,7 +252,10 @@ async fn tick(
 }
 
 /// `GET /health`, then a one-row read of `_repl:state` in one database on that
-/// node. A missing row or database still answers; a timeout does not.
+/// node. A missing row or database still answers; a timeout does not. The
+/// probe socket signs in as the namespace's reader (scale-audit M18): a sign-in
+/// the node refused still proves it is alive, which matters for a node whose
+/// first copy of that namespace is not ensured yet.
 async fn probe_node(cluster: &Cluster, conns: &Conns, node: &str, url: &str) -> bool {
     if !crate::layout::node_ready(url, &cluster.config().tls_ca).await {
         conns.lock().await.remove(node);
@@ -267,11 +270,15 @@ async fn probe_node(cluster: &Cluster, conns: &Conns, node: &str, url: &str) -> 
     let dials = AtomicU64::new(0);
     let conn = match tokio::time::timeout(
         PROBE_CONNECT,
-        crate::link::cached(conns, node, url, cluster.config(), &dials),
+        crate::link::cached_reader(conns, node, &namespace, url, cluster.config(), &dials),
     )
     .await
     {
         Ok(Ok(conn)) => conn,
+        Ok(Err(err)) if crate::link::signin_refused(&err) => {
+            conns.lock().await.remove(node);
+            return true;
+        }
         _ => return false,
     };
     let read = tokio::time::timeout(
