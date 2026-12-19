@@ -19,13 +19,39 @@ const DOC0: &str = "doca";
 const DOC1: &str = "docb";
 const MENTION: &str = "11111111-1111-4111-8111-111111111111";
 const SHARED: &str = "sharedword";
-const BLACKHOLE: &str = "http://192.0.2.1:9";
+/// A node that never answers: a loopback listener that accepts every
+/// connection and holds it open without a byte, so a read hangs until the
+/// router's bound. It sits on loopback because a node off loopback on a
+/// plaintext url is refused before the dial (scale-audit L1); the old
+/// `192.0.2.1:9` address would now fail at once instead of hanging.
+struct Blackhole {
+    url: String,
+    _thread: thread::JoinHandle<()>,
+}
+
+impl Blackhole {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("blackhole bind");
+        let url = format!("http://{}", listener.local_addr().expect("blackhole addr"));
+        let thread = thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        Self {
+            url,
+            _thread: thread,
+        }
+    }
+}
 
 struct Env {
     pg: String,
     router: Router,
     layout: surrealastic::Layout,
     ws: String,
+    blackhole: Blackhole,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -109,6 +135,7 @@ async fn build_env() -> Env {
         router,
         layout,
         ws,
+        blackhole: Blackhole::start(),
     }
 }
 
@@ -156,7 +183,9 @@ async fn one_doc(env: &Env) {
     let other = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC1));
     let home = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC0));
     env.router.testing_reset().await;
-    env.router.testing_copy_urls(&other, BLACKHOLE).await;
+    env.router
+        .testing_copy_urls(&other, &env.blackhole.url)
+        .await;
     let before = env.router.dials(&other).await;
     let named = search(
         &env.router,
@@ -720,7 +749,7 @@ async fn partial(env: &Env) {
     settle(env).await;
     let shard = shard_of(DOC1);
     let set = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard);
-    env.router.testing_copy_urls(&set, BLACKHOLE).await;
+    env.router.testing_copy_urls(&set, &env.blackhole.url).await;
     let started = Instant::now();
     let out = search(
         &env.router,
@@ -755,7 +784,7 @@ async fn partial(env: &Env) {
     env.router.testing_reset().await;
     for shard in 0..2 {
         let set = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard);
-        env.router.testing_copy_urls(&set, BLACKHOLE).await;
+        env.router.testing_copy_urls(&set, &env.blackhole.url).await;
     }
     let started = Instant::now();
     let out = search(
@@ -865,7 +894,7 @@ async fn cancel_releases(env: &Env) {
     env.router.testing_reset().await;
     let set = commit_set_id(&env.ws);
     let choice = env.router.first_choice(&set).await.expect("Cancel");
-    env.router.testing_copy_urls(&set, BLACKHOLE).await;
+    env.router.testing_copy_urls(&set, &env.blackhole.url).await;
     let router = env.router.clone();
     let set_id = set.clone();
     let slow = tokio::spawn(async move {
