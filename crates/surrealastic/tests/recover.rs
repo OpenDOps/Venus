@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use surrealastic::{
     apply, built_database, built_databases, log_ids, raw, remove_database, repl_state_row,
     shard_set_id, ApplyStatus, Body, BoxFut, Cluster, Config, Entry, Fault, Health, Item, Layout,
-    LayoutRow, Owner, SetRow, SnapshotStage, Writer, BASE_TAG, HOLE_TAG,
+    LayoutRow, Monitor, Owner, SetRow, SnapshotStage, Writer, BASE_TAG, HOLE_TAG,
 };
 
 mod common;
@@ -6626,6 +6626,104 @@ async fn ensure_does_not_recreate_old_database_after_switch() {
 
     drop(next);
     drop_set(&cluster, &database).await;
+}
+
+/// scale-audit L19: `store::node_database` returned the copy that sorts first
+/// on a node, whatever its state, and the monitor's probe read `_repl:state`
+/// there only. With a `joining` copy whose database does not exist yet ahead
+/// of an `in_sync` copy in sort order, the probe read the missing database,
+/// counted its "does not exist" as healthy, and never read the live one. The
+/// probe reads an `in_sync` copy's database whenever the node has one, and
+/// the first copy in sort order again when none is `in_sync`. `db_reads`
+/// names the database each probe read.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn probe_reads_an_in_sync_copy_not_a_missing_database() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    // A node row of this test's own, on :28731's URL: `node_database` chooses
+    // among its copies only, not among the sets other tests left on n28731.
+    let node = "l19_node";
+    cluster
+        .upsert_node(node, "search", A.1, "z1", 1, "up")
+        .await
+        .unwrap();
+    let suffix = uuid_ish();
+    let first = format!("l19_a_{suffix}");
+    let second = format!("l19_b_{suffix}");
+    let missing = format!("l19_missing_{suffix}");
+    let live = format!("l19_live_{suffix}");
+    let row = |set_id: &str, database: &str| SetRow {
+        set_id: set_id.to_string(),
+        pool: "search".into(),
+        namespace: NS.into(),
+        database: database.to_string(),
+        copies: 1,
+        ack: 1,
+        lease: format!("writer:{set_id}"),
+    };
+    cluster.upsert_set(&row(&first, &missing)).await.unwrap();
+    // As placement adds one (step 12): a `joining` copy with no database
+    // behind it yet. Nothing ensures it here.
+    cluster.upsert_copy(&first, node, "joining").await.unwrap();
+    cluster.upsert_set(&row(&second, &live)).await.unwrap();
+    cluster.upsert_copy(&second, node, "in_sync").await.unwrap();
+    cluster.ensure(&second).await.unwrap();
+    let ns = raw(&cluster, A.0, A.1, NS, &live, "INFO FOR NS;")
+        .await
+        .unwrap();
+    assert!(
+        !ns.contains(&format!("{missing}: ")),
+        "the joining copy's database {missing} exists on :28731: {ns}"
+    );
+    assert!(
+        ns.contains(&format!("{live}: ")),
+        "the in_sync copy's database {live} is missing on :28731: {ns}"
+    );
+
+    let missing_before = cluster.db_reads(&missing);
+    let live_before = cluster.db_reads(&live);
+    let monitor = Monitor::start(cluster.clone(), "l19-probe")
+        .await
+        .expect("monitor");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !monitor.holds() {
+        assert!(
+            Instant::now() < deadline,
+            "the monitor never took lease `monitor`"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.db_reads(&live) == live_before {
+        assert!(
+            Instant::now() < deadline,
+            "the probe never read the in_sync copy's database {live}: {} reads of the joining copy's {missing}",
+            cluster.db_reads(&missing) - missing_before
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        cluster.db_reads(&missing),
+        missing_before,
+        "the probe read the joining copy's missing database {missing} while {live} was in_sync"
+    );
+
+    // No `in_sync` copy on the node: the first copy in sort order again.
+    cluster.upsert_copy(&second, node, "lagging").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.db_reads(&missing) == missing_before {
+        assert!(
+            Instant::now() < deadline,
+            "the probe never read {missing} once no copy was in_sync"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    monitor.shutdown().await;
+    remove_database(&cluster, A.0, A.1, NS, &live)
+        .await
+        .unwrap();
 }
 
 async fn seed_log_range(
