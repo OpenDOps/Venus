@@ -254,6 +254,13 @@ pub(crate) async fn dial_as(
     config: &Config,
     who: Signin<'_>,
 ) -> anyhow::Result<Surreal<Client>> {
+    // A node off loopback on a plaintext url, or on the default password, is
+    // not dialed at all (scale-audit L1). A transport error, so the copy
+    // counts as not reached, the router ejects the node and fails over, and
+    // the monitor counts the node as down.
+    config
+        .check_node_url(url)
+        .map_err(|err| transport_context(err, "refused node url"))?;
     let sd = socket_config()?;
     let db = if let Some(rest) = url.strip_prefix("wss://") {
         let addr = rest.trim_end_matches('/');
@@ -1813,6 +1820,45 @@ mod tests {
         assert!(
             msg.contains("downgrade"),
             "error should name the downgrade, got: {msg}"
+        );
+    }
+
+    /// scale-audit L1: a node off loopback on a plaintext url is refused
+    /// before the dial, whatever the credentials. The port is not a number so
+    /// the SDK would refuse to parse it: the refusal must come from the
+    /// policy, not from the dial. It is a transport error, so a copy counts as
+    /// not reached and the router ejects the node; it is not a sign-in refusal.
+    #[tokio::test]
+    async fn dial_refuses_a_non_loopback_plaintext_node() {
+        let cfg = crate::config::Config::from_lookup(|_| None);
+        let err = super::dial_as("ws://10.0.0.5:x", &cfg, super::Signin::Root)
+            .await
+            .expect_err("a non-loopback plaintext node must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("off loopback") && msg.contains("wss://"),
+            "error should refuse the node by policy, got: {msg}"
+        );
+        assert!(
+            err.downcast_ref::<SendError>()
+                .is_some_and(SendError::is_transport),
+            "the refusal must be a transport error, got: {msg}"
+        );
+        assert!(
+            !super::signin_refused(&err),
+            "the refusal is not a sign-in the node answered: {msg}"
+        );
+        // TLS alone does not excuse the default password: refused before the
+        // dial, before `REPL_TLS_CA` is even read.
+        let err = super::dial_as("wss://10.0.0.5:8000", &cfg, super::Signin::Root)
+            .await
+            .expect_err("the default password off loopback must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("SURREAL_PASS")
+                && !msg.contains("plaintext")
+                && !msg.contains("REPL_TLS_CA"),
+            "error should name the default password, got: {msg}"
         );
     }
 

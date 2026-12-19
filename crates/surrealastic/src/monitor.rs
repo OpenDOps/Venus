@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use tokio::task::JoinHandle;
 
 use crate::cluster::Cluster;
+use crate::config::Config;
 use crate::store;
 
 /// Lease name of the monitor.
@@ -60,6 +62,25 @@ pub(crate) fn next_state(
     }
 }
 
+/// scale-audit L1: every node row that is not `removed` must pass
+/// [`Config::check_node_url`]; the first one refused is the error. `serve`
+/// stops on it, so a deployment with the default password, or a plaintext
+/// url, off loopback does not start.
+pub(crate) fn check_nodes(
+    nodes: &[(String, String, String)],
+    config: &Config,
+) -> anyhow::Result<()> {
+    for (node, url, state) in nodes {
+        if state == "removed" {
+            continue;
+        }
+        config
+            .check_node_url(url)
+            .with_context(|| format!("refusing to start: node {node}"))?;
+    }
+    Ok(())
+}
+
 struct Shared {
     held: AtomicBool,
     fence: AtomicI64,
@@ -89,6 +110,9 @@ impl Drop for Monitor {
 impl Monitor {
     pub async fn start(cluster: Cluster, holder: &str) -> anyhow::Result<Self> {
         store::ensure_lease(cluster.pool(), MONITOR_LEASE).await?;
+        // Refuse to start on a node this process may not talk to (scale-audit
+        // L1): the node rows are read once here, before any task dials.
+        check_nodes(&store::load_nodes(cluster.pool()).await?, cluster.config())?;
         let shared = Arc::new(Shared {
             held: AtomicBool::new(false),
             fence: AtomicI64::new(0),
@@ -305,7 +329,7 @@ async fn probe_node(cluster: &Cluster, conns: &Conns, node: &str, url: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::next_state;
+    use super::{check_nodes, next_state};
     use std::time::Duration;
 
     const DOWN: Duration = Duration::from_secs(10);
@@ -325,5 +349,32 @@ mod tests {
         assert_eq!(next_state("up", false, 20, s(20), DOWN), Some("suspect"));
         assert_eq!(next_state("draining", false, 20, s(20), DOWN), None);
         assert_eq!(next_state("draining", true, 0, s(0), DOWN), None);
+    }
+
+    /// scale-audit L1: a node row off loopback on a plaintext url, or on the
+    /// default password, stops the start and names the node; loopback rows
+    /// and `removed` ones do not.
+    #[test]
+    fn check_nodes_refuses_a_node_this_process_may_not_talk_to() {
+        let config = crate::config::Config::from_lookup(|_| None);
+        let row = |node: &str, url: &str, state: &str| {
+            (node.to_string(), url.to_string(), state.to_string())
+        };
+        check_nodes(&[row("1", "http://127.0.0.1:28731", "up")], &config).expect("loopback");
+        check_nodes(&[row("7", "ws://10.0.0.5:8000", "removed")], &config)
+            .expect("a removed node is never dialed");
+        let err = check_nodes(
+            &[
+                row("1", "http://127.0.0.1:28731", "up"),
+                row("3", "ws://10.0.0.5:8000", "down"),
+            ],
+            &config,
+        )
+        .expect_err("a node off loopback");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("refusing to start: node 3") && text.contains("off loopback"),
+            "{text}"
+        );
     }
 }

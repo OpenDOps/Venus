@@ -68,6 +68,10 @@ pub struct Config {
     pub graph_copies: u32,
     pub archive_url: String,
     pub backup_at: String,
+    /// `SURREAL_USER` / `SURREAL_PASS`: the root pair every node is started
+    /// with (`venus`/`venus` in dev, Compose's `${SURREAL_PASS:-venus}`). A node
+    /// off loopback is refused on the default password
+    /// (`Config::check_node_url`, scale-audit L1).
     pub surreal_user: String,
     pub surreal_pass: String,
     /// `SURREAL_READER_USER` / `SURREAL_READER_PASS`: the user the router's
@@ -210,8 +214,8 @@ impl Config {
             graph_copies: lookup_u32_min(&mut get, "GRAPH_COPIES", 1, 1),
             archive_url: lookup_string(&mut get, "REPL_ARCHIVE_URL", "file://"),
             backup_at: lookup_string(&mut get, "REPL_BACKUP_AT", "03:00"),
-            surreal_user: lookup_string(&mut get, "SURREAL_USER", "venus"),
-            surreal_pass: lookup_string(&mut get, "SURREAL_PASS", "venus"),
+            surreal_user: lookup_string(&mut get, "SURREAL_USER", DEFAULT_USER),
+            surreal_pass: lookup_string(&mut get, "SURREAL_PASS", DEFAULT_PASS),
             surreal_reader_user: lookup_string(&mut get, "SURREAL_READER_USER", "venus_reader"),
             surreal_reader_pass: lookup_string(&mut get, "SURREAL_READER_PASS", "venus_reader"),
             import_user: lookup_string(&mut get, "REPL_IMPORT_USER", "_repl_import"),
@@ -235,6 +239,98 @@ impl Config {
             &self.import_pass
         }
     }
+
+    /// The root password is the dev default `venus` (scale-audit L1): the
+    /// password Compose starts every node with (`${SURREAL_PASS:-venus}`), so
+    /// the one anyone can guess. `SURREAL_USER` may be anything: the password
+    /// is the secret, and a non-default one is accepted.
+    pub(crate) fn default_password(&self) -> bool {
+        self.surreal_pass == DEFAULT_PASS
+    }
+
+    /// Refuse a node url this process may not talk to (scale-audit L1), before
+    /// any socket is opened to it. Loopback (`127.0.0.0/8`, `::1`, `localhost`)
+    /// is dev: any scheme and the default password are allowed there. A node
+    /// off loopback needs `wss://` or `https://`, and a password of the
+    /// operator's own; both refusals are named at once.
+    /// [`crate::link::dial_as`] and `crate::http` ask this for every socket,
+    /// and [`crate::monitor::check_nodes`] for every node row at start.
+    pub(crate) fn check_node_url(&self, url: &str) -> anyhow::Result<()> {
+        if node_host(url).is_some_and(is_loopback_host) {
+            return Ok(());
+        }
+        let mut refused = Vec::new();
+        if !tls_scheme(url) {
+            refused.push(
+                "its scheme is plaintext: a node that is not on 127.0.0.0/8, ::1 or \
+                 localhost needs wss:// or https://",
+            );
+        }
+        if self.default_password() {
+            refused.push("SURREAL_PASS is the default venus: set a password of your own");
+        }
+        if !refused.is_empty() {
+            anyhow::bail!(
+                "node {url} is off loopback, refused: {}",
+                refused.join("; ")
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The dev default of `SURREAL_USER` / `SURREAL_PASS`.
+const DEFAULT_USER: &str = "venus";
+const DEFAULT_PASS: &str = "venus";
+
+/// The host of a node url as the dial and the HTTP paths read it: after the
+/// scheme (from the start when there is none, which both dial as plaintext),
+/// up to the port, without the brackets of an IPv6 literal. `None` for a
+/// scheme neither path dials.
+fn node_host(url: &str) -> Option<&str> {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("", url),
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "" | "ws" | "wss" | "http" | "https"
+    ) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(ipv6) = authority.strip_prefix('[') {
+        return ipv6.split(']').next();
+    }
+    Some(match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            host
+        }
+        _ => authority,
+    })
+}
+
+/// `127.0.0.0/8`, `::1`, or the name `localhost` in any case. Any other
+/// spelling of a loopback address (a trailing dot, another name that resolves
+/// to it) is not loopback here: it is refused, the safe side.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether the url names `wss://` or `https://`.
+fn tls_scheme(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https")
+    })
 }
 
 /// Refuse a credential with a control character (review M2). `SURREAL_USER`
@@ -460,6 +556,114 @@ mod tests {
         assert_eq!(custom.surreal_reader_pass, "p'ass\\word");
         let empty = Config::from_lookup(|k| (k == "SURREAL_READER_PASS").then(String::new));
         assert_eq!(empty.surreal_reader_pass, "venus_reader");
+    }
+
+    /// scale-audit L1: a node off loopback is refused on a plaintext url and
+    /// on the default password, both named at once; loopback is dev (any
+    /// scheme, the default password); off loopback, TLS and a password of the
+    /// operator's own are accepted, whatever `SURREAL_USER` is.
+    #[test]
+    fn node_url_off_loopback_needs_tls_and_its_own_password() {
+        let defaults = Config::from_lookup(|_| None);
+        assert!(defaults.default_password());
+        for url in [
+            "http://127.0.0.1:28731",
+            "ws://127.0.0.1:28731",
+            "127.0.0.1:28731",
+            "ws://127.0.0.1:28731/rpc",
+            "http://localhost:28731",
+            "ws://LOCALHOST:28731",
+            "http://[::1]:28731",
+            "ws://127.5.4.3:28731",
+        ] {
+            defaults
+                .check_node_url(url)
+                .unwrap_or_else(|err| panic!("loopback {url} must be allowed: {err:#}"));
+        }
+        for url in [
+            "ws://10.0.0.5:8000",
+            "http://10.0.0.5:8000",
+            "10.0.0.5:8000",
+            "ws://node-1:8000",
+            "ws://192.0.2.1:9",
+            "ws://0.0.0.0:8000",
+            "ws://10.0.0.5:x",
+        ] {
+            let err = format!("{:#}", defaults.check_node_url(url).expect_err(url));
+            assert!(
+                err.contains(url) && err.contains("off loopback") && err.contains("wss://"),
+                "{url}: {err}"
+            );
+        }
+        // TLS alone does not excuse the default password; both refusals are named at once.
+        let tls = format!(
+            "{:#}",
+            defaults.check_node_url("wss://10.0.0.5:8000").unwrap_err()
+        );
+        assert!(
+            tls.contains("SURREAL_PASS") && !tls.contains("plaintext"),
+            "{tls}"
+        );
+        let both = format!(
+            "{:#}",
+            defaults.check_node_url("ws://10.0.0.5:8000").unwrap_err()
+        );
+        assert!(
+            both.contains("plaintext") && both.contains("SURREAL_PASS"),
+            "{both}"
+        );
+
+        let own = Config::from_lookup(|k| (k == "SURREAL_PASS").then(|| "s3cret".to_string()));
+        assert!(!own.default_password());
+        for url in [
+            "wss://10.0.0.5:8000",
+            "https://node-1:8000",
+            "ws://127.0.0.1:28731",
+        ] {
+            own.check_node_url(url)
+                .unwrap_or_else(|err| panic!("{url}: {err:#}"));
+        }
+        let err = format!(
+            "{:#}",
+            own.check_node_url("ws://10.0.0.5:8000")
+                .expect_err("plaintext off loopback")
+        );
+        assert!(
+            err.contains("wss://") && !err.contains("SURREAL_PASS"),
+            "{err}"
+        );
+        // The user alone does not make the password the operator's.
+        let renamed = Config::from_lookup(|k| (k == "SURREAL_USER").then(|| "root".to_string()));
+        let err = format!(
+            "{:#}",
+            renamed
+                .check_node_url("wss://10.0.0.5:8000")
+                .expect_err("the default password off loopback")
+        );
+        assert!(
+            err.contains("SURREAL_PASS") && !err.contains("plaintext"),
+            "{err}"
+        );
+    }
+
+    /// scale-audit L1: the host is read as the dial and the HTTP paths read
+    /// the url. A port that is not a number, or an IPv6 literal without its
+    /// brackets, is not loopback: refused, the safe side.
+    #[test]
+    fn node_host_reads_scheme_port_and_ipv6() {
+        use super::node_host;
+        assert_eq!(node_host("ws://127.0.0.1:28731"), Some("127.0.0.1"));
+        assert_eq!(node_host("http://127.0.0.1:28731/"), Some("127.0.0.1"));
+        assert_eq!(node_host("wss://node-1:8000/rpc?x"), Some("node-1"));
+        assert_eq!(node_host("127.0.0.1:28731"), Some("127.0.0.1"));
+        assert_eq!(node_host("ws://host"), Some("host"));
+        assert_eq!(node_host("ws://[::1]:8000"), Some("::1"));
+        assert_eq!(node_host("ws://[::1]"), Some("::1"));
+        assert_eq!(node_host("ws://u:p@127.0.0.1:8000"), Some("127.0.0.1"));
+        assert_eq!(node_host("ws://10.0.0.5:x"), Some("10.0.0.5:x"));
+        assert_eq!(node_host("ws://::1:8000"), Some("::1:8000"));
+        assert_eq!(node_host("ftp://127.0.0.1:21"), None);
+        assert_eq!(node_host("ws://"), Some(""));
     }
 
     #[test]

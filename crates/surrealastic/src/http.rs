@@ -357,6 +357,10 @@ fn parse_endpoint(
     config: &Config,
     url: &str,
 ) -> anyhow::Result<(String, u16, String, Option<Arc<rustls::ClientConfig>>)> {
+    // The request carries the root pair as Basic auth: a node off loopback on
+    // a plaintext url, or on the default password, gets no request (scale-audit
+    // L1).
+    config.check_node_url(url)?;
     let (secure, rest) = if let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("wss://"))
@@ -907,6 +911,60 @@ mod tests {
             "host must be a valid TLS ServerName: {}",
             req.host
         );
+    }
+
+    /// scale-audit L1: no request to a node off loopback on a plaintext url
+    /// or on the default password; the refusal names the node and the fix.
+    #[test]
+    fn request_refuses_a_node_off_loopback() {
+        let config = Config::from_env();
+        for url in [
+            "http://10.0.0.5:8000",
+            "ws://10.0.0.5:8000",
+            "http://node-1:8000",
+        ] {
+            let err = Request::new(&config, url, "GET", "/version", "search", "main", None)
+                .err()
+                .expect("a node off loopback on a plaintext url");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(url) && text.contains("off loopback") && text.contains("wss://"),
+                "{text}"
+            );
+        }
+        let err = Request::new(
+            &config,
+            "https://10.0.0.5:8000",
+            "GET",
+            "/version",
+            "search",
+            "main",
+            None,
+        )
+        .err()
+        .expect("a node off loopback on the default password");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("SURREAL_PASS") && !text.contains("plaintext"),
+            "{text}"
+        );
+        let own =
+            crate::config::Config::from_lookup(|k| (k == "SURREAL_PASS").then(|| "s3cret".into()));
+        if let Err(err) = Request::new(
+            &own,
+            "https://10.0.0.5:8000",
+            "GET",
+            "/version",
+            "search",
+            "main",
+            None,
+        ) {
+            let text = format!("{err:#}");
+            assert!(
+                !text.contains("off loopback"),
+                "a password of one's own is not refused by L1: {text}"
+            );
+        }
     }
 
     #[test]
