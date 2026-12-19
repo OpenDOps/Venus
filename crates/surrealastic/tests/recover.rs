@@ -15,6 +15,8 @@ use surrealastic::{
     LayoutRow, Owner, SetRow, SnapshotStage, Writer, BASE_TAG, HOLE_TAG,
 };
 
+mod common;
+
 const A: (&str, &str) = ("n28731", "http://127.0.0.1:28731");
 const B: (&str, &str) = ("n28732", "http://127.0.0.1:28732");
 const NS: &str = "search";
@@ -51,35 +53,10 @@ fn docker(args: &[&str]) -> Output {
         .unwrap_or_else(|err| panic!("docker {}: {err}", args.join(" ")))
 }
 
-/// `compose up --wait` fails at once on a container another test binary just
-/// unpaused and Docker still reports `unhealthy`. Retry until it clears.
+/// Both search nodes up and healthy, over a container Docker still reports
+/// `unhealthy` (`common::compose_up_wait`).
 fn search_up() {
-    let args = [
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "300",
-        "surreal-search-0",
-        "surreal-search-1",
-    ];
-    for attempt in 1..=10 {
-        let out = docker(&args);
-        if out.status.success() {
-            return;
-        }
-        assert!(
-            attempt < 10,
-            "docker {}\n{}\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
-        );
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    common::compose_up(&["surreal-search-0", "surreal-search-1"], 300, "search");
 }
 
 fn world() -> &'static World {
@@ -4943,24 +4920,7 @@ async fn log_fence_of(
 #[tokio::test]
 async fn the_fill_reads_the_reference() {
     let _guard = lock();
-    let up = docker(&[
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "120",
-        "surreal-graph",
-    ]);
-    assert!(
-        up.status.success(),
-        "graph\n{}\n{}",
-        String::from_utf8_lossy(&up.stderr),
-        String::from_utf8_lossy(&up.stdout)
-    );
-    wait_port(28730);
+    graph_up();
     let mut slow = config();
     slow.probe = Duration::from_secs(3600);
     let cluster = cluster_with(slow).await;
@@ -5120,24 +5080,10 @@ async fn a_down_node_does_not_hold_the_claim() {
 // recover.md step 8: a shard is refilled from the commit set.
 // ---------------------------------------------------------------------------
 
+/// The graph node (:28730) up and healthy, over a container Docker still
+/// reports `unhealthy` (`common::compose_up_wait`).
 fn graph_up() {
-    let up = docker(&[
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "120",
-        "surreal-graph",
-    ]);
-    assert!(
-        up.status.success(),
-        "graph\n{}\n{}",
-        String::from_utf8_lossy(&up.stderr),
-        String::from_utf8_lossy(&up.stdout)
-    );
+    common::compose_up(&["surreal-graph"], 120, "graph");
     wait_port(28730);
 }
 

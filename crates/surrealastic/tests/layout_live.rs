@@ -15,6 +15,8 @@ use surrealastic::{
 };
 use tokio::task::JoinHandle;
 
+mod common;
+
 const NS: &str = "layout";
 
 struct World {
@@ -68,40 +70,16 @@ fn compose(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `compose up --wait` for both search nodes. A container an earlier run
-/// paused or killed can still report `unhealthy` until Docker's next check
-/// (every 2 s), and `--wait` fails at once on that, so it is tried again for
-/// up to 30 s. Any other failure stops the run.
+/// `compose up --wait` for both search nodes, over a container Docker still
+/// reports `unhealthy` (`common::compose_up_wait`). Any other failure stops
+/// the run.
 fn compose_up_search() {
-    let full = [
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "300",
-        "surreal-search-0",
-        "surreal-search-1",
-    ];
-    for attempt in 0.. {
-        let out = docker(&full);
-        if out.status.success() {
-            return;
-        }
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert!(
-            attempt < 15 && text.contains("is unhealthy"),
-            "docker {}\n{text}",
-            full.join(" ")
-        );
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    common::compose_up(&["surreal-search-0", "surreal-search-1"], 300, "search");
+}
+
+/// The third search node (:28733), as `compose_up_search`.
+fn compose_up_search_2() {
+    common::compose_up(&["surreal-search-2"], 300, "search-2");
 }
 
 fn surreal_on(port: u16) -> bool {
@@ -124,17 +102,7 @@ fn surreal_on(port: u16) -> bool {
 /// Compose publishes the graph on :28730. When that port is already taken, the
 /// commit set runs in a scratch SurrealDB container on a free port.
 fn ensure_graph() -> String {
-    let up = docker(&[
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "120",
-        "surreal-graph",
-    ]);
+    let up = common::compose_up_wait(&["surreal-graph"], 120);
     if up.status.success() && surreal_on(28730) {
         return "http://127.0.0.1:28730".to_string();
     }
@@ -6085,34 +6053,7 @@ async fn a_refused_again_copy_is_replaced_on_the_next_node_after_the_delay() {
     .await
     .unwrap();
     let third = ("n28733", "http://127.0.0.1:28733");
-    let up = [
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "300",
-        "surreal-search-2",
-    ];
-    for attempt in 0.. {
-        let out = docker(&up);
-        if out.status.success() {
-            break;
-        }
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert!(
-            attempt < 15 && text.contains("is unhealthy"),
-            "docker {}\n{text}",
-            up.join(" ")
-        );
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    compose_up_search_2();
     wait_port(28733);
     cluster
         .upsert_node(third.0, "search", third.1, "z3", 1, "up")
@@ -6315,34 +6256,7 @@ async fn an_aborted_joining_copy_is_removed() {
     .await
     .unwrap();
     let third = ("n28733", "http://127.0.0.1:28733");
-    let up = [
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "300",
-        "surreal-search-2",
-    ];
-    for attempt in 0.. {
-        let out = docker(&up);
-        if out.status.success() {
-            break;
-        }
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert!(
-            attempt < 15 && text.contains("is unhealthy"),
-            "docker {}\n{text}",
-            up.join(" ")
-        );
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    compose_up_search_2();
     wait_port(28733);
     cluster
         .upsert_node(third.0, "search", third.1, "z3", 1, "up")
