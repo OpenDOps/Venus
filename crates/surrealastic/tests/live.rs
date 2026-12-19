@@ -15,6 +15,8 @@ use surrealastic::{
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+mod common;
+
 struct World {
     pg: String,
     pg_name: String,
@@ -129,36 +131,10 @@ fn world() -> &'static World {
     })
 }
 
-/// `compose up --wait` fails at once on a container Docker still reports
-/// `unhealthy` after an unpause (another test binary paused it). That clears at
-/// the next healthcheck, every 2 s, so retry instead of failing the suite.
+/// Both search nodes up and healthy, over a container Docker still reports
+/// `unhealthy` (`common::compose_up_wait`).
 fn search_up() {
-    let args = [
-        "compose",
-        "--profile",
-        "graph",
-        "up",
-        "-d",
-        "--wait",
-        "--wait-timeout",
-        "300",
-        "surreal-search-0",
-        "surreal-search-1",
-    ];
-    for attempt in 1..=10 {
-        let out = docker(&args);
-        if out.status.success() {
-            return;
-        }
-        assert!(
-            attempt < 10,
-            "docker {}\n{}\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
-        );
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    common::compose_up(&["surreal-search-0", "surreal-search-1"], 300, "search");
 }
 
 fn sweep_scratch() {
