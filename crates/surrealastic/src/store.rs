@@ -755,7 +755,10 @@ pub async fn load_node_ages(pool: &PgPool) -> anyhow::Result<Vec<(String, String
 }
 
 /// `(namespace, database)` of one copy on `node_id`: the database the monitor
-/// reads `_repl:state` from. `None` when the node holds no copy.
+/// reads `_repl:state` from. `None` when the node holds no copy. An `in_sync`
+/// copy's when the node has one, else the copy first in `set_id` order
+/// (scale-audit L19): the missing database of a `joining` or a leaving copy
+/// then hides no live database from the probe.
 pub async fn node_database(
     pool: &PgPool,
     node_id: &str,
@@ -764,7 +767,7 @@ pub async fn node_database(
         "SELECT s.namespace, COALESCE(c.database, s.database)
            FROM repl_copy c JOIN repl_set s ON s.set_id = c.set_id
           WHERE c.node_id = $1
-          ORDER BY c.set_id
+          ORDER BY (c.state <> 'in_sync'), c.set_id
           LIMIT 1",
     )
     .bind(node_id)
