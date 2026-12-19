@@ -475,6 +475,88 @@ async fn batch() {
     drop_set(&cluster, &database).await;
 }
 
+/// scale-audit L16: a copy removed while its catch-up is mid-flight. :28732
+/// misses 1 200 entries; its catch-up reads the first `_repl_log` range and is
+/// held on the first entry it replays. The copy is removed as placement removes
+/// one (the writer forgets it), then the send is released. The job ends once
+/// the batch it is in is sent: no further range is read from :28731 for a copy
+/// that is gone, and it ends with an error, as a stopped job does. Before the
+/// change it read all three ranges and brought the removed copy to the head.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_removed_copy_stops_its_catch_up_at_the_next_batch() {
+    let _guard = lock();
+    // An earlier test may have restarted :28732; it must answer the claim.
+    wait_port(28732);
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 1).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(&cluster, B, &database).await < 1 {
+        assert!(Instant::now() < deadline, ":28732 never reached 1");
+        let _ = writer.catch_up(&set_id).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let _stopped = Stopped::search_1();
+        cluster.disconnect(B.0).await;
+        write_n(&writer, &set_id, 2, 1201).await;
+    }
+    wait_port(28732);
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging so catch-up picks the copy");
+    // The first replayed entry waits in its send. The range it belongs to was
+    // read from :28731 before that; the next one is read only once this batch
+    // was sent.
+    cluster.set_fault(&set_id, B.0, Some(Fault::HoldSend));
+    let job = tokio::spawn({
+        let (writer, set_id) = (std::sync::Arc::clone(&writer), set_id.clone());
+        async move { writer.catch_up(&set_id).await }
+    });
+    let held = Instant::now() + Duration::from_secs(10);
+    while cluster.hold_sends(&set_id, B.0) == 0
+        || writer.catch_up_reads(&set_id).await != vec![(2, 501)]
+    {
+        assert!(
+            Instant::now() < held,
+            "the catch-up was not held in its first batch"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Placement removed the copy: its row is gone and the writer forgot it.
+    writer.force_removed(&set_id, B.0).await;
+    assert!(
+        !writer.is_catching(&set_id, B.0).await,
+        "the copy left the set"
+    );
+    cluster.set_fault(&set_id, B.0, None);
+    let out = tokio::time::timeout(Duration::from_secs(60), job)
+        .await
+        .expect("the job must end")
+        .unwrap();
+    let reads = writer.catch_up_reads(&set_id).await;
+    assert_eq!(
+        reads,
+        vec![(2, 501)],
+        "L16: the removed copy's job read on past the batch it was in ({out:?})"
+    );
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        501,
+        "L16: the removed copy was replayed past the batch it was in"
+    );
+    assert!(
+        format!("{out:?}").contains("copy removed"),
+        "L16: a cancelled job ends with its error, as a stopped one does: {out:?}"
+    );
+    assert_eq!(cluster.snapshots(), 0, "catch-up must not snapshot");
+    drop_set(&cluster, &database).await;
+}
+
 /// review H3: a `_repl_log` row whose body is not a logged body (a hand edit,
 /// a corrupt restore) is never replayed as an empty body. :28732 misses 4 and 5
 /// while stopped, and 5 on :28731 is then mangled. Catch-up sends 4, fails on 5
