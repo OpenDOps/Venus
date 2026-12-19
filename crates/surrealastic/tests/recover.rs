@@ -7223,3 +7223,187 @@ async fn a_wiped_copy_of_a_long_set_starts_from_a_snapshot() {
     drop(writer);
     drop_set(&cluster, &database).await;
 }
+
+// ---------------------------------------------------------------------------
+// scale-audit M23: a late `divergent` reply on a commit set.
+// ---------------------------------------------------------------------------
+
+/// Why `node`'s copy is `failed`, once Postgres says so. `lagging` on the way
+/// is the bug: a late `divergent` only lagged the copy, for a probe to find
+/// the other history later. So is a copy that stays as it was: not behind, so
+/// `settle_late` did nothing at all with the reply.
+async fn until_failed(cluster: &Cluster, set_id: &str, node: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let seen = state(cluster, set_id, node).await;
+        if seen == "failed" {
+            return reason(cluster, set_id, node).await.unwrap_or_default();
+        }
+        assert_ne!(
+            seen, "lagging",
+            "M23: a late `divergent` only lagged {node}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "M23: {node} stayed `{seen}`: its late `divergent` was dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// scale-audit M23. `ack` 2, three copies at 10. The graph copy's entry 10 is
+/// put under the previous fence by hand: an unacked entry of a writer that
+/// missed the takeover, with the copy `in_sync` in Postgres and in the writer.
+/// Its send of 11 is held, :28731 and :28732 commit, the write returns 11 and
+/// hands the graph copy's reply to `settle_late`. Released by the caller, the
+/// copy answers `divergent`. With `ahead` the copy also holds an unacked 11
+/// under the old fence and the writer's memory of it is at 11: the copy is
+/// not behind the lsn. The rebuild is held at `L0`, so the copy is still
+/// `failed` when the caller asserts.
+async fn late_divergent(cluster: &Cluster, ahead: bool) -> (String, String, Writer, i64) {
+    let (set_id, database) = three_copy_commit_set(cluster).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    write_n(&writer, &set_id, 1, 10).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while applied(cluster, G, &database).await < 10 {
+        assert!(Instant::now() < deadline, "the graph copy never reached 10");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let fence = log_fence_of(cluster, A, &database, 10).await;
+    let old_fence = fence - 1;
+    let (held, extra) = if ahead {
+        (
+            11,
+            format!(
+                "UPSERT _repl_log:11 CONTENT {{ fence: {old_fence}, tag: 'unacked', body: {{ statements: [] }}, digest: 'unacked', at: time::now() }};"
+            ),
+        )
+    } else {
+        (10, String::new())
+    };
+    raw(
+        cluster,
+        G.0,
+        G.1,
+        NS,
+        &database,
+        &format!(
+            "UPDATE _repl_log:10 SET fence = {old_fence};
+             {extra}
+             UPDATE _repl:state SET applied_lsn = {held}, applied_fence = {old_fence};"
+        ),
+    )
+    .await
+    .unwrap();
+    if ahead {
+        writer.stale_applied(&set_id, G.0, 11).await;
+    }
+    assert_eq!(state(cluster, &set_id, G.0).await, "in_sync");
+    cluster.hold_snapshot_at(Some(SnapshotStage::L0));
+    cluster.set_fault(&set_id, G.0, Some(Fault::HoldSend));
+    let lsn = writer
+        .write(&set_id, doc(11), "t")
+        .await
+        .expect("the write of 11 returns on the two copies that answer");
+    assert_eq!(lsn, 11);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.hold_sends(&set_id, G.0) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the graph copy's send was not held"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cluster.set_fault(&set_id, G.0, None);
+    (set_id, database, writer, fence)
+}
+
+/// The rebuild finishes: the graph copy is `in_sync` at 11 with the history
+/// of :28731 (entries 10 and 11 under the writer's fence, no unacked entry)
+/// and its rows. The set is removed.
+async fn late_divergent_ends(
+    cluster: &Cluster,
+    set_id: &str,
+    database: &str,
+    writer: Writer,
+    fence: i64,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state(cluster, set_id, G.0).await != "in_sync" || applied(cluster, G, database).await < 11
+    {
+        assert!(
+            Instant::now() < deadline,
+            "M23: the rebuilt graph copy did not come back in sync"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let live = live(cluster, G.0, database).await;
+    for lsn in [10, 11] {
+        assert_eq!(
+            log_fence_of(cluster, G, &live, lsn).await,
+            fence,
+            "M23: entry {lsn} of the rebuilt copy"
+        );
+    }
+    let tag = log_tag(cluster, G, database, 11).await;
+    assert_eq!(
+        tag.trim().trim_matches(|c| c == '\'' || c == '"'),
+        "t",
+        "M23: the tag of 11 on the rebuilt copy"
+    );
+    assert_eq!(
+        rows(cluster, G, database).await,
+        rows(cluster, A, database).await,
+        "rows differ"
+    );
+    drop(writer);
+    drop_set_on_three(cluster, database).await;
+}
+
+/// scale-audit M23 (the copy behind the lsn). The graph copy is `in_sync` at
+/// 10 in the writer when its late `divergent` for 11 arrives. It is `failed`
+/// with reason `divergent` at once, never `lagging`, and a rebuild starts
+/// from the copies at 11; the copy ends `in_sync` at 11 with their history.
+/// Before the change it went `lagging`: the other history stayed on a copy a
+/// probe would catch up, and nothing rebuilt it.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_late_divergent_reply_fails_a_copy_behind_the_lsn() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database, writer, fence) = late_divergent(&cluster, false).await;
+    assert_eq!(
+        until_failed(&cluster, &set_id, G.0).await,
+        "divergent",
+        "M23: the reason"
+    );
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    assert_eq!(cluster.snapshots(), 1, "M23: one rebuild started");
+    cluster.hold_snapshot_at(None);
+    late_divergent_ends(&cluster, &set_id, &database, writer, fence).await;
+}
+
+/// scale-audit M23 (the copy not behind the lsn). The graph copy holds two
+/// unacked entries, 10 and 11, under the old fence, and the writer's memory
+/// of it is at 11: `copy.applied < lsn` is false, so before the change the
+/// late `divergent` did nothing at all and the copy stayed `in_sync`, serving
+/// the discarded history to readers that ask for 11. Now it is `failed` with
+/// reason `divergent` at once and rebuilt, as a copy behind the lsn is.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_late_divergent_reply_fails_a_copy_not_behind_the_lsn() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database, writer, fence) = late_divergent(&cluster, true).await;
+    assert_eq!(
+        until_failed(&cluster, &set_id, G.0).await,
+        "divergent",
+        "M23: the reason"
+    );
+    wait_stage(&cluster, SnapshotStage::L0).await;
+    assert_eq!(cluster.snapshots(), 1, "M23: one rebuild started");
+    cluster.hold_snapshot_at(None);
+    late_divergent_ends(&cluster, &set_id, &database, writer, fence).await;
+}

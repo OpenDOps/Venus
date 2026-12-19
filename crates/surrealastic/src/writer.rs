@@ -3833,7 +3833,7 @@ impl Writer {
         // lsn order, and a catch-up job queued under the same lock is either
         // before or after this entry. `Unsettle` is created before any send,
         // so a closed lane cannot leave the lsn in `unsettled`.
-        let (entry, waits, lags, ack, unsettle, closed) = loop {
+        let (entry, waits, lags, ack, unsettle, closed, behind) = loop {
             if self.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
             }
@@ -3889,6 +3889,7 @@ impl Writer {
             let lag_for = self.cluster.config().lag;
             let mut targets = Vec::new();
             let mut lags = Vec::new();
+            let mut behind_on_purpose = HashSet::new();
             let down = self
                 .mover
                 .down
@@ -3903,8 +3904,10 @@ impl Writer {
                 }
                 if copy.catching {
                     // Behind on purpose: its catch-up is ahead of this entry
-                    // on the lane. The lag limit does not apply.
+                    // on the lane. The lag limit does not apply, and a late
+                    // `divergent` for this entry is for that catch-up to judge.
                     targets.push((node.clone(), copy.tx.clone()));
+                    behind_on_purpose.insert(node.clone());
                     continue;
                 }
                 if copy.state != "in_sync" {
@@ -3972,7 +3975,7 @@ impl Writer {
                 }
                 waits.push((node, reply_rx));
             }
-            break (entry, waits, lags, ack, unsettle, closed);
+            break (entry, waits, lags, ack, unsettle, closed, behind_on_purpose);
         };
         // The entry is issued: a lagging copy's state row that Postgres
         // refuses is logged, not returned. An error here dropped `unsettle`
@@ -4080,7 +4083,7 @@ impl Writer {
                 self.mover.on_body_error(set_id, &node, &entry).await;
             }
             if pending > 0 {
-                self.settle_late(set_id, Arc::clone(&entry), replies);
+                self.settle_late(set_id, Arc::clone(&entry), replies, behind);
             }
             self.mover.note_written(set_id, entry.lsn).await;
             return Ok(entry.lsn);
@@ -4237,10 +4240,19 @@ impl Writer {
 
     /// The ack returned before every copy answered. A copy that later fails or
     /// times out is missing `lsn`: it goes `lagging` instead of staying in the
-    /// live stream. A late `gap` starts its catch-up. One task drains the
-    /// replies still outstanding; they are not a task each.
-    fn settle_late<F>(&self, set_id: &str, entry: Arc<Entry>, mut replies: FuturesUnordered<F>)
-    where
+    /// live stream. A late `gap` starts its catch-up. A late `divergent` fails
+    /// the copy and starts its repair, as one before ack does, unless the copy
+    /// was behind on purpose when `lsn` was issued (`behind`): its catch-up
+    /// was ahead of the entry on the lane and judges the copy itself
+    /// (scale-audit M23). One task drains the replies still outstanding; they
+    /// are not a task each.
+    fn settle_late<F>(
+        &self,
+        set_id: &str,
+        entry: Arc<Entry>,
+        mut replies: FuturesUnordered<F>,
+        behind: HashSet<String>,
+    ) where
         F: Future<Output = (String, Result<ApplyReply, SendError>)> + Send + 'static,
     {
         let mover = self.mover.clone();
@@ -4268,20 +4280,21 @@ impl Writer {
                         continue;
                     }
                     Ok(reply) if reply.status == ApplyStatus::Divergent => {
-                        // A shard is refilled from the commit set. A plain set's
-                        // late `divergent` is not a second snapshot: the live
-                        // path already rebuilds a reply that arrives before ack.
-                        let shard = mover
-                            .sets
-                            .lock()
-                            .await
-                            .get(&set_id)
-                            .is_some_and(|set| set.shard);
-                        if shard {
-                            mover.note_out(&set_id, &node, lsn).await;
+                        // A copy its catch-up carried past this entry answers
+                        // it `divergent` (`applied_lsn > prev`) while holding
+                        // the reference's history: that catch-up found any
+                        // real divergence itself.
+                        if behind.contains(&node) {
                             continue;
                         }
-                        false
+                        // Proof of divergence, as before ack: a shard is
+                        // refilled from the commit set, any other copy is
+                        // snapshotted from the reference. Marked `lagging`, a
+                        // probe would catch the copy up onto its other
+                        // history; not behind, it stayed `in_sync` and served
+                        // that history (scale-audit M23).
+                        mover.note_out(&set_id, &node, lsn).await;
+                        continue;
                     }
                     Ok(_) => false,
                     Err(SendError::Transport(_)) => true,
