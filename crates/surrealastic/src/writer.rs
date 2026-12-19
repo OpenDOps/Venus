@@ -7951,7 +7951,10 @@ fn normalize_info(value: &serde_json::Value) -> String {
 /// owner, and a copy with nothing above the common point do not call the
 /// owner. A common point that cannot be read fails the snapshot before
 /// anything is removed: the rebuild is retried, never completed without
-/// `lost`.
+/// `lost`. The owner also receives the items the discarded commits named
+/// (`_layout_commit` on this copy, read in the same windows; scale-audit M22,
+/// D16). A set no `Layout` wrote has no such table: that read answers no
+/// rows, and the tail names no item.
 async fn report_lost(
     lane: &LaneCopy,
     job: &CatchUp,
@@ -7989,6 +7992,8 @@ async fn report_lost(
     // in `REPL_CATCHUP_BATCH` windows (review H3, H12). Any unreadable page
     // fails the snapshot before `lost` is called.
     let mut rows: Vec<(i64, String)> = Vec::new();
+    // The items the discarded commits named, in lsn order (scale-audit M22).
+    let mut items: Vec<String> = Vec::new();
     let mut from = common + 1;
     while from <= applied {
         let end = (from + batch - 1).min(applied);
@@ -8003,6 +8008,18 @@ async fn report_lost(
         let page = crate::layout::tags_from_log(&value)
             .with_context(|| format!("extra tail of {} on {}", job.set_id, lane.node_id))?;
         rows.extend(page);
+        let commits = crate::link::query_logged(
+            &conn,
+            &lane.namespace,
+            &database,
+            &format!("SELECT items, <string> id AS id FROM _layout_commit:{from}..={end};"),
+        )
+        .await
+        .context("extra tail items")?;
+        items.extend(
+            items_from_commits(&commits)
+                .with_context(|| format!("extra tail of {} on {}", job.set_id, lane.node_id))?,
+        );
         from = end + 1;
     }
     let tags: Vec<String> = rows
@@ -8010,8 +8027,37 @@ async fn report_lost(
         .filter(|(lsn, tag)| *lsn > common && tag != HOLE_TAG && tag != BASE_TAG)
         .map(|(_, tag)| tag)
         .collect();
-    owner.lost(&job.set_id, &tags).await.context("lost")?;
+    owner
+        .lost(&job.set_id, &tags, &items)
+        .await
+        .context("lost")?;
     Ok(())
+}
+
+/// The `item` of every entry of the `_layout_commit` rows a range read
+/// returned (`SELECT items, <string> id AS id`), in lsn order, each commit's
+/// entries in commit order: what a discarded tail named, beside its tags
+/// (scale-audit M22, D16). A commit without `items` names none. `items` that
+/// is not a list is an error naming the commit, never read as empty (review
+/// H3). An entry without a string `item`, or with an empty one, names none.
+fn items_from_commits(value: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+    let mut items = Vec::new();
+    for row in crate::layout::log_rows(value)? {
+        let lsn = crate::link::log_row_lsn(row.get("id")).unwrap_or(0);
+        let entries = match row.get("items") {
+            None | Some(serde_json::Value::Null) => continue,
+            Some(serde_json::Value::Array(entries)) => entries,
+            Some(_) => anyhow::bail!("_layout_commit:{lsn} items are not a list"),
+        };
+        for entry in entries {
+            if let Some(item) = entry.get("item").and_then(|item| item.as_str()) {
+                if !item.is_empty() {
+                    items.push(item.to_string());
+                }
+            }
+        }
+    }
+    Ok(items)
 }
 
 /// First pause after a failed renew. Doubles up to the renew interval.
@@ -9096,5 +9142,50 @@ mod tests {
         }
         assert_eq!(ids, vec!["_repl_log:1", "_repl_log:2", "_repl_log:3"]);
         assert!(take_log_rows_rev(serde_json::json!("not rows")).is_err());
+    }
+
+    /// scale-audit M22: the items a discarded tail named come from its
+    /// `_layout_commit` rows in lsn order, a repeat kept, an empty `item` and
+    /// a commit without `items` naming none; a reply that is not rows, or
+    /// `items` that is not a list, is an error, never an empty tail.
+    #[test]
+    fn lost_items_come_from_the_layout_commits_in_lsn_order() {
+        let read = serde_json::json!([
+            {
+                "id": "_layout_commit:8",
+                "items": [
+                    {"key": 3, "item": "doc-c", "tag": "job", "rids": [], "delete": true},
+                    {"key": 4, "item": "", "tag": "job", "rids": [], "delete": false}
+                ],
+                "fence": 0
+            },
+            {
+                "id": "_layout_commit:7",
+                "items": [
+                    {"key": 1, "item": "doc-a", "tag": "job", "rids": [], "delete": false},
+                    {"key": 2, "item": "doc-a", "tag": "job", "rids": [], "delete": false}
+                ],
+                "fence": 0
+            },
+            {"id": "_layout_commit:9"}
+        ]);
+        assert_eq!(
+            items_from_commits(&read).unwrap(),
+            vec![
+                "doc-a".to_string(),
+                "doc-a".to_string(),
+                "doc-c".to_string()
+            ]
+        );
+        let none = Vec::<String>::new();
+        assert_eq!(items_from_commits(&serde_json::json!([])).unwrap(), none);
+        assert_eq!(items_from_commits(&serde_json::Value::Null).unwrap(), none);
+        assert!(items_from_commits(&serde_json::json!("not rows")).is_err());
+        let bad = serde_json::json!([{"id": "_layout_commit:7", "items": "doc-a"}]);
+        let err = items_from_commits(&bad).expect_err("items that is not a list");
+        assert!(
+            format!("{err:#}").contains("_layout_commit:7 items are not a list"),
+            "{err:#}"
+        );
     }
 }

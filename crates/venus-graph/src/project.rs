@@ -40,15 +40,19 @@ pub struct HeadingBlock {
 /// Schema for the commit set and for each shard set. `rebuild` and `lost` run
 /// only when the set is the commit set. Step 10 and step 13 call them.
 ///
-/// `lost(set, tags)` (step 13): the tags are the job ids of a divergent graph
-/// tail that was never acked. They are recorded and handed to `rerun` when
-/// one is set (a caller that re-runs fixture jobs), and with `jobs` the wiki's
-/// `graph_jobs` row is put back to `pending` so `serve` runs it again. The
-/// tags `hole` and `base` name no job and are skipped. A failed re-queue is
-/// logged and does not fail `lost`: the rebuild that called it goes on.
+/// `lost(set, tags, items)` (step 13): the tags are the job ids of a divergent
+/// graph tail that was never acked, and the items the `doc_id`s its commits
+/// named. The tags are recorded and handed to `rerun` when one is set (a
+/// caller that re-runs fixture jobs), and with `jobs` the wiki's `graph_jobs`
+/// row is put back to `pending` with the items merged into its
+/// `dirty_doc_ids`, so the documents are projected again (scale-audit M22,
+/// D16). The tags `hole` and `base` name no job and are skipped. A failed
+/// re-queue is logged and does not fail `lost`: the rebuild that called it
+/// goes on.
 #[derive(Default)]
 pub struct GraphOwner {
     lost: std::sync::Mutex<Vec<String>>,
+    lost_items: std::sync::Mutex<Vec<String>>,
     rerun: Option<tokio::sync::mpsc::UnboundedSender<(String, Vec<String>)>>,
     jobs: Option<sqlx::PgPool>,
 }
@@ -74,6 +78,14 @@ impl GraphOwner {
     pub fn lost_jobs(&self) -> Vec<String> {
         self.lost.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
+
+    /// Every item `lost` received beside the tags, in order (scale-audit M22).
+    pub fn lost_items(&self) -> Vec<String> {
+        self.lost_items
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
 }
 
 impl Owner for GraphOwner {
@@ -98,7 +110,12 @@ impl Owner for GraphOwner {
         })
     }
 
-    fn lost<'a>(&'a self, set: &'a str, tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
+    fn lost<'a>(
+        &'a self,
+        set: &'a str,
+        tags: &'a [String],
+        items: &'a [String],
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let Some(ws) = set.strip_prefix("graph:") else {
                 anyhow::bail!("lost runs on the commit set");
@@ -108,19 +125,29 @@ impl Owner for GraphOwner {
                 .filter(|tag| tag.as_str() != HOLE_TAG && tag.as_str() != BASE_TAG && !tag.is_empty())
                 .cloned()
                 .collect();
-            if jobs.is_empty() {
+            if jobs.is_empty() && items.is_empty() {
                 return Ok(());
             }
-            eprintln!("venus-graph: lost {set}: re-run {} job(s)", jobs.len());
+            eprintln!(
+                "venus-graph: lost {set}: re-run {} job(s), {} item(s)",
+                jobs.len(),
+                items.len()
+            );
             self.lost
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .extend(jobs.iter().cloned());
+            self.lost_items
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .extend(items.iter().cloned());
             if let Some(rerun) = &self.rerun {
-                let _ = rerun.send((set.to_string(), jobs.clone()));
+                if !jobs.is_empty() {
+                    let _ = rerun.send((set.to_string(), jobs.clone()));
+                }
             }
             if let Some(pool) = &self.jobs {
-                if let Err(err) = requeue(pool, ws).await {
+                if let Err(err) = requeue(pool, ws, items).await {
                     eprintln!("venus-graph: lost {set}: re-queue graph_jobs: {err:#}");
                 }
             }
@@ -129,19 +156,32 @@ impl Owner for GraphOwner {
     }
 }
 
-/// Put the wiki's `graph_jobs` row back to `pending`, keeping its sha, so the
-/// holder of `writer:{ws}` runs it again. A workspace id that is not a UUID
-/// has no row.
-async fn requeue(pool: &sqlx::PgPool, ws: &str) -> anyhow::Result<()> {
+/// Put the wiki's `graph_jobs` row back to `pending`, so the holder of
+/// `writer:{ws}` projects its documents again: the items a discarded tail
+/// named are merged into `dirty_doc_ids`, each once, beside the docs a newer
+/// flush already named, and the row's `wiki_sha` is kept (scale-audit M22,
+/// D16). A fresh row, when the flush that ran the lost job is gone, has no
+/// sha; `serve`'s loop leaves a row that names docs to a holder that projects
+/// them (`jobs::claim_sha_job`). A workspace id that is not a UUID has no row.
+async fn requeue(pool: &sqlx::PgPool, ws: &str, items: &[String]) -> anyhow::Result<()> {
     if uuid_like(ws) {
         crate::jobs::ensure_graph_jobs(pool).await?;
         sqlx::query(
             "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
-             VALUES ($1::uuid, '', '{}', 'pending')
+             VALUES (
+               $1::uuid, '',
+               (SELECT COALESCE(array_agg(DISTINCT id), ARRAY[]::text[]) FROM unnest($2::text[]) AS id),
+               'pending'
+             )
              ON CONFLICT (workspace_id) DO UPDATE
-               SET state = 'pending', owner = NULL, claimed_at = NULL, fence = NULL",
+               SET state = 'pending', owner = NULL, claimed_at = NULL, fence = NULL,
+                   dirty_doc_ids = (
+                     SELECT COALESCE(array_agg(DISTINCT id), ARRAY[]::text[])
+                     FROM unnest(graph_jobs.dirty_doc_ids || EXCLUDED.dirty_doc_ids) AS id
+                   )",
         )
         .bind(ws)
+        .bind(items)
         .execute(pool)
         .await
         .context("re-queue graph_jobs")?;

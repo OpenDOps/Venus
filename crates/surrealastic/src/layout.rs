@@ -5494,6 +5494,7 @@ mod tests {
             &'a self,
             _set: &'a str,
             _tags: &'a [String],
+            _items: &'a [String],
         ) -> crate::hooks::BoxFut<'a, anyhow::Result<()>> {
             Box::pin(async { Ok(()) })
         }

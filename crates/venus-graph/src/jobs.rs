@@ -59,7 +59,37 @@ pub async fn claim_job(
     workspace_id: &str,
     holder: &str,
 ) -> anyhow::Result<Option<GraphJob>> {
-    let job = sqlx::query_as::<_, (String, String, Vec<String>, i64, i32)>(
+    claim(pool, workspace_id, holder, false).await
+}
+
+/// The claim of `serve`'s loop, which has no documents to project: the
+/// pending row only when it names no doc (`dirty_doc_ids` is empty). A row
+/// that names docs, whether a flush's or a re-queued tail's, is left
+/// `pending` and unclaimed for a holder that projects them (scale-audit M22,
+/// D16): `record_sha` would delete it with its docs unprojected. `None` for
+/// such a row, as for no row at all.
+pub async fn claim_sha_job(
+    pool: &PgPool,
+    workspace_id: &str,
+    holder: &str,
+) -> anyhow::Result<Option<GraphJob>> {
+    claim(pool, workspace_id, holder, true).await
+}
+
+/// [`claim_job`] over every pending row, [`claim_sha_job`] over the ones that
+/// name no doc (`no_docs`).
+async fn claim(
+    pool: &PgPool,
+    workspace_id: &str,
+    holder: &str,
+    no_docs: bool,
+) -> anyhow::Result<Option<GraphJob>> {
+    let named_docs = if no_docs {
+        "AND cardinality(g.dirty_doc_ids) = 0"
+    } else {
+        ""
+    };
+    let job = sqlx::query_as::<_, (String, String, Vec<String>, i64, i32)>(&format!(
         "WITH lease AS (
            SELECT fence FROM repl_lease
            WHERE name = $1 AND holder = $2 AND lease_until > now()
@@ -69,6 +99,7 @@ pub async fn claim_job(
            FROM graph_jobs g
            WHERE g.workspace_id = $3::uuid
              AND g.state = 'pending'
+             {named_docs}
              AND (g.owner IS NULL
                OR g.owner = $2
                OR NOT EXISTS (SELECT 1 FROM repl_lease l
@@ -90,7 +121,7 @@ pub async fn claim_job(
                    g.dirty_doc_ids,
                    COALESCE(g.fence, 0) AS fence,
                    g.attempts",
-    )
+    ))
     .bind(lease_name(workspace_id))
     .bind(holder)
     .bind(workspace_id)

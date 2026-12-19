@@ -703,8 +703,22 @@ async fn divergent(env: &Env) {
     .await
     .expect("Divergent: lost was not called");
     assert_eq!(jobs, vec![job.clone()], "Divergent: lost got {jobs:?}");
+    // scale-audit M22: beside the tag, `lost` received the `doc_id`s the
+    // discarded commit named in its `_layout_commit` row.
+    let ids: Vec<String> = env.bodies.lock().unwrap()[&job]
+        .iter()
+        .map(|doc| doc.doc_id.clone())
+        .collect();
+    assert_eq!(
+        env.owner.lock().await.lost_items(),
+        ids,
+        "Divergent: lost did not get the items of the discarded commit"
+    );
     // Before the re-run, no copy of the reference holds the old body.
-    assert!(!log_tags(env, G0).await.contains(&job), "Divergent: the reference holds the old body");
+    assert!(
+        !log_tags(env, G0).await.contains(&job),
+        "Divergent: the reference holds the old body"
+    );
     let docs = env.bodies.lock().unwrap()[&job].clone();
     let rerun = {
         let layout = env.layout.lock().await;

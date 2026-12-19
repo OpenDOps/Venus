@@ -1547,6 +1547,8 @@ struct Rec {
     lost: AtomicUsize,
     rebuilds: AtomicUsize,
     tags: Mutex<Vec<Vec<String>>>,
+    /// The items each `lost` call received beside its tags (scale-audit M22).
+    items: Mutex<Vec<Vec<String>>>,
 }
 
 impl Owner for Rec {
@@ -1555,9 +1557,15 @@ impl Owner for Rec {
         Box::pin(async { Ok(()) })
     }
 
-    fn lost<'a>(&'a self, _set: &'a str, tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
+    fn lost<'a>(
+        &'a self,
+        _set: &'a str,
+        tags: &'a [String],
+        items: &'a [String],
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         self.lost.fetch_add(1, Ordering::Relaxed);
         self.tags.lock().unwrap().push(tags.to_vec());
+        self.items.lock().unwrap().push(items.to_vec());
         Box::pin(async { Ok(()) })
     }
 }
@@ -1725,6 +1733,7 @@ async fn divergent_write_rebuilds() {
         lost: AtomicUsize::new(0),
         rebuilds: AtomicUsize::new(0),
         tags: Mutex::new(Vec::new()),
+        items: Mutex::new(Vec::new()),
     });
     next.set_owner(Arc::clone(&hooks) as Arc<dyn Owner>);
     let next = Arc::new(next);
@@ -1846,6 +1855,7 @@ fn recording() -> Arc<Rec> {
         lost: AtomicUsize::new(0),
         rebuilds: AtomicUsize::new(0),
         tags: Mutex::new(Vec::new()),
+        items: Mutex::new(Vec::new()),
     })
 }
 
@@ -2061,7 +2071,12 @@ impl Owner for FieldOwner {
         Box::pin(async { Ok(()) })
     }
 
-    fn lost<'a>(&'a self, _set: &'a str, _tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
+    fn lost<'a>(
+        &'a self,
+        _set: &'a str,
+        _tags: &'a [String],
+        _items: &'a [String],
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         self.lost.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(()) })
     }
@@ -7146,6 +7161,13 @@ async fn a_behind_copy_does_not_lower_the_common_point() {
         vec![vec!["only-g".to_string()]],
         "lost received tags the set had already acked"
     );
+    // scale-audit M22: this tail is a `Writer::write` entry on a set no
+    // `Layout` wrote (no `_layout_commit` table): it names no item.
+    assert_eq!(
+        d.hooks.items.lock().unwrap().clone(),
+        vec![Vec::<String>::new()],
+        "a tail without layout commits named items"
+    );
     assert!(
         log_tag(&cluster, G, &d.database, 6)
             .await
@@ -7179,6 +7201,59 @@ async fn a_down_copy_does_not_skip_lost() {
         d.hooks.tags.lock().unwrap().clone(),
         vec![vec!["only-g".to_string()]],
         "lost received tags the set had already acked"
+    );
+    cluster.hold_snapshot_at(None);
+    divergent_ends(&cluster, d).await;
+}
+
+/// scale-audit M22 (D16). The discarded tail's commits name items in
+/// `_layout_commit` on the divergent copy: `lost` receives them beside the
+/// tags, in lsn order, so an owner that re-derives by item (Venus: a
+/// document at git HEAD) has the ids to re-run, not only the job tags. The
+/// shape of `a_behind_copy_does_not_lower_the_common_point`, with entry 6
+/// naming two items, one of them a delete.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn lost_hands_over_the_items_of_the_discarded_tail() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let d = live_divergent_over_a_down_copy(&cluster, false).await;
+    // The divergent copy's entry 6 is a layout commit naming two items, as
+    // `Layout::write` records it (`_layout_commit`, layout.rs `push_manifest`).
+    raw(
+        &cluster,
+        G.0,
+        G.1,
+        NS,
+        &d.database,
+        "DEFINE TABLE IF NOT EXISTS _layout_commit SCHEMAFULL;
+         DEFINE FIELD IF NOT EXISTS items ON _layout_commit FLEXIBLE TYPE array;
+         DEFINE FIELD IF NOT EXISTS fence ON _layout_commit TYPE option<int>;
+         UPSERT _layout_commit:6 CONTENT { items: [
+           { key: 1, item: 'doc-six', tag: 'only-g', rids: [], delete: false },
+           { key: 2, item: 'doc-seven', tag: 'only-g', rids: [], delete: true }
+         ], fence: 0 };",
+    )
+    .await
+    .unwrap();
+    cluster.hold_snapshot_at(Some(SnapshotStage::Export));
+    cluster.set_fault(&d.set_id, G.0, None);
+    wait_stage(&cluster, SnapshotStage::Export).await;
+    assert_eq!(
+        d.hooks.lost.load(Ordering::Relaxed),
+        1,
+        "lost was not called once"
+    );
+    assert_eq!(
+        d.hooks.tags.lock().unwrap().clone(),
+        vec![vec!["only-g".to_string()]],
+        "the tags"
+    );
+    assert_eq!(
+        d.hooks.items.lock().unwrap().clone(),
+        vec![vec!["doc-six".to_string(), "doc-seven".to_string()]],
+        "lost did not receive the items of _layout_commit:6"
     );
     cluster.hold_snapshot_at(None);
     divergent_ends(&cluster, d).await;

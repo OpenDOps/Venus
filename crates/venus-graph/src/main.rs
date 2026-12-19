@@ -42,7 +42,11 @@ async fn main() -> anyhow::Result<()> {
                     if layout.is_none() {
                         continue;
                     }
-                    match venus_graph::claim_job(&pool, ws, &holder).await {
+                    // This loop has no documents to project: it records the
+                    // sha of a row that names no doc, and leaves a row that
+                    // names docs pending for a holder that projects them
+                    // (scale-audit M22).
+                    match venus_graph::claim_sha_job(&pool, ws, &holder).await {
                         Ok(Some(job)) => match venus_graph::record_sha(&pool, &job, &holder).await {
                             Ok(sha) => eprintln!("graph_jobs {ws} {sha}"),
                             Err(err) => eprintln!("graph_jobs record {ws}: {err:#}"),
