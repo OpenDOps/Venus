@@ -333,7 +333,12 @@ impl Owner for Hooks {
         self.rebuilds.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
-    fn lost<'a>(&'a self, _set: &'a str, _tags: &'a [String]) -> BoxFut<'a, anyhow::Result<()>> {
+    fn lost<'a>(
+        &'a self,
+        _set: &'a str,
+        _tags: &'a [String],
+        _items: &'a [String],
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         self.lost.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }

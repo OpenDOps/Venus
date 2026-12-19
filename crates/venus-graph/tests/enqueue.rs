@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use sqlx::PgPool;
-use surrealastic::{Cluster, Config};
+use surrealastic::{Cluster, Config, Owner};
 // `apply` and `raw` are fault-only (scale-audit L9): `one_claim` uses both.
 #[cfg(feature = "fault")]
 use surrealastic::{apply, ApplyStatus, Body, Entry};
@@ -314,6 +314,187 @@ async fn claimed(pool: &PgPool, ws: &str) -> (Option<String>, i32, Option<i64>) 
         .fetch_one(pool)
         .await
         .expect("graph_jobs row")
+}
+
+/// scale-audit M22 (D16): `serve`'s loop has no documents to project, so a
+/// row whose `dirty_doc_ids` names docs — a re-queued tail's, or a flush's —
+/// is not the loop's to finish: it stays `pending`, unclaimed, for a holder
+/// that projects them (`run_job`, with documents), instead of being claimed
+/// and deleted by `record_sha` with its docs unprojected. A row that names
+/// no doc is claimed and recorded as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_serve_loop_leaves_a_row_that_names_docs() {
+    let _guard = LOCK.lock().await;
+    let world = world();
+    ready(world).await;
+    let pool = cluster_pool(&world.pg).await;
+    let ws = workspace();
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    set_lease(&pool, &lease_name(&ws), "serve-loop", 5).await;
+    // A re-queued row: no sha, the lost tail's docs.
+    sqlx::query(
+        "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
+         VALUES ($1::uuid, '', $2::text[], 'pending')",
+    )
+    .bind(&ws)
+    .bind(vec!["doca".to_string(), "docb".to_string()])
+    .execute(&pool)
+    .await
+    .expect("re-queued row");
+    // What `serve`'s loop does with the wiki's row (main.rs).
+    match venus_graph::claim_sha_job(&pool, &ws, "serve-loop").await {
+        Ok(Some(job)) => match record_sha(&pool, &job, "serve-loop").await {
+            Ok(sha) => eprintln!("graph_jobs {ws} {sha}"),
+            Err(err) => eprintln!("graph_jobs record {ws}: {err:#}"),
+        },
+        Ok(None) => {}
+        Err(err) => eprintln!("graph_jobs claim {ws}: {err:#}"),
+    }
+    let (state, owner, dirty): (String, Option<String>, Vec<String>) = sqlx::query_as(
+        "SELECT state, owner, dirty_doc_ids FROM graph_jobs WHERE workspace_id = $1::uuid",
+    )
+    .bind(&ws)
+    .fetch_one(&pool)
+    .await
+    .expect("the row that names docs survives the loop");
+    assert_eq!(
+        (state.as_str(), owner.as_deref()),
+        ("pending", None),
+        "the loop claimed the row that names docs"
+    );
+    assert_eq!(dirty, vec!["doca", "docb"], "the row lost its docs");
+    // A holder with documents (`run_job`) still takes the row.
+    let job = claim_job(&pool, &ws, "serve-loop")
+        .await
+        .expect("claim")
+        .expect("a holder with documents takes the row");
+    assert_eq!(job.dirty_doc_ids, vec!["doca", "docb"], "the claimed docs");
+    sqlx::query(
+        "UPDATE graph_jobs SET owner = NULL, claimed_at = NULL, fence = NULL
+         WHERE workspace_id = $1::uuid",
+    )
+    .bind(&ws)
+    .execute(&pool)
+    .await
+    .expect("release");
+    // A row that names no doc is the loop's: claimed, and recorded.
+    sqlx::query(
+        "UPDATE graph_jobs SET wiki_sha = 'sha-flush', dirty_doc_ids = '{}'
+         WHERE workspace_id = $1::uuid",
+    )
+    .bind(&ws)
+    .execute(&pool)
+    .await
+    .expect("a row without docs");
+    let job = venus_graph::claim_sha_job(&pool, &ws, "serve-loop")
+        .await
+        .expect("claim")
+        .expect("a row without docs is claimed");
+    assert_eq!(job.wiki_sha, "sha-flush", "the recorded sha");
+    assert_eq!(
+        record_sha(&pool, &job, "serve-loop").await.expect("record"),
+        "sha-flush"
+    );
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM graph_jobs WHERE workspace_id = $1::uuid")
+            .bind(&ws)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(left, 0, "a row without docs is recorded");
+}
+
+/// scale-audit M22 (D16): `lost` hands `requeue` the items of the discarded
+/// tail beside the job tags, and the wiki's `graph_jobs` row merges them into
+/// `dirty_doc_ids`, each doc once. A fresh row (the flush that ran the lost
+/// job is recorded and gone) has no sha. A newer row keeps its sha and the
+/// docs its flush named, and loses its claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_tail_requeues_its_docs() {
+    let _guard = LOCK.lock().await;
+    let world = world();
+    ready(world).await;
+    let pool = cluster_pool(&world.pg).await;
+    let ws = workspace();
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let owner = venus_graph::GraphOwner::with_jobs(pool.clone());
+    let set = format!("graph:{ws}");
+    // No row is left: the flush that ran the lost job is recorded and gone.
+    owner
+        .lost(
+            &set,
+            &["job-lost".to_string()],
+            &["docb".to_string(), "doca".to_string(), "docb".to_string()],
+        )
+        .await
+        .expect("lost");
+    assert_eq!(
+        graph_job_row(&pool, &ws).await,
+        (
+            "".to_string(),
+            "pending".to_string(),
+            None,
+            vec!["doca".to_string(), "docb".to_string()]
+        ),
+        "a fresh row names the lost docs, each once, and has no sha"
+    );
+    // A newer flush's row, claimed by its holder: the lost docs join the docs
+    // that flush named, its sha stays, and the claim goes.
+    sqlx::query("DELETE FROM graph_jobs WHERE workspace_id = $1::uuid")
+        .bind(&ws)
+        .execute(&pool)
+        .await
+        .expect("the first row is recorded");
+    sqlx::query(
+        "INSERT INTO graph_jobs (workspace_id, wiki_sha, dirty_doc_ids, state)
+         VALUES ($1::uuid, 'sha-new', ARRAY['docc']::text[], 'pending')",
+    )
+    .bind(&ws)
+    .execute(&pool)
+    .await
+    .expect("the newer row");
+    set_lease(&pool, &lease_name(&ws), "holder-new", 7).await;
+    let job = claim_job(&pool, &ws, "holder-new")
+        .await
+        .expect("claim")
+        .expect("the newer row is claimed");
+    assert_eq!(job.wiki_sha, "sha-new", "the newer flush's sha");
+    owner
+        .lost(
+            &set,
+            &["job-lost-2".to_string()],
+            &["doca".to_string(), "docc".to_string(), "docd".to_string()],
+        )
+        .await
+        .expect("lost again");
+    assert_eq!(
+        graph_job_row(&pool, &ws).await,
+        (
+            "sha-new".to_string(),
+            "pending".to_string(),
+            None,
+            vec!["doca".to_string(), "docc".to_string(), "docd".to_string()]
+        ),
+        "the lost docs join the newer flush's, each once; its sha stays; the claim goes"
+    );
+    assert_eq!(
+        owner.lost_jobs(),
+        vec!["job-lost".to_string(), "job-lost-2".to_string()],
+        "the job tags are still recorded"
+    );
+}
+
+/// `wiki_sha`, `state`, `owner`, and `dirty_doc_ids` (sorted) of the wiki's row.
+async fn graph_job_row(pool: &PgPool, ws: &str) -> (String, String, Option<String>, Vec<String>) {
+    let (sha, state, owner, mut dirty): (String, String, Option<String>, Vec<String>) = sqlx::query_as(
+        "SELECT wiki_sha, state, owner, dirty_doc_ids FROM graph_jobs WHERE workspace_id = $1::uuid",
+    )
+    .bind(ws)
+    .fetch_one(pool)
+    .await
+    .expect("graph_jobs row");
+    dirty.sort();
+    (sha, state, owner, dirty)
 }
 
 /// Review M6: a job that fails on a message `repeats` does not know (here
