@@ -487,8 +487,9 @@ pub fn db_reads(database: &str) -> u64 {
 /// `value` as a SurrealQL string literal. A single-quoted string escapes a
 /// backslash and a quote with a backslash; doubling a quote is a parse error
 /// in 2.x, so a password carrying `\` must not be quoted that way (M2's rule
-/// for operator strings, applied to the reader's).
-fn string_literal(value: &str) -> String {
+/// for operator strings, applied to the reader's and to the import password
+/// of the snapshot's `DEFINE USER`, scale-audit M2F).
+pub(crate) fn string_literal(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('\'');
     for c in value.chars() {
