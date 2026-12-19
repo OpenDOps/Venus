@@ -497,6 +497,10 @@ struct CopyRt {
     /// The lsn this copy's last catch-up job was refused at. A job refused
     /// at the same lsn again makes the copy `refused` (scale-audit M9).
     refused_replay: Option<i64>,
+    /// Set by `remove_copy` before the copy leaves the set. The catch-up job
+    /// on its lane keeps its own reference and stops at its next batch, as a
+    /// stopped writer's job does (scale-audit L16).
+    cancelled: Arc<AtomicBool>,
 }
 
 impl CopyRt {
@@ -611,6 +615,10 @@ struct CatchUp {
     /// The writer's `down` nodes. The job stops at its next batch once its
     /// node is in it.
     down: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The copy's own cancel flag (`CopyRt::cancelled`): placement removed
+    /// the copy while this job was queued or running, so it stops at its next
+    /// batch like a stopped one (scale-audit L16).
+    cancelled: Arc<AtomicBool>,
     /// Set once a snapshot switched this copy to the database built from the
     /// reference: the divergent database is gone (scale-audit M8).
     switched: Arc<AtomicBool>,
@@ -1078,6 +1086,7 @@ impl Writer {
                         peak,
                         common: None,
                         refused_replay: None,
+                        cancelled: Arc::new(AtomicBool::new(false)),
                     },
                 );
             }
@@ -1174,6 +1183,7 @@ impl Writer {
                     peak,
                     common: None,
                     refused_replay: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
                 },
             );
         }
@@ -3177,6 +3187,7 @@ impl Writer {
                 peak,
                 common: None,
                 refused_replay: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
         Ok(())
@@ -3206,11 +3217,14 @@ impl Writer {
     }
 
     /// Forget a copy that placement removed (step 12). Its lane ends when the
-    /// sender drops. The caller removes the row and the database.
+    /// sender drops. The caller removes the row and the database. A catch-up
+    /// job on the lane stops at its next batch (scale-audit L16).
     pub(crate) async fn remove_copy(&self, set_id: &str, node: &str) {
         let mut sets = self.sets.lock().await;
         if let Some(set) = sets.get_mut(set_id) {
-            set.copies.remove(node);
+            if let Some(copy) = set.copies.remove(node) {
+                copy.cancelled.store(true, Ordering::Relaxed);
+            }
             set.unseen.remove(node);
         }
         drop(sets);
@@ -3219,6 +3233,13 @@ impl Writer {
             .lock()
             .await
             .remove(&(set_id.to_string(), node.to_string()));
+    }
+
+    /// Test hook: forget a copy as `remove_copy` does once placement removed
+    /// its row. Its lane ends after the job it is running.
+    #[cfg(feature = "fault")]
+    pub async fn force_removed(&self, set_id: &str, node: &str) {
+        self.remove_copy(set_id, node).await;
     }
 
     /// Nodes the monitor calls `down` now. Replaces the previous set.
@@ -5872,6 +5893,7 @@ impl Mover {
                     rejected: Arc::clone(&self.rejected),
                     stopped: Arc::clone(&self.stopped),
                     down: Arc::clone(&self.down),
+                    cancelled: Arc::clone(&copy.cancelled),
                     switched: Arc::new(AtomicBool::new(false)),
                     reply: lane_tx,
                 }))
@@ -5996,6 +6018,7 @@ impl Mover {
                     rejected: Arc::clone(&self.rejected),
                     stopped: Arc::clone(&self.stopped),
                     down: Arc::clone(&self.down),
+                    cancelled: Arc::clone(&copy.cancelled),
                     switched: Arc::clone(&switched),
                     reply: lane_tx,
                 }))
@@ -6407,7 +6430,8 @@ impl Mover {
     /// `lagging` for the probe, save a copy that refused the same replayed
     /// entry twice: `refused`, for the repair ladder (scale-audit M9).
     /// `refused` stays refused. A `failed` copy that reached `to` was rebuilt
-    /// and is a live target again.
+    /// and is a live target again. A copy that left the set while the job ran
+    /// (scale-audit L16) is written nothing, backoff included.
     ///
     /// The copy's position is where the job found it (`reached`), never the
     /// job's `to`. A copy found above the head the writer issued holds
@@ -6580,19 +6604,28 @@ impl Mover {
                         return Err(err);
                     }
                 }
-                {
+                let present = {
                     let mut sets = self.sets.lock().await;
-                    if let Some(copy) = sets
+                    match sets
                         .get_mut(set_id)
                         .and_then(|set| set.copies.get_mut(node))
                     {
-                        copy.catching = false;
-                        if !refused_or_failed(&copy.state) {
-                            copy.state = "lagging".to_string();
+                        Some(copy) => {
+                            copy.catching = false;
+                            if !refused_or_failed(&copy.state) {
+                                copy.state = "lagging".to_string();
+                            }
+                            true
                         }
+                        None => false,
                     }
+                };
+                // A copy placement removed while the job ran gets no backoff
+                // (scale-audit L16): `remove_copy` cleared it, and an entry
+                // would hold back a copy placed on that node later.
+                if present {
+                    self.back_off(set_id, node).await;
                 }
-                self.back_off(set_id, node).await;
                 if transport(&err) {
                     self.cluster.disconnect(node).await;
                 }
@@ -6671,6 +6704,10 @@ const CATCH_UP_REFUSED: &str = "catch-up refused at lsn ";
 /// Start of a catch-up's error when its copy answered with data and is a
 /// recorded survivor of the restarted history (review D8, C2).
 const CATCH_UP_SURVIVOR: &str = "catch-up refused: survivor of the restarted history at lsn ";
+
+/// How a catch-up ends whose copy placement removed while it was queued or
+/// running (scale-audit L16). Not a transport error, nor a refusal.
+const CATCH_UP_CANCELLED: &str = "catch-up cancelled: copy removed from the set";
 
 fn catch_up_survivor(err: &anyhow::Error) -> bool {
     format!("{err:#}").contains(CATCH_UP_SURVIVOR)
@@ -7289,6 +7326,11 @@ impl LaneCopy {
     /// more than one batch ahead, replaying from `L0 + 1` (scale-audit D13);
     /// below that it replays from 1.
     async fn catch_up(&self, job: &CatchUp) -> anyhow::Result<i64> {
+        // The copy left the set while the job waited on its lane: nothing is
+        // read or sent for it (scale-audit L16).
+        if job.cancelled.load(Ordering::Relaxed) {
+            anyhow::bail!("{CATCH_UP_CANCELLED}");
+        }
         // Drop the previous job's ranges for this set. Production does not
         // compile the log; under `fault` only the current job is kept.
         #[cfg(feature = "fault")]
@@ -7440,6 +7482,9 @@ impl LaneCopy {
             if job.stopped.load(Ordering::Relaxed) {
                 anyhow::bail!("writer stopped");
             }
+            if job.cancelled.load(Ordering::Relaxed) {
+                anyhow::bail!("{CATCH_UP_CANCELLED}");
+            }
             if node_is_down(&job.down, &self.node_id) {
                 anyhow::bail!("node {} is down", self.node_id);
             }
@@ -7456,6 +7501,9 @@ impl LaneCopy {
             for (w_from, w_end) in windows {
                 if job.stopped.load(Ordering::Relaxed) {
                     anyhow::bail!("writer stopped");
+                }
+                if job.cancelled.load(Ordering::Relaxed) {
+                    anyhow::bail!("{CATCH_UP_CANCELLED}");
                 }
                 if node_is_down(&job.down, &self.node_id) {
                     anyhow::bail!("node {} is down", self.node_id);
@@ -7629,6 +7677,11 @@ impl LaneCopy {
             .await
             .then_some(())
             .context("writer stopped")?;
+        // A copy placement removed meanwhile is not exported for: the target
+        // is still unchanged here (scale-audit L16).
+        if job.cancelled.load(Ordering::Relaxed) {
+            anyhow::bail!("{CATCH_UP_CANCELLED}");
+        }
         let dump = crate::http::export(
             self.cluster.config(),
             source_url,
