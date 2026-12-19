@@ -7740,11 +7740,11 @@ impl LaneCopy {
         let ns = crate::guard::quote_ident(&self.namespace)?;
         let built_ident = crate::guard::quote_ident(&built)?;
         let import_user = crate::guard::quote_ident(&self.cluster.config().import_user)?;
-        let import_pass = self.cluster.config().import_password().replace('\'', "''");
+        let import_pass = crate::link::string_literal(self.cluster.config().import_password());
         crate::link::exec(
             &conn,
             &format!(
-                "USE NS {ns}; DEFINE USER IF NOT EXISTS {import_user} ON NAMESPACE PASSWORD '{import_pass}' ROLES OWNER; REMOVE DATABASE IF EXISTS {built_ident}; DEFINE DATABASE {built_ident};"
+                "USE NS {ns}; DEFINE USER IF NOT EXISTS {import_user} ON NAMESPACE PASSWORD {import_pass} ROLES OWNER; REMOVE DATABASE IF EXISTS {built_ident}; DEFINE DATABASE {built_ident};"
             ),
         )
         .await

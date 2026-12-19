@@ -851,6 +851,73 @@ async fn wiped_trimmed() {
     drop_set(&cluster, &database).await;
 }
 
+/// scale-audit M2F: `REPL_IMPORT_PASS` reaches the snapshot's `DEFINE USER`
+/// as an escaped SurrealQL string. A password with `'` and `\` is defined
+/// with exactly the configured value (the import signs in with it), and the
+/// import user then signs in over the namespace sign-in and reads the rebuilt
+/// copy. Before the fix the quote was doubled, which is not an escape in 2.x:
+/// the recreate was a parse error and the rebuild failed.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_snapshot_rebuilds_with_a_quoted_import_password() {
+    let _guard = lock();
+    // An earlier test may have restarted :28732; it must answer the rebuild.
+    wait_port(28732);
+    let pass = "p'w\\d";
+    // A user of this test's own: the definition is `IF NOT EXISTS`, and the
+    // suite's other snapshots define `_repl_import` with the default password.
+    let user = format!("_repl_import_{}", uuid_ish());
+    let mut cfg = config();
+    cfg.import_user = user.clone();
+    cfg.import_pass = pass.to_string();
+    let cluster = cluster_with(cfg).await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = cluster.claim(&set_id, "w").await.unwrap().unwrap();
+    trimmed_and_wiped(&cluster, &writer, &set_id, &database).await;
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging so catch-up will start");
+    writer
+        .catch_up(&set_id)
+        .await
+        .expect("the rebuild defines the import user with the configured password");
+    assert_eq!(cluster.snapshots(), 1, "exactly one snapshot");
+    until_in_sync(&cluster, &set_id, &database, 10).await;
+    copies_agree(&cluster, &set_id, &database, 10).await;
+    // The import user is defined on :28732 with exactly that password: it
+    // signs in by the namespace sign-in and reads the rebuilt copy.
+    let rebuilt = live(&cluster, B.0, &database).await;
+    let db = surrealdb::Surreal::new::<surrealdb::engine::remote::ws::Ws>((
+        "127.0.0.1:28732",
+        surrealdb::opt::Config::new(),
+    ))
+    .await
+    .expect("import user: dial :28732");
+    db.signin(surrealdb::opt::auth::Namespace {
+        namespace: NS,
+        username: user.as_str(),
+        password: pass,
+    })
+    .await
+    .expect("the import user is defined with the configured password (scale-audit M2F)");
+    db.use_ns(NS).await.expect("import user: ns");
+    db.use_db(&rebuilt).await.expect("import user: db");
+    // The last body of each of the seven rows `doc` writes over 1..=10.
+    let mut read = db
+        .query("SELECT VALUE n FROM item ORDER BY n;")
+        .await
+        .expect("import user: the read was sent");
+    let rows: Vec<i64> = read.take(0).unwrap();
+    assert_eq!(
+        rows,
+        vec![4, 5, 6, 7, 8, 9, 10],
+        "import user reads the rebuilt copy"
+    );
+    drop_set(&cluster, &database).await;
+}
+
 /// Wiped trimmed, but the only other copy is `refused`: catch-up must not
 /// snapshot from it.
 #[tokio::test]
