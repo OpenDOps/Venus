@@ -2543,6 +2543,167 @@ async fn a_restarted_commit_set_moves_the_shards_to_a_new_epoch() {
     drop(layout);
 }
 
+/// Releases `Layout::hold_queue_rebuild` when dropped, so a failed assertion
+/// does not leave every later open of the suite waiting on it.
+struct RebuildHold;
+
+impl Drop for RebuildHold {
+    fn drop(&mut self) {
+        Layout::hold_queue_rebuild(false);
+    }
+}
+
+/// scale-audit L6: an epoch flip opens the new epoch's copies `joining`, and
+/// they are `in_sync` once the open's queue rebuild is done. Held before it,
+/// their databases exist and hold no row: they are no read candidate and the
+/// router answers `behind`. Before the fix they read `in_sync` from the flip
+/// on, and a read of the new epoch returned no row from them with nothing to
+/// say so. After the open they are live targets: a commit lands on them and a
+/// read of the new epoch returns it.
+#[tokio::test]
+async fn a_flipped_epoch_opens_its_copies_joining_until_the_queue_rebuild_is_done() {
+    let _guard = gate().await;
+    let cluster = cluster().await;
+    let (layout, scratch) = scratch(
+        &cluster,
+        &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
+        None,
+        None,
+    )
+    .await;
+    for key in 0..4_i64 {
+        layout
+            .write(Body::new(), vec![row_item(key, &format!("k{key}"))])
+            .await
+            .unwrap();
+    }
+    drop(layout);
+    cluster
+        .expire_lease(&format!("writer:{}", scratch.db_id))
+        .await
+        .unwrap();
+    remove_database(&cluster, "g8000", node_url("g8000"), NS, &scratch.commit_db)
+        .await
+        .unwrap();
+    Layout::hold_queue_rebuild(true);
+    let _release = RebuildHold;
+    let mut flipped = Vec::new();
+    let (opened, ()) = tokio::join!(
+        Layout::open(cluster.clone(), &scratch.db_id, "next", None),
+        async {
+            until("the open stops before its queue rebuild", || async {
+                Layout::queue_rebuild_waiting()
+            })
+            .await;
+            let router = surrealastic::Router::start(cluster.clone()).await.unwrap();
+            for (index, shard) in scratch.shards.iter().enumerate() {
+                let next = shard_set_id(&scratch.db_id, 2, index as i32);
+                flipped.push(next.clone());
+                let copies = cluster.copies(&next).await.unwrap();
+                assert_eq!(copies.len(), 2, "{next} has no copies");
+                for copy in &copies {
+                    assert_eq!(
+                        copy.state, "joining",
+                        "{next} on {} reads {} before anything was replayed",
+                        copy.node_id, copy.state
+                    );
+                    assert_eq!(
+                        copy.database,
+                        format!("{}__e2", shard.database),
+                        "{next} on {} does not name the new epoch's database",
+                        copy.node_id
+                    );
+                    let rows = raw(
+                        &cluster,
+                        &copy.node_id,
+                        node_url(&copy.node_id),
+                        NS,
+                        &copy.database,
+                        "SELECT * FROM row;",
+                    )
+                    .await
+                    .unwrap();
+                    assert!(
+                        !rows.contains("row:"),
+                        "{next} on {} holds rows before the replay: {rows}",
+                        copy.node_id
+                    );
+                }
+                let candidates = router.candidate_nodes(&next).await;
+                assert!(
+                    candidates.is_empty(),
+                    "{next}: empty copies are read candidates: {candidates:?}"
+                );
+                let read = router
+                    .read_set(
+                        &next,
+                        "SELECT * FROM row",
+                        None,
+                        None,
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                assert_eq!(
+                    read,
+                    Err("behind".to_string()),
+                    "{next}: a read of the new epoch answered from empty copies"
+                );
+            }
+            Layout::hold_queue_rebuild(false);
+        }
+    );
+    let layout = opened.expect("open after the flip");
+    let router = surrealastic::Router::start(cluster.clone()).await.unwrap();
+    for next in &flipped {
+        let states: Vec<String> = cluster
+            .copies(next)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|copy| copy.state)
+            .collect();
+        assert_eq!(states, vec!["in_sync", "in_sync"], "{next} after the open");
+        assert_eq!(
+            router.candidate_nodes(next).await.len(),
+            2,
+            "{next}: the in_sync copies are no read candidates"
+        );
+    }
+    let after = layout.read("SELECT * FROM row", None).await.unwrap();
+    assert!(
+        !after.rows.contains("row:") && after.partial.is_empty(),
+        "the new epoch is not open empty: {after:?}"
+    );
+    layout
+        .write(Body::new(), vec![row_item(9, "fresh")])
+        .await
+        .unwrap();
+    until("the new epoch takes the new commit", || {
+        let layout = &layout;
+        async move {
+            layout
+                .read("SELECT * FROM row", None)
+                .await
+                .is_ok_and(|read| read.rows.contains("row:9"))
+        }
+    })
+    .await;
+    for shard in &scratch.shards {
+        for node in &shard.nodes {
+            let _ = remove_database(
+                &cluster,
+                node,
+                node_url(node),
+                NS,
+                &format!("{}__e2", shard.database),
+            )
+            .await;
+        }
+    }
+    finish(&cluster, &scratch).await;
+    drop(layout);
+}
+
 /// A read with `min_commit` past every copy's cursor is `behind`, though
 /// every copy is in sync and answers. The check used to be swallowed:
 /// `Layout::read` skipped the statement that threw, and both scripts read the
