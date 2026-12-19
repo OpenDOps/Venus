@@ -104,6 +104,10 @@ struct Inner {
     /// and `cached_lag` reads the shard as unknown until then — and the pump
     /// rebuilds the shard once a commit copy answers (scale-audit M10).
     rebuild_waiting: tokio::sync::Mutex<BTreeMap<i32, (u32, Instant, String)>>,
+    /// This open moved the layout to a new epoch (review H7). The new epoch's
+    /// copies were opened `joining`, and the queue rebuild makes them
+    /// `in_sync` once a shard is at the head (scale-audit L6).
+    flipped: bool,
     /// Test hook: the pump skips its ticks while this is set.
     pump_held: AtomicBool,
     /// Test hooks: a refill waits after reading `L0` while `refill_held` is set,
@@ -411,6 +415,7 @@ impl Layout {
         // even idempotent DDL. The writer reads each copy's position before
         // `ensure`; a database that does not exist yet reads as 0.
         let mut tries = 0;
+        let mut flipped = false;
         let (writer, schemas, homes) = loop {
             let mut writer = cluster
                 .claim(&row.commit_set, holder)
@@ -428,6 +433,7 @@ impl Layout {
                 && shard_history(&cluster, &row).await != Some(false)
             {
                 row = flip_epoch(&cluster, &row).await?;
+                flipped = true;
             }
             let schemas = ensure_schema(&cluster, &row, owner.as_ref()).await?;
             let mut homes = HashMap::new();
@@ -486,6 +492,7 @@ impl Layout {
             probes: tokio::sync::Mutex::new(HashMap::new()),
             cursors: tokio::sync::Mutex::new(HashMap::new()),
             rebuild_waiting: tokio::sync::Mutex::new(BTreeMap::new()),
+            flipped,
             pump_held: AtomicBool::new(false),
             refill_held: AtomicBool::new(false),
             refill_waiting: AtomicBool::new(false),
@@ -3217,10 +3224,38 @@ impl Inner {
         // When no copy answers (the search pool is down), the open goes on:
         // the queue holds the commits for the pump (review M3).
         let set_id = shard_set_id(&db.db_id, db.epoch, shard);
-        if let Err(err) = self.replay_tail(&set_id).await {
-            eprintln!("surrealastic: replay {set_id} for the queue: {err:#}");
+        match self.replay_tail(&set_id).await {
+            // The replay reached the head: a copy the epoch flip opened as
+            // `joining` is `in_sync` (scale-audit L6).
+            Ok(()) => self.opened_copies_in_sync(shard).await,
+            Err(err) => eprintln!("surrealastic: replay {set_id} for the queue: {err:#}"),
         }
         Ok(())
+    }
+
+    /// The queue rebuild found `shard` at the head — nothing to replay, or the
+    /// replay reached it — so a copy this open's epoch flip opened as
+    /// `joining` is `in_sync` (scale-audit L6): in the writer's memory and in
+    /// `repl_copy`, where placement's `ack` promotion counts it. Only a
+    /// flipped epoch's copies: a `joining` copy placement added is filled by
+    /// its catch-up, and `replay_tail` writes a tail onto it without what came
+    /// before. The replay moved only the copy's `_layout:cursor`; its
+    /// `_repl:state` is where the claim read it, 0 on a new epoch, and the
+    /// pump's pass over the queued commits moves it from there.
+    async fn opened_copies_in_sync(&self, shard: i32) {
+        if !self.flipped {
+            return;
+        }
+        let db = self.db.lock().await.clone();
+        let set_id = shard_set_id(&db.db_id, db.epoch, shard);
+        let Ok(copies) = self.cluster.copies(&set_id).await else {
+            return;
+        };
+        for copy in copies {
+            if copy.state == "joining" {
+                self.writer.align_copy(&set_id, &copy.node_id, 0, 0).await;
+            }
+        }
     }
 
     /// The shards whose queue rebuild the open gave up on and whose back-off
@@ -3943,9 +3978,16 @@ async fn ensure_one(
 /// goes on — a search copy that misses its bound does not take the writer
 /// down. Only the claim before it may fail the open (scale-audit M10).
 async fn rebuild_queue(inner: &Inner) {
+    #[cfg(feature = "fault")]
+    queue_rebuild_hold_point().await;
     let db = inner.db.lock().await.clone();
     let head = inner.writer.head(&db.commit_set).await;
     if head == 0 {
+        // Nothing to replay: every shard is at the head, and a copy the epoch
+        // flip opened as `joining` is `in_sync` from here (scale-audit L6).
+        for shard in 0..span(&db) {
+            inner.opened_copies_in_sync(shard).await;
+        }
         return;
     }
     let source = async {
@@ -4191,6 +4233,36 @@ impl Layout {
     pub fn commit_source_holds() -> u64 {
         SOURCE_HOLDS.load(Ordering::Relaxed)
     }
+
+    /// Test hook: the open's queue rebuild stops before it touches a shard,
+    /// until `hold_queue_rebuild(false)`; `queue_rebuild_waiting` says so.
+    /// Process-wide, as `hold_commit_source`: the hook is read before the
+    /// layout is returned, and the live suites open one layout at a time.
+    pub fn hold_queue_rebuild(hold: bool) {
+        QUEUE_REBUILD_HELD.store(hold, Ordering::Relaxed);
+    }
+
+    /// Test hook: the open's queue rebuild is waiting on `hold_queue_rebuild`.
+    pub fn queue_rebuild_waiting() -> bool {
+        QUEUE_REBUILD_WAITING.load(Ordering::Relaxed)
+    }
+}
+
+/// Test hooks (fault builds) of `hold_queue_rebuild`: whether the open's queue
+/// rebuild is held, and whether it is waiting.
+#[cfg(feature = "fault")]
+static QUEUE_REBUILD_HELD: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "fault")]
+static QUEUE_REBUILD_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Where `rebuild_queue` waits while it is held, raising `queue_rebuild_waiting`.
+#[cfg(feature = "fault")]
+async fn queue_rebuild_hold_point() {
+    while QUEUE_REBUILD_HELD.load(Ordering::Relaxed) {
+        QUEUE_REBUILD_WAITING.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    QUEUE_REBUILD_WAITING.store(false, Ordering::Relaxed);
 }
 
 /// The items of one `_layout_commit` row. An entry that is not an item is an
@@ -4650,9 +4722,12 @@ fn epoch_database(database: &str, epoch: i32) -> String {
 
 /// Move the layout to the next epoch (review H7). Each shard set of the new
 /// epoch has the same nodes, pool, namespace, copies, and ack as the one it
-/// replaces, and a database of its own. The sets are written first and the
-/// epoch last, so a crash in between leaves the layout on the old epoch and
-/// the next open moves it again. Readers follow `layout_db.epoch`.
+/// replaces, and a database of its own. Its copies open `joining`: the queue
+/// rebuild makes them `in_sync` once the shard is at the head, so no read
+/// goes to a database that is still empty (scale-audit L6). The sets are
+/// written first and the epoch last, so a crash in between leaves the layout
+/// on the old epoch and the next open moves it again. Readers follow
+/// `layout_db.epoch`.
 async fn flip_epoch(cluster: &Cluster, row: &LayoutRow) -> anyhow::Result<LayoutRow> {
     let next = row.epoch + 1;
     for shard in 0..span(row) {
@@ -4669,7 +4744,7 @@ async fn flip_epoch(cluster: &Cluster, row: &LayoutRow) -> anyhow::Result<Layout
             .await?;
         for copy in copies {
             cluster
-                .upsert_copy(&set_id, &copy.node_id, "in_sync")
+                .upsert_copy(&set_id, &copy.node_id, "joining")
                 .await?;
         }
     }
