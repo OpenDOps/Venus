@@ -34,6 +34,8 @@ async fn query_live() {
     merged_words(&env).await;
     without_lease(&env).await;
     heading_keys(&env).await;
+    // The four scenarios below use `Router`'s test hooks (fault-only, L9).
+    #[cfg(feature = "fault")]
     one_doc(&env).await;
     graph_floor(&env).await;
     exact_lookup(&env).await;
@@ -41,10 +43,13 @@ async fn query_live() {
     failover(&env).await;
     hedge(&env).await;
     short_cursor(&env).await;
+    #[cfg(feature = "fault")]
     hedge_error_keeps_primary(&env).await;
     failover_only(&env).await;
     fresh_read(&env).await;
+    #[cfg(feature = "fault")]
     fresh_words(&env).await;
+    #[cfg(feature = "fault")]
     partial(&env).await;
     pack_lag(&env).await;
     cancel_releases(&env).await;
@@ -143,6 +148,7 @@ async fn without_lease(env: &Env) {
     assert_eq!(out.lagging, None, "Without lease");
 }
 
+#[cfg(feature = "fault")]
 async fn one_doc(env: &Env) {
     let other = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC1));
     let home = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard_of(DOC0));
@@ -483,6 +489,7 @@ async fn short_cursor(env: &Env) {
     );
 }
 
+#[cfg(feature = "fault")]
 async fn hedge_error_keeps_primary(env: &Env) {
     settle(env).await;
     env.router.testing_reset().await;
@@ -597,6 +604,7 @@ async fn fresh_read(env: &Env) {
     let _ = env.layout.catch_up(&set).await;
 }
 
+#[cfg(feature = "fault")]
 async fn fresh_words(env: &Env) {
     settle(env).await;
     {
@@ -687,6 +695,7 @@ async fn fresh_words(env: &Env) {
     env.router.testing_reset().await;
 }
 
+#[cfg(feature = "fault")]
 async fn partial(env: &Env) {
     settle(env).await;
     let shard = shard_of(DOC1);

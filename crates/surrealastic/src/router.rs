@@ -140,6 +140,7 @@ impl Router {
     /// Test hook: keep the cached map as it is, ignoring notices and the
     /// timed reload, until `false`. A scenario that needs reads to meet copies
     /// the map still calls `in_sync` sets it around the race.
+    #[cfg(feature = "fault")]
     pub fn freeze_map(&self, frozen: bool) {
         self.inner.frozen.store(frozen, Ordering::Relaxed);
     }
@@ -197,6 +198,7 @@ impl Router {
     /// Point every cached copy of this set at `url`. Postgres is not written.
     /// A map reload keeps the override. Both search nodes hold every shard, so a
     /// node pause cannot take one shard down.
+    #[cfg(feature = "fault")]
     pub async fn testing_copy_urls(&self, set_id: &str, url: &str) {
         self.inner
             .overrides
@@ -209,6 +211,7 @@ impl Router {
 
     /// Point one node's cached copies at `url`. Postgres is not written.
     /// A map reload keeps the override.
+    #[cfg(feature = "fault")]
     pub async fn testing_node_url(&self, node_id: &str, url: &str) {
         self.inner
             .node_urls

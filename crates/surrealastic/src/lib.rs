@@ -35,6 +35,7 @@ pub use writer::{built_database, Writer, BASE_TAG, HOLE_TAG};
 
 /// Guarded write against one copy. The writer fans this out. Tests use it for
 /// the replies a single copy gives: `already`, `gap`, `divergent`.
+#[cfg(feature = "fault")]
 pub async fn apply(
     cluster: &Cluster,
     node_id: &str,
@@ -88,6 +89,9 @@ pub async fn explain_log(
     link::explain_log(&conn, namespace, database, from, to).await
 }
 
+/// Any statement on one copy, as root. Tests use it to read and change a
+/// copy directly; nothing in a release build does (review L9).
+#[cfg(feature = "fault")]
 pub async fn raw(
     cluster: &Cluster,
     node_id: &str,

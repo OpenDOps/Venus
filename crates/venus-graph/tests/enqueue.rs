@@ -10,7 +10,10 @@ use std::thread;
 use std::time::Duration;
 
 use sqlx::PgPool;
-use surrealastic::{apply, ApplyStatus, Body, Cluster, Config, Entry};
+use surrealastic::{Cluster, Config};
+// `apply` and `raw` are fault-only (scale-audit L9): `one_claim` uses both.
+#[cfg(feature = "fault")]
+use surrealastic::{apply, ApplyStatus, Body, Entry};
 use venus_graph::{
     claim_job, commit_set_id, ensure_wiki, graph_database, lease_name, migrate_allocation,
     record_sha, run_job, set_node_url, write_job, Doc, GRAPH_JOBS_DDL, SURREAL_IMAGE,
@@ -76,6 +79,7 @@ async fn cluster_down() {
 
 /// Two workers: one holds the writer lease. The other's writes are fenced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(feature = "fault")]
 async fn one_claim() {
     let _guard = LOCK.lock().await;
     let world = world();

@@ -191,13 +191,17 @@ pub async fn open_writer_with(
 
 /// Lease holder name of this process, for `writer:{ws}` and `monitor`. A lease
 /// claim by the same holder is a renewal, so two processes must never share
-/// one. `VENUS_GRAPH_HOLDER` wins when set. Otherwise host, pid, and the start
-/// time in nanoseconds: in containers every process is often pid 1, and a
-/// restarted container keeps its hostname (step 11 review, issue 2).
+/// one. The name is the head, the host, the pid, and the start time in
+/// nanoseconds: `VENUS_GRAPH_HOLDER` is the head when set, `venus-graph`
+/// otherwise (scale-audit L9: a configured name alone is shared by every
+/// process that sets it). In containers every process is often pid 1, and a
+/// restarted container keeps its hostname (step 11 review, issue 2). The
+/// start time is read once per process, so two calls here agree.
 pub fn holder_name(configured: Option<&str>, host: Option<&str>) -> String {
-    if let Some(name) = configured.map(str::trim).filter(|name| !name.is_empty()) {
-        return name.to_string();
-    }
+    let head = configured
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("venus-graph");
     let host = host
         .map(str::trim)
         .filter(|host| !host.is_empty())
@@ -209,11 +213,18 @@ pub fn holder_name(configured: Option<&str>, host: Option<&str>) -> String {
                 .filter(|text| !text.is_empty())
         })
         .unwrap_or_else(|| "host".to_string());
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|at| at.as_nanos())
-        .unwrap_or(0);
-    format!("venus-graph-{host}-{}-{started:x}", std::process::id())
+    format!("{head}-{host}-{}-{:x}", std::process::id(), started_at())
+}
+
+/// This process's start nonce: nanoseconds since the epoch at the first call.
+fn started_at() -> u128 {
+    static STARTED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|at| at.as_nanos())
+            .unwrap_or(0)
+    })
 }
 
 /// Layouts this process holds, the router started with them, and the
@@ -671,9 +682,11 @@ fn lease_held(err: &anyhow::Error) -> bool {
 mod holder_tests {
     use super::holder_name;
 
+    /// The configured name is the head of the holder name, trimmed.
     #[test]
     fn configured_name_wins() {
-        assert_eq!(holder_name(Some(" serve-a "), Some("box")), "serve-a");
+        let name = holder_name(Some(" serve-a "), Some("box"));
+        assert!(name.starts_with("serve-a-box-"), "{name}");
         assert_ne!(holder_name(Some(""), Some("box")), "");
     }
 
@@ -687,6 +700,59 @@ mod holder_tests {
         assert!(b.starts_with("venus-graph-node-b-"), "{b}");
         assert!(a.contains(&format!("-{}-", std::process::id())), "{a}");
         assert_ne!(a, b);
+    }
+
+    /// scale-audit L9: a configured name is the head of a per-process name,
+    /// not the whole of it: `claim_lease` takes the same holder as a renewal,
+    /// so two processes with one `VENUS_GRAPH_HOLDER` would both be the
+    /// writer. The tail is the unconfigured branch's (host, pid, start nonce),
+    /// and two calls from one process agree: a process renews its own lease.
+    #[test]
+    fn configured_name_is_per_process() {
+        let a = holder_name(Some("ops"), Some("box"));
+        assert_eq!(
+            a,
+            holder_name(Some("ops"), Some("box")),
+            "one process, one name"
+        );
+        let bare = holder_name(None, Some("box"));
+        let tail = bare.strip_prefix("venus-graph").expect("the default head");
+        assert_eq!(
+            a,
+            format!("ops{tail}"),
+            "the configured name carries the per-process tail"
+        );
+    }
+
+    /// The child side of `two_processes_one_configured_name`: prints this
+    /// process's name. Ignored: the parent runs it in a process of its own.
+    #[test]
+    #[ignore]
+    fn holder_child() {
+        println!("HOLDER={}", holder_name(Some("ops"), Some("box")));
+    }
+
+    /// scale-audit L9: two processes with one configured name get two names.
+    /// The second process is this test binary run again (`holder_child`).
+    #[test]
+    fn two_processes_one_configured_name() {
+        let mine = holder_name(Some("ops"), Some("box"));
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "project::holder_tests::holder_child",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn holder_child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let theirs = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("HOLDER="))
+            .unwrap_or_else(|| panic!("the child did not print its name: {stdout}"));
+        assert_ne!(mine, theirs, "two processes, one name: {mine}");
     }
 }
 

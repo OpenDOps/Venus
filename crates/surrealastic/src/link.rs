@@ -441,6 +441,9 @@ pub async fn run_body(
     Ok(())
 }
 
+/// Guarded write against one copy, for the crate's test-only `apply` (review
+/// L9). The writer goes through `apply_past_the_gate` instead.
+#[cfg(feature = "fault")]
 pub async fn apply(
     conn: &Conn,
     namespace: &str,

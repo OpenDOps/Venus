@@ -1009,6 +1009,13 @@ impl Cluster {
         store::copy_state_writes()
     }
 
+    /// Test hook: the next `count` writes of a copy's state fail as a Postgres
+    /// error would (review L9).
+    #[cfg(feature = "fault")]
+    pub fn fail_copy_states(&self, count: u64) {
+        store::fail_copy_states(count);
+    }
+
     /// Test hook: snapshots this process has started.
     #[cfg(feature = "fault")]
     pub fn snapshots(&self) -> u64 {
