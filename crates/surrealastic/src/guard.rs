@@ -50,10 +50,61 @@ pub enum ApplyStatus {
 /// it is a body error (review M5).
 pub(crate) const FIRST_BODY_STATEMENT: usize = 9;
 
+/// The variables [`script`] binds itself. A body parameter with one of these
+/// names is refused: bound after the guard's, it would overwrite it.
+const BOUND_BY_THE_GUARD: &[&str] = &[
+    "lsn",
+    "prev",
+    "prev_fence",
+    "fence",
+    "wfence",
+    "tag",
+    "at",
+    "logstmts",
+    "digest",
+];
+
+/// SurrealQL for one guarded write. The body is spliced as its own statements.
+/// Two fences: `$wfence` (the sending writer's) is checked against `_repl:state.fence`;
+/// `$fence` (the entry's own) goes on the log row and into `applied_fence`. A live
+/// write sends them equal. Catch-up after a takeover keeps the entry's fence.
+///
+/// The log row's `body` is `$logstmts` (the statements) and a `params` object
+/// the server builds from the parameters the body's own statements already
+/// bind, so the request carries each parameter once, not once for the body
+/// and once more for the log row (scale-audit M13). Every write of the script
+/// ends with `RETURN NONE`, like every write the builder emits: SurrealDB 2.x
+/// answers a write with the row it wrote when it runs outside a transaction
+/// (a refill's or a replay's body does, through `run_body`). Inside this
+/// transaction 2.7.0 reports the transaction's value alone, two results for
+/// the whole script whatever the body.
 pub fn script(namespace: &str, database: &str, entry: &Entry) -> anyhow::Result<String> {
     let ns = quote_ident(namespace)?;
     let db = quote_ident(database)?;
-    let body = entry.body.sql();
+    let body = entry.body.sql_text();
+    // Each name is spliced into the script, so it may only be an identifier,
+    // and a body parameter is bound after the guard's own, so it may not be
+    // one of theirs (a logged body with such a name would overwrite the
+    // guard's `$lsn`, say): either is refused here, before anything runs.
+    // The builder names parameters `p<n>`.
+    let mut params = String::new();
+    for key in entry.body.params().keys() {
+        let identifier = !key.is_empty()
+            && !key.starts_with(|c: char| c.is_ascii_digit())
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !identifier {
+            anyhow::bail!("body parameter {key:?} is not an identifier");
+        }
+        if BOUND_BY_THE_GUARD.contains(&key.as_str()) {
+            anyhow::bail!("body parameter {key:?} is bound by the guard");
+        }
+        if !params.is_empty() {
+            params.push_str(", ");
+        }
+        params.push_str(key);
+        params.push_str(": $");
+        params.push_str(key);
+    }
     Ok(format!(
         r#"
 USE NS {ns} DB {db};
@@ -83,11 +134,11 @@ IF $sl > $prev OR $saf != $prev_fence {{
 UPSERT type::thing("_repl_log", $lsn) CONTENT {{
     fence: $fence,
     tag: $tag,
-    body: $logbody,
+    body: {{ statements: $logstmts, params: {{ {params} }} }},
     digest: $digest,
     at: <datetime> $at
-}};
-UPDATE _repl:state SET fence = $wfence, applied_lsn = $lsn, applied_fence = $fence;
+}} RETURN NONE;
+UPDATE _repl:state SET fence = $wfence, applied_lsn = $lsn, applied_fence = $fence RETURN NONE;
 RETURN {{ status: "ok", applied_lsn: $lsn, applied_fence: $fence }};
 COMMIT TRANSACTION;
 "#
@@ -242,6 +293,70 @@ mod tests {
             lookup < compare && compare < refuse && refuse < raise && raise < reply,
             "{already}"
         );
+    }
+
+    /// scale-audit M13: the log row's `body` is built on the server from the
+    /// parameters the body's statements already bind, so the request carries
+    /// each parameter once; the guard's own writes end with `RETURN NONE`,
+    /// like the body's. A parameter name that is not an identifier, or one
+    /// the guard binds itself, is refused before anything runs.
+    #[test]
+    fn the_log_row_body_is_derived_on_the_server() {
+        let entry = |body| Entry {
+            lsn: 1,
+            prev: 0,
+            prev_fence: 0,
+            fence: 1,
+            tag: "t".into(),
+            at: "2026-12-19T00:00:00Z".into(),
+            body,
+        };
+        let text = script(
+            "ns",
+            "db",
+            &entry(
+                Body::new()
+                    .upsert("row:1", json!({ "n": 1 }))
+                    .upsert("row:2", json!({ "n": 2 })),
+            ),
+        )
+        .expect("script");
+        assert!(
+            text.contains("body: { statements: $logstmts, params: { p0: $p0, p1: $p1 } }"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("logbody"),
+            "the parameters are not bound a second time for the log row"
+        );
+        assert!(
+            text.contains(
+                "at: <datetime> $at\n} RETURN NONE;\nUPDATE _repl:state SET fence = $wfence, applied_lsn = $lsn, applied_fence = $fence RETURN NONE;"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "\nUPSERT row:1 CONTENT $p0 RETURN NONE;\nUPSERT row:2 CONTENT $p1 RETURN NONE;\n"
+            ),
+            "{text}"
+        );
+        let text = script("ns", "db", &entry(Body::new())).expect("the hole's script");
+        assert!(
+            text.contains("body: { statements: $logstmts, params: {  } }"),
+            "{text}"
+        );
+        for name in ["not an identifier", "1abc", "", "lsn", "digest", "logstmts"] {
+            let body = Body::from_logged(&json!({
+                "statements": ["UPSERT row:1 CONTENT $x;"],
+                "params": { name: 1 }
+            }))
+            .expect("a logged body");
+            assert!(
+                script("ns", "db", &entry(body)).is_err(),
+                "{name:?} was spliced in"
+            );
+        }
     }
 
     #[test]

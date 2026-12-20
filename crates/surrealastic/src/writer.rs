@@ -3808,7 +3808,9 @@ impl Writer {
     }
 
     pub async fn write(&self, set_id: &str, body: Body, tag: &str) -> anyhow::Result<i64> {
-        crate::body::accept_sql(&body.sql())?;
+        // The body rule runs here, once per entry: every copy's send asks the
+        // same body again and gets the cached verdict (scale-audit M13).
+        body.check()?;
         if self.stopped.load(Ordering::Relaxed) {
             anyhow::bail!("writer stopped");
         }

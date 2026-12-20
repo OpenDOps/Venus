@@ -7647,3 +7647,130 @@ async fn a_late_divergent_reply_fails_a_copy_not_behind_the_lsn() {
     cluster.hold_snapshot_at(None);
     late_divergent_ends(&cluster, &set_id, &database, writer, fence).await;
 }
+
+/// scale-audit M13. The body rule runs once per entry, at `Writer::write`:
+/// every copy's send used to run it again on the same text. The log row's
+/// `body` is derived on the server from the bound parameters and reads back
+/// as the body that was sent. And the reply of a guarded write is measured
+/// with the builder's `RETURN NONE` and without it: SurrealDB 2.7.0 reports a
+/// transaction's value, not the results of the statements inside it, so the
+/// guarded write's reply is a few dozen bytes either way (the rows come back
+/// only for a body that runs outside the transaction, as a refill's or a
+/// replay's does through `run_body`).
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_guarded_write_reply_does_not_echo_the_body() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 2).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    // Eight rows of 64 KiB: 512 KiB of parameters.
+    let text = "x".repeat(64 * 1024);
+    let mut body = Body::new();
+    for i in 0..8 {
+        body = body.upsert(
+            &format!("item:{i}"),
+            serde_json::json!({ "n": i, "text": text }),
+        );
+    }
+    let bytes = 8 * 64 * 1024;
+    let runs_before = cluster.accept_sql_calls();
+    let text_before = cluster.reply_text_bytes();
+    let results_before = cluster.reply_results();
+    let lsn = writer
+        .write(&set_id, body.clone(), "t")
+        .await
+        .expect("write");
+    assert_eq!(lsn, 1);
+    let reply = cluster.reply_text_bytes() - text_before;
+    let results = cluster.reply_results() - results_before;
+    let runs = cluster.accept_sql_calls() - runs_before;
+    eprintln!(
+        "M13: one guarded write of a {bytes}-byte body to two copies, RETURN NONE: {reply} bytes of reply in {results} results; the body rule ran {runs} times"
+    );
+    assert_eq!(
+        runs, 1,
+        "the body rule ran once per copy, not once per entry"
+    );
+    assert!(
+        reply < 4096,
+        "the reply echoed the body: {reply} bytes for a {bytes}-byte body"
+    );
+    assert!(
+        results < 8,
+        "a transaction reports its value, not one result per statement: {results} results"
+    );
+    until_in_sync(&cluster, &set_id, &database, 1).await;
+    for (node, url) in [A, B] {
+        let held = raw(
+            &cluster,
+            node,
+            url,
+            NS,
+            &database,
+            "SELECT count() FROM item GROUP ALL;",
+        )
+        .await
+        .unwrap();
+        assert!(held.contains('8'), "{node}: {held}");
+    }
+    // The log row carries the statements and the parameters, though the
+    // request bound each parameter once.
+    let logged = sql_json(
+        B,
+        &format!("USE NS {NS} DB `{database}`; SELECT VALUE body FROM ONLY _repl_log:1;"),
+    );
+    let read_back = Body::from_logged(&logged).expect("a logged body");
+    assert_eq!(read_back.sql(), body.sql(), "the log row's statements");
+    assert_eq!(
+        read_back.params(),
+        body.params(),
+        "the log row's parameters"
+    );
+    assert_eq!(read_back.digest(), body.digest(), "the log row's digest");
+
+    // The same statements as an earlier release logged them, without the
+    // clause, applied to one copy: the comparison the issue asked for.
+    let fence = writer.fence();
+    let old = Body::from_logged(&serde_json::json!({
+        "statements": (0..8)
+            .map(|i| format!("UPSERT item:{i} CONTENT $p{i};"))
+            .collect::<Vec<_>>(),
+        "params": (0..8)
+            .map(|i| (format!("p{i}"), serde_json::json!({ "n": i, "text": text })))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
+    }))
+    .expect("a logged body");
+    let text_before = cluster.reply_text_bytes();
+    let results_before = cluster.reply_results();
+    let reply = apply(
+        &cluster,
+        A.0,
+        A.1,
+        NS,
+        &database,
+        &Entry {
+            lsn: 2,
+            prev: 1,
+            prev_fence: fence,
+            fence,
+            tag: "old".into(),
+            at: "2026-12-19T00:00:00Z".into(),
+            body: old,
+        },
+    )
+    .await
+    .expect("the earlier release's body applies");
+    assert!(matches!(reply.status, ApplyStatus::Ok), "{reply:?}");
+    let echoed = cluster.reply_text_bytes() - text_before;
+    let old_results = cluster.reply_results() - results_before;
+    eprintln!(
+        "M13: the same body without RETURN NONE, on one copy: {echoed} bytes of reply in {old_results} results"
+    );
+    assert!(
+        echoed < 4096,
+        "without the clause the guarded write's reply is as small: {echoed} bytes"
+    );
+    drop_set(&cluster, &database).await;
+}

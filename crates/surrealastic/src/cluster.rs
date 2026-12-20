@@ -1055,6 +1055,29 @@ impl Cluster {
         crate::link::db_reads(database)
     }
 
+    /// Test hook: the replies guarded writes got on this thread, as the text
+    /// of every result, in bytes, and how many results they held (scale-audit
+    /// M13). Fault builds only.
+    #[cfg(feature = "fault")]
+    pub fn reply_text_bytes(&self) -> u64 {
+        let _ = self;
+        crate::link::reply_text_bytes()
+    }
+
+    #[cfg(feature = "fault")]
+    pub fn reply_results(&self) -> u64 {
+        let _ = self;
+        crate::link::reply_results()
+    }
+
+    /// Test hook: how many times the body rule ran on this thread, once per
+    /// body it accepts or refuses (scale-audit M13). Fault builds only.
+    #[cfg(feature = "fault")]
+    pub fn accept_sql_calls(&self) -> u64 {
+        let _ = self;
+        crate::body::accept_sql_calls()
+    }
+
     /// Test hook: most snapshots that ran into `node` at once.
     #[cfg(feature = "fault")]
     pub fn builds_peak(&self, node: &str) -> u32 {
