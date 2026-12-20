@@ -861,8 +861,9 @@ pub async fn set_copy_position(
 }
 
 /// Store multiple copies' positions for one set in a single batched UPDATE,
-/// only while `holder` still holds the set's lease at `fence`.
-/// Returns the number of rows updated.
+/// only while `holder` still holds the set's lease at `fence`. The rows the
+/// UPDATE can change are locked first in `node_id` order, the order
+/// `remove_copy_row` locks a set's rows in. Returns the number of rows updated.
 pub async fn set_copy_positions(
     pool: &PgPool,
     set_id: &str,
@@ -881,6 +882,25 @@ pub async fn set_copy_positions(
     }
     let node_ids: Vec<&str> = updates.iter().map(|(n, _)| n.as_str()).collect();
     let applied: Vec<i64> = updates.iter().map(|(_, a)| *a).collect();
+    // The listed rows, locked in `node_id` order before the UPDATE (scale-audit
+    // M21F). The UPDATE alone locked them as its plan visited them: in the
+    // list's order when `unnest` leads the join, in the table's physical order
+    // when a scan of `repl_copy` leads. A removal locks the set's rows in
+    // `node_id` order, so a sweep holding one row and waiting for another
+    // could meet a removal holding that one and waiting for the first: a lock
+    // cycle, which Postgres breaks by aborting one of the two. The UPDATE
+    // reaches no other row of the set (a copy row inserted in between is
+    // taken last, after these).
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM repl_copy
+          WHERE set_id = $1 AND node_id = ANY($2)
+          ORDER BY node_id FOR UPDATE",
+    )
+    .bind(set_id)
+    .bind(&node_ids)
+    .fetch_all(&mut *tx)
+    .await
+    .context("lock copy rows")?;
     let changed = sqlx::query(
         "UPDATE repl_copy c
             SET applied_lsn = u.applied_lsn

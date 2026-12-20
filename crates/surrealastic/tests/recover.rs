@@ -8135,3 +8135,269 @@ async fn two_copy_removals_at_once_keep_the_last_copy() {
         );
     }
 }
+
+/// The position sweep locks the copy rows it updates in `node_id` order, the
+/// order `remove_copy_row` locks them in, before its UPDATE (scale-audit M21F).
+/// The UPDATE alone locked them as its plan visited them: in the order of the
+/// `unnest` list when it leads the join (the plan here, a function scan leading
+/// a nested loop), in the physical order of `repl_copy` when that leads. A
+/// removal holding the first row in `node_id` order and waiting for a second,
+/// and a sweep holding the second and waiting for the first, is a lock cycle:
+/// Postgres aborts one of them after `deadlock_timeout`. Postgres only: the
+/// lease is claimed by hand, the copies exist nowhere but `repl_copy`. The
+/// rows are inserted last to first in `node_id` order and the sweep's list is
+/// reversed the same way: whichever side the plan leads with, the old
+/// statement meets the rows last first.
+///
+/// A transaction by hand holds the first row, the one a removal locks first.
+/// The sweep, on another connection, must wait there and hold no other row of
+/// the set meanwhile: a `FOR UPDATE NOWAIT` on each from the holding
+/// transaction must succeed.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn position_sweep_waits_on_the_first_copy_row_in_node_id_order() {
+    const NODES: [&str; 3] = ["m21f-a", "m21f-b", "m21f-c"];
+    const SWEEP: &str = "m21f-sweep";
+    let _guard = lock();
+    surrealastic::migrate(&world().pg).await.expect("migrate");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&world().pg)
+        .await
+        .expect("pool");
+    // The sweep's pool: a bound on its wait and a name to find it by.
+    let sweep_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "SELECT set_config('lock_timeout', '10s', false),
+                            set_config('application_name', $1, false)",
+                )
+                .bind(SWEEP)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect(&world().pg)
+        .await
+        .expect("sweep pool");
+    let holder = "m21f";
+    let lease = format!("writer:m21f_{}", std::process::id());
+    surrealastic::ensure_lease(&pool, &lease)
+        .await
+        .expect("ensure lease");
+    let (fence, _) = surrealastic::claim_lease(&pool, &lease, holder, 120.0)
+        .await
+        .expect("claim lease")
+        .expect("the lease is free");
+    let set_id = format!("m21f_{}", std::process::id());
+    for (at, node) in NODES.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO repl_node (node_id, pool, url, zone, state)
+             VALUES ($1, 'search', $2, 'z1', 'up') ON CONFLICT (node_id) DO NOTHING",
+        )
+        .bind(node)
+        .bind(format!("http://127.0.0.1:1/{at}"))
+        .execute(&pool)
+        .await
+        .expect("node");
+    }
+    sqlx::query(
+        "INSERT INTO repl_set (set_id, pool, namespace, database, copies, ack, lease)
+         VALUES ($1, 'search', $2, $3, 3, 2, $4)",
+    )
+    .bind(&set_id)
+    .bind(NS)
+    .bind(&set_id)
+    .bind(&lease)
+    .execute(&pool)
+    .await
+    .expect("set");
+    // Last to first in `node_id` order: the physical order is the reverse.
+    sqlx::query(
+        "INSERT INTO repl_copy (set_id, node_id, state)
+         VALUES ($1, 'm21f-c', 'in_sync'), ($1, 'm21f-b', 'in_sync'), ($1, 'm21f-a', 'in_sync')",
+    )
+    .bind(&set_id)
+    .execute(&pool)
+    .await
+    .expect("copies");
+    // The plans, for the record: which order each statement's rows come in.
+    let (first, mid, last) = (NODES[0], NODES[1], NODES[2]);
+    let plans: [(&str, String); 4] = [
+        (
+            "the sweep's UPDATE",
+            format!(
+                "EXPLAIN (COSTS OFF) UPDATE repl_copy c SET applied_lsn = u.applied_lsn
+                   FROM unnest(ARRAY['{last}', '{mid}', '{first}']::text[],
+                               ARRAY[1, 2, 3]::bigint[]) AS u(node_id, applied_lsn)
+                  WHERE c.set_id = '{set_id}' AND c.node_id = u.node_id
+                    AND c.applied_lsn <> u.applied_lsn"
+            ),
+        ),
+        (
+            "the removal's SELECT",
+            format!(
+                "EXPLAIN (COSTS OFF) SELECT 1 FROM repl_copy
+                  WHERE set_id = '{set_id}' ORDER BY node_id FOR UPDATE"
+            ),
+        ),
+        (
+            "park_set's UPDATE",
+            format!(
+                "EXPLAIN (COSTS OFF) UPDATE repl_copy SET reason = NULL
+                  WHERE set_id = '{set_id}' AND reason = 'parked'"
+            ),
+        ),
+        (
+            "the sweep's pre-lock",
+            format!(
+                "EXPLAIN (COSTS OFF) SELECT 1 FROM repl_copy
+                  WHERE set_id = '{set_id}'
+                    AND node_id = ANY(ARRAY['{last}', '{mid}', '{first}']::text[])
+                  ORDER BY node_id FOR UPDATE"
+            ),
+        ),
+    ];
+    for (what, sql) in &plans {
+        let lines: Vec<String> = sqlx::query_scalar(sql)
+            .fetch_all(&pool)
+            .await
+            .expect("explain");
+        eprintln!("M21F: {what}:");
+        for line in &lines {
+            eprintln!("M21F:   {line}");
+        }
+    }
+    // A removal's first row, held by hand.
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM repl_copy WHERE set_id = $1 AND node_id = $2 FOR UPDATE",
+    )
+    .bind(&set_id)
+    .bind(first)
+    .fetch_one(&mut *held)
+    .await
+    .expect("hold the first row");
+    // The sweep's list, reversed like the rows.
+    let updates: Vec<(String, i64)> = [(last, 1), (mid, 2), (first, 3)]
+        .iter()
+        .map(|&(node, applied)| (node.to_string(), applied))
+        .collect();
+    let sweep = {
+        let set_id = set_id.clone();
+        let lease = lease.clone();
+        let updates = updates.clone();
+        tokio::spawn(async move {
+            surrealastic::set_copy_positions(&sweep_pool, &set_id, &updates, &lease, holder, fence)
+                .await
+        })
+    };
+    // Wait until the sweep waits on the row.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_waiting = false;
+    while Instant::now() < deadline {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE application_name = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(SWEEP)
+        .fetch_one(&pool)
+        .await
+        .expect("waiting");
+        if waiting > 0 {
+            saw_waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Which other rows of the set the sweep holds while it waits. A NOWAIT
+    // that fails aborts the transaction: each one sits in a savepoint.
+    let mut took = Vec::new();
+    for node in [mid, last] {
+        sqlx::query("SAVEPOINT m21f")
+            .execute(&mut *held)
+            .await
+            .expect("savepoint");
+        let got = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM repl_copy WHERE set_id = $1 AND node_id = $2 FOR UPDATE NOWAIT",
+        )
+        .bind(&set_id)
+        .bind(node)
+        .fetch_one(&mut *held)
+        .await;
+        match got {
+            Ok(_) => {
+                sqlx::query("RELEASE SAVEPOINT m21f")
+                    .execute(&mut *held)
+                    .await
+                    .expect("release savepoint");
+                eprintln!("M21F: while it waited on {first}, the sweep did not hold {node}");
+            }
+            Err(err) => {
+                let locked = err
+                    .as_database_error()
+                    .is_some_and(|err| err.code().as_deref() == Some("55P03"));
+                sqlx::query("ROLLBACK TO SAVEPOINT m21f")
+                    .execute(&mut *held)
+                    .await
+                    .expect("rollback to savepoint");
+                assert!(locked, "FOR UPDATE NOWAIT on {node}: {err}");
+                eprintln!("M21F: while it waited on {first}, the sweep held {node}: {err}");
+                took.push(node);
+            }
+        }
+    }
+    held.rollback().await.expect("release");
+    let written = sweep.await.expect("sweep task").expect("the sweep");
+    eprintln!(
+        "M21F: the sweep waited: {saw_waiting}; it held {took:?} while it waited; it wrote {written} rows"
+    );
+    let stored: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT node_id, applied_lsn FROM repl_copy WHERE set_id = $1 ORDER BY node_id",
+    )
+    .bind(&set_id)
+    .fetch_all(&pool)
+    .await
+    .expect("positions");
+    sqlx::query("DELETE FROM repl_copy WHERE set_id = $1")
+        .bind(&set_id)
+        .execute(&pool)
+        .await
+        .expect("copies gone");
+    sqlx::query("DELETE FROM repl_set WHERE set_id = $1")
+        .bind(&set_id)
+        .execute(&pool)
+        .await
+        .expect("set gone");
+    sqlx::query("DELETE FROM repl_lease WHERE name = $1")
+        .bind(&lease)
+        .execute(&pool)
+        .await
+        .expect("lease gone");
+    sqlx::query("DELETE FROM repl_node WHERE node_id = ANY($1)")
+        .bind(Vec::from(NODES))
+        .execute(&pool)
+        .await
+        .expect("nodes gone");
+    assert!(
+        saw_waiting,
+        "the sweep did not wait on {first}, the row held before it"
+    );
+    assert!(
+        took.is_empty(),
+        "while it waited on {first} the sweep already held {took:?}: it locks the rows in the order its plan visits them"
+    );
+    assert_eq!(written, 3, "rows the sweep wrote");
+    assert_eq!(
+        stored,
+        vec![
+            (first.to_string(), 3),
+            (mid.to_string(), 2),
+            (last.to_string(), 1)
+        ]
+    );
+}
