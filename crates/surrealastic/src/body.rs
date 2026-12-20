@@ -21,6 +21,20 @@ pub struct Body {
     sql: OnceLock<String>,
     digest: OnceLock<String>,
     rule: OnceLock<Result<(), String>>,
+    /// The byte lengths `split_bytes` and `commit_chunks` ask per item and
+    /// per piece, counted once by a walk that allocates nothing (scale-audit
+    /// L12): no body is serialised to be measured.
+    sizes: OnceLock<Sizes>,
+}
+
+/// What a body measures: its statements' text, its parameters as the JSON
+/// `serde_json` writes them, and its statements as the JSON strings they are
+/// inside `logged()`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sizes {
+    sql: usize,
+    params_json: usize,
+    statements_json: usize,
 }
 
 impl PartialEq for Body {
@@ -162,8 +176,9 @@ impl Body {
     }
 
     /// Object stored in a log row or an item row: the statements and their
-    /// parameters.
+    /// parameters. One copy of the body's bytes, counted (scale-audit L12).
     pub fn logged(&self) -> Value {
+        note_body_copies(usize::from(!self.statements.is_empty()));
         serde_json::json!({
             "statements": self.statements,
             "params": self.params,
@@ -188,6 +203,7 @@ impl Body {
         self.sql = OnceLock::new();
         self.digest = OnceLock::new();
         self.rule = OnceLock::new();
+        self.sizes = OnceLock::new();
     }
 
     /// Rebuild a body that was stored in a log row or an item row. A value
@@ -315,16 +331,26 @@ impl Body {
     }
 
     /// Splice another body, rebinding its parameters so names do not clash.
-    pub fn append(mut self, other: &Body) -> Self {
+    /// The other body is cloned; a body the caller no longer needs goes in
+    /// with [`Body::append_body`], which copies nothing.
+    pub fn append(self, other: &Body) -> Self {
+        note_body_copies(usize::from(!other.is_empty()));
+        self.append_body(other.clone())
+    }
+
+    /// [`Body::append`] for a body taken by value: its parameters are moved,
+    /// not copied (scale-audit L12). Only the statements are rebuilt, their
+    /// parameter names renamed.
+    pub fn append_body(mut self, other: Body) -> Self {
         self.invalidate();
         let base = self.statements.len();
         let mut map = std::collections::HashMap::new();
-        for (key, value) in &other.params {
-            let bound = self.bind(value.clone());
-            map.insert(key.clone(), bound);
+        for (key, value) in other.params {
+            let bound = self.bind(value);
+            map.insert(key, bound);
         }
-        for statement in &other.statements {
-            self.statements.push(rename_params(statement, &map));
+        for statement in other.statements {
+            self.statements.push(rename_params(&statement, &map));
         }
         for &b in &other.boundaries {
             let pos = base + b;
@@ -343,12 +369,51 @@ impl Body {
         &self.statements
     }
 
+    /// The statements' text plus the parameters as JSON: what an entry
+    /// measures against the entry limit. Counted once per body by a walk
+    /// that allocates nothing (scale-audit L12); `split_bytes` and
+    /// `commit_chunks` ask per item and per piece.
     pub(crate) fn byte_len(&self) -> u32 {
-        let sql: usize = self.statements.iter().map(String::len).sum();
-        let params = serde_json::to_vec(&self.params)
-            .map(|bytes| bytes.len())
-            .unwrap_or(0);
-        sql.saturating_add(params).min(u32::MAX as usize) as u32
+        let sizes = self.sizes();
+        sizes
+            .sql
+            .saturating_add(sizes.params_json)
+            .min(u32::MAX as usize) as u32
+    }
+
+    /// The bytes `logged()` serialises to: what `pack_items` caps a pack by.
+    /// Counted like [`Body::byte_len`].
+    pub(crate) fn logged_len(&self) -> u32 {
+        let sizes = self.sizes();
+        // Around the two parts: `{`, `"statements":`, `,`, `"params":`, `}`,
+        // whichever order `json!` writes the keys in.
+        const LOGGED_AROUND: usize = 1 + 13 + 1 + 9 + 1;
+        sizes
+            .statements_json
+            .saturating_add(sizes.params_json)
+            .saturating_add(LOGGED_AROUND)
+            .min(u32::MAX as usize) as u32
+    }
+
+    fn sizes(&self) -> &Sizes {
+        self.sizes.get_or_init(|| Sizes {
+            sql: self
+                .statements
+                .iter()
+                .fold(0, |n, statement| n.saturating_add(statement.len())),
+            params_json: object_len(&self.params),
+            // `[`, each statement as a JSON string, a comma between, `]`.
+            statements_json: self
+                .statements
+                .iter()
+                .enumerate()
+                .map(|(at, statement)| {
+                    usize::from(at > 0)
+                        .saturating_add(2)
+                        .saturating_add(escaped_len(statement))
+                })
+                .fold(2, usize::saturating_add),
+        })
     }
 
     /// Cut a body into pieces that each fit `max_bytes`. When document
@@ -398,7 +463,7 @@ impl Body {
                 current = one;
                 current_bytes = one_bytes;
             } else {
-                current = current.append(&one);
+                current = current.append_body(one);
                 current_bytes = current_bytes.saturating_add(one_bytes).saturating_add(1);
             }
         }
@@ -433,6 +498,35 @@ thread_local! {
 #[cfg(feature = "fault")]
 pub(crate) fn accept_sql_calls() -> u64 {
     RULE_RUNS.with(|runs| runs.get())
+}
+
+// How many times a body's bytes were copied on this thread: the value
+// `logged()` builds, a serialisation taken only to measure, the parameters of
+// a body appended by reference, an item cloned on its way to a shard
+// (scale-audit L12). Fault builds only, per thread like `RULE_RUNS`: the
+// layout's chunking, grouping, packing and shard-body functions run on the
+// caller's thread.
+#[cfg(feature = "fault")]
+thread_local! {
+    static BODY_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `copies` copies of a body's bytes (scale-audit L12). Nothing is
+/// counted in a build without `fault`.
+#[inline]
+pub(crate) fn note_body_copies(copies: usize) {
+    #[cfg(feature = "fault")]
+    BODY_COPIES.with(|counted| counted.set(counted.get() + copies as u64));
+    #[cfg(not(feature = "fault"))]
+    let _ = copies;
+}
+
+/// The copies of body bytes counted on this thread so far (fault builds;
+/// the tests are its only readers).
+#[cfg(feature = "fault")]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn body_copies() -> u64 {
+    BODY_COPIES.with(|copies| copies.get())
 }
 
 /// Refuse a body that would not give the same result on every copy.
@@ -847,6 +941,78 @@ fn sorted(value: &Value) -> Value {
     }
 }
 
+/// The bytes `serde_json` writes for `value`, compact: counted, never
+/// written (scale-audit L12). Exactly `to_vec(value).len()`, by the rules
+/// `serde_json` escapes by: `"` and `\` as two bytes, the five escapes it
+/// writes short (`\b`, `\f`, `\n`, `\r`, `\t`) as two, every other control
+/// character as `\u00XX`, and everything else as its UTF-8. A number is its
+/// `Display` text, which `itoa` and `zmij` format into a stack buffer.
+fn json_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(number) => number_len(number),
+        Value::String(text) => escaped_len(text).saturating_add(2),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(at, item)| usize::from(at > 0).saturating_add(json_len(item)))
+            .fold(2, usize::saturating_add),
+        Value::Object(map) => object_len(map),
+    }
+}
+
+/// The bytes of a JSON object: `{`, each `"key":value`, a comma between, `}`.
+fn object_len(map: &Map<String, Value>) -> usize {
+    map.iter()
+        .enumerate()
+        .map(|(at, (key, value))| {
+            usize::from(at > 0)
+                .saturating_add(escaped_len(key))
+                .saturating_add(3)
+                .saturating_add(json_len(value))
+        })
+        .fold(2, usize::saturating_add)
+}
+
+fn escaped_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .fold(0, usize::saturating_add)
+}
+
+/// The digits `serde_json` writes for `number`: its `Display` text, written
+/// into a stack buffer. A JSON number is at most 24 bytes; a longer text
+/// would only leave the count at the buffer's size.
+fn number_len(number: &serde_json::Number) -> usize {
+    struct Digits {
+        buf: [u8; 64],
+        len: usize,
+    }
+    impl std::fmt::Write for Digits {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let end = self.len + text.len();
+            if end > self.buf.len() {
+                return Err(std::fmt::Error);
+            }
+            self.buf[self.len..end].copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut digits = Digits {
+        buf: [0; 64],
+        len: 0,
+    };
+    let _ = std::fmt::Write::write_fmt(&mut digits, format_args!("{number}"));
+    digits.len
+}
+
 fn record_id(id: &str) -> anyhow::Result<String> {
     if !is_record_id(id) {
         bail!("record id must be table:key, got {id}");
@@ -943,6 +1109,119 @@ mod tests {
                 .unwrap();
             assert_eq!(joined.params()[name], json!({"v": value}), "{statement}");
         }
+    }
+
+    /// scale-audit L12: `append_body` takes the other body by value and
+    /// renames its parameters as `append` does; nothing of the other body's
+    /// parameters is copied, and the cloning form gives the same body.
+    #[cfg(feature = "fault")]
+    #[test]
+    fn append_body_moves_the_other_body_and_renames_its_parameters() {
+        let make = || {
+            Body::new()
+                .upsert("row:a", json!({"v": "a"}))
+                .upsert("row:b", json!({"v": "b"}))
+        };
+        let mut target = Body::new();
+        target.bind_value(json!("first"));
+        let before = crate::body::body_copies();
+        let joined = target.append_body(make());
+        assert_eq!(crate::body::body_copies() - before, 0, "append_body copies");
+        for (row, value) in [("row:a", "a"), ("row:b", "b")] {
+            let statement = joined
+                .statements
+                .iter()
+                .find(|s| s.contains(row))
+                .expect(row);
+            let name = statement
+                .split('$')
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert_eq!(joined.params()[name], json!({"v": value}), "{statement}");
+        }
+        let mut again = Body::new();
+        again.bind_value(json!("first"));
+        let by_reference = again.append(&make());
+        assert_eq!(by_reference.params(), joined.params());
+        assert_eq!(by_reference.sql_text(), joined.sql_text());
+    }
+
+    /// scale-audit L12: `byte_len` and `logged_len` are counted by a walk
+    /// that allocates nothing and copy nothing, and equal what was serialised
+    /// to measure before: the statements' text plus `to_vec(params)`, and
+    /// `logged().to_string()`.
+    #[cfg(feature = "fault")]
+    #[test]
+    fn byte_len_and_logged_len_are_the_serialisation_and_copy_nothing() {
+        let mut bodies = vec![Body::new()];
+        for f in [
+            0.0,
+            -0.0,
+            1.0,
+            0.1,
+            -2.5,
+            1e15,
+            1e16,
+            1e300,
+            1e-7,
+            5e-324,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            2.2250738585072014e-308,
+            std::f64::consts::PI,
+            std::f64::consts::E,
+            0.1_f64 + 0.2,
+        ] {
+            bodies.push(Body::new().upsert("row:f", json!({ "f": f })));
+        }
+        bodies.push(Body::new().upsert(
+            "row:1",
+            json!({
+                "s": "quote \" backslash \\ newline \n tab \t ctrl \u{1f} del \u{7f} unicode é☃ 😀 slash / 'single'",
+                "i": i64::MIN, "u": u64::MAX, "neg": -3, "zero": 0,
+                "arr": [1, [2, 3], [], [[[]]]],
+                "obj": { "a": {}, "b": null, "c": true, "d": false, "": "", "\"k\"": 1 },
+                "nested": { "x": [{ "y": [null, "z"] }] },
+            }),
+        ));
+        bodies.push(
+            Body::new()
+                .upsert("row:2", json!({ "p": "x".repeat(1000) }))
+                .boundary()
+                .upsert("row:3", json!({ "q": ["a", "b"] })),
+        );
+        bodies.push(
+            Body::new()
+                .statement("LET $s = \"quote \\ back\";")
+                .expect("let")
+                .upsert("row:4", json!({ "n": 1 }))
+                .append_body(Body::new().upsert("row:5", json!({ "m": [1.0, -2.5] }))),
+        );
+        for body in &bodies {
+            let serialised = body.statements.iter().map(String::len).sum::<usize>()
+                + serde_json::to_vec(&body.params).unwrap().len();
+            let before = crate::body::body_copies();
+            assert_eq!(body.byte_len() as usize, serialised, "{:?}", body.params);
+            let logged = body.logged().to_string().len();
+            assert_eq!(body.logged_len() as usize, logged, "{:?}", body.params);
+            assert_eq!(
+                crate::body::body_copies() - before,
+                u64::from(!body.statements.is_empty()),
+                "only the test's own logged() copies; measuring copies nothing"
+            );
+            assert_eq!(body.byte_len() as usize, serialised, "asked twice");
+        }
+        // A builder method resets the counts.
+        let mut body = Body::new().upsert("row:1", json!({ "n": 1 }));
+        let small = body.byte_len();
+        body = body.upsert("row:2", json!({ "pad": "x".repeat(100) }));
+        let serialised = body.statements.iter().map(String::len).sum::<usize>()
+            + serde_json::to_vec(&body.params).unwrap().len();
+        assert!(body.byte_len() > small);
+        assert_eq!(body.byte_len() as usize, serialised);
     }
 
     /// review H3: a logged body whose `params` is not an object is refused,
@@ -1106,7 +1385,7 @@ mod tests {
             .expect("a write with its own clause");
         assert_eq!(own.sql(), "UPSERT row:c SET n = 1 RETURN AFTER;");
         let built = upsert
-            .append(&relate)
+            .append_body(relate)
             .delete_range("row", 1, 4)
             .delete("row:b")
             .statement("DELETE row:c;")

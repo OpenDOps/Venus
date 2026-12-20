@@ -1219,18 +1219,18 @@ pub async fn query_json_last(
     for index in 0usize..16 {
         match response.take::<surrealdb::Value>(index) {
             Ok(value) => {
-                let text = value.to_string();
-                if text == "NONE" {
+                // `NONE` is every `LET`'s and `IF`'s answer: read off the
+                // value, not formatted (scale-audit M13, L12).
+                if matches!(value.into_inner_ref(), surrealdb::sql::Value::None) {
                     continue;
                 }
-                let json = if let Ok(json) =
-                    surrealdb::value::from_value::<serde_json::Value>(value.clone())
-                {
-                    json
-                } else if let Some(parsed) = surreal_display_json(&text) {
-                    parsed
-                } else {
-                    serde_json::Value::String(text)
+                let json = match result_to_json(value, true) {
+                    Ok(json) => json,
+                    Err(err) => {
+                        let text = format!("{err:#}");
+                        failed = Some((SendError::Body(err), text));
+                        continue;
+                    }
                 };
                 if json.is_array() {
                     last = Some(json);
@@ -1315,19 +1315,87 @@ async fn query_json_with(
         if matches!(value.into_inner_ref(), surrealdb::sql::Value::None) {
             continue;
         }
-        let text = value.to_string();
-        if let Ok(json) = surrealdb::value::from_value::<serde_json::Value>(value.clone()) {
-            return Ok(json);
-        }
-        if !display_fallback {
-            anyhow::bail!("rows that carry a logged body do not convert to JSON");
-        }
-        if let Some(parsed) = surreal_display_json(&text) {
-            return Ok(parsed);
-        }
-        return Ok(serde_json::Value::String(text));
+        return result_to_json(value, display_fallback);
     }
     Ok(serde_json::Value::Null)
+}
+
+// The result sets copied on this thread on their way to JSON: a `Display`
+// text built, a value cloned for the conversion (scale-audit L12). Fault
+// builds only, per thread like `body::accept_sql_calls`.
+#[cfg(feature = "fault")]
+thread_local! {
+    static RESULT_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one copy of a result set (scale-audit L12). Nothing in a build
+/// without `fault`.
+#[inline]
+pub(crate) fn note_result_copy() {
+    #[cfg(feature = "fault")]
+    RESULT_COPIES.with(|copies| copies.set(copies.get() + 1));
+}
+
+/// The result sets copied on this thread so far (fault builds; the tests
+/// are its only readers).
+#[cfg(feature = "fault")]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn result_copies() -> u64 {
+    RESULT_COPIES.with(|copies| copies.get())
+}
+
+/// One result as JSON, taken by value (scale-audit L12). A reply
+/// `from_value` cannot convert is an error without the fallback, and its
+/// `Display` text parsed with it (review H3). The conversion consumes the
+/// value, so a reply that will not convert is formatted first when the
+/// fallback may be wanted; a reply that converts is neither formatted nor
+/// cloned.
+fn result_to_json(
+    value: surrealdb::Value,
+    display_fallback: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let text = (display_fallback && !converts_to_json(value.into_inner_ref())).then(|| {
+        note_result_copy();
+        value.to_string()
+    });
+    match surrealdb::value::from_value::<serde_json::Value>(value) {
+        Ok(json) => Ok(json),
+        Err(_) if !display_fallback => {
+            anyhow::bail!("rows that carry a logged body do not convert to JSON")
+        }
+        Err(_) => match text {
+            Some(text) => {
+                Ok(surreal_display_json(&text).unwrap_or(serde_json::Value::String(text)))
+            }
+            // `converts_to_json` lists only kinds that convert (pinned by
+            // `the_kinds_from_value_refuses_are_not_listed`): a SurrealDB
+            // change, not a reply.
+            None => anyhow::bail!("a result of kinds that convert did not convert to JSON"),
+        },
+    }
+}
+
+/// Whether `from_value` takes `value` to JSON, read off its kinds without
+/// copying it (scale-audit L12). The plain data a `SELECT` answers with —
+/// numbers, strings, durations, datetimes, arrays and objects of them —
+/// converts; a record id, a uuid, a geometry, bytes and every other kind is
+/// refused. Only kinds verified to convert are listed, so a `true` never
+/// meets a refusal; the one kind found to convert without being listed
+/// (`Table`) costs one format and still converts.
+fn converts_to_json(value: &surrealdb::sql::Value) -> bool {
+    use surrealdb::sql::Value;
+    match value {
+        Value::None
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::Strand(_)
+        | Value::Duration(_)
+        | Value::Datetime(_) => true,
+        Value::Array(values) => values.iter().all(converts_to_json),
+        Value::Object(object) => object.values().all(converts_to_json),
+        _ => false,
+    }
 }
 
 /// Surreal's `Display` is not JSON: `{ id: row:1, n: 1 }`. Record ids become strings.
@@ -1705,6 +1773,131 @@ mod tests {
     }
 
     use super::{fences_from_rows, sql_summary, surreal_display_json, SendError};
+
+    /// scale-audit L12: a result set that converts is neither formatted nor
+    /// cloned on its way to JSON; a row `from_value` refuses is formatted
+    /// once, for the `Display` fallback. Counted on this thread.
+    #[cfg(feature = "fault")]
+    #[test]
+    fn a_result_set_is_not_copied_on_its_way_to_json() {
+        use super::{result_copies, result_to_json};
+        let rows: surrealdb::Value = "[{ id: 'row:1', n: 1 }, { id: 'row:2', n: 2 }]"
+            .parse()
+            .unwrap();
+        let before = result_copies();
+        let json = result_to_json(rows, true).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!([{ "id": "row:1", "n": 1 }, { "id": "row:2", "n": 2 }])
+        );
+        assert_eq!(
+            result_copies() - before,
+            0,
+            "a result set that converts is copied on its way to JSON"
+        );
+
+        let rows: surrealdb::Value = "[{ id: row:1, n: 1 }]".parse().unwrap();
+        let before = result_copies();
+        let json = result_to_json(rows, true).unwrap();
+        assert_eq!(json, serde_json::json!([{ "id": "row:1", "n": 1 }]));
+        assert_eq!(
+            result_copies() - before,
+            1,
+            "a row that does not convert is formatted once, for the fallback"
+        );
+
+        let rows: surrealdb::Value = "[{ id: row:1, n: 1 }]".parse().unwrap();
+        let before = result_copies();
+        let err = result_to_json(rows, false).expect_err("no fallback");
+        assert!(err.to_string().contains("do not convert"));
+        assert_eq!(
+            result_copies() - before,
+            0,
+            "no fallback: nothing is formatted"
+        );
+    }
+
+    /// scale-audit L12: every kind `converts_to_json` lists converts, and
+    /// the kinds SurrealDB answers a `SELECT` with that it does not list are
+    /// refused by `from_value` (surrealdb 2.7.0), so the list never says
+    /// "converts" of a reply that does not.
+    #[test]
+    fn the_kinds_from_value_refuses_are_not_listed() {
+        use super::converts_to_json;
+        use surrealdb::sql::{Bytes, Constant, Table, Value as Core};
+        let listed = [
+            "NONE",
+            "NULL",
+            "true",
+            "1",
+            "1.5f",
+            "1.5dec",
+            "-3",
+            "'str'",
+            "1s",
+            "d'2026-01-01T00:00:00Z'",
+            "[1, 'a', NONE]",
+            "{ a: 1, b: NONE }",
+            "{ a: [1, { b: d'2026-01-01T00:00:00Z', c: 2s }] }",
+        ];
+        for text in listed {
+            let value: surrealdb::Value = text.parse().unwrap();
+            assert!(converts_to_json(value.into_inner_ref()), "{text}");
+            assert!(
+                surrealdb::value::from_value::<serde_json::Value>(value.clone()).is_ok(),
+                "{text}"
+            );
+        }
+        let refused = [
+            "u'123e4567-e89b-12d3-a456-426614174000'",
+            "row:1",
+            "{ id: row:1, n: 1 }",
+            "{ id: u'123e4567-e89b-12d3-a456-426614174000' }",
+            "{ type: 'Point', coordinates: [1.0, 2.0] }",
+            "$p",
+            "a.b",
+            "/ab*c/",
+            "<int> 1",
+            "{ 1 + 1 }",
+            "1..5",
+            "fn::x()",
+            "1 + 2",
+            "<future> { 1 }",
+            "| $x | { $x }",
+            "(1)",
+        ];
+        for text in refused {
+            let value: surrealdb::Value = text.parse().unwrap();
+            assert!(!converts_to_json(value.into_inner_ref()), "{text}");
+            assert!(
+                surrealdb::value::from_value::<serde_json::Value>(value).is_err(),
+                "{text}"
+            );
+        }
+        let built: Vec<(&str, Core)> = vec![
+            ("Bytes", Core::Bytes(Bytes::from(vec![1_u8, 2, 3]))),
+            ("Constant", Core::Constant(Constant::MathE)),
+            (
+                "Mock",
+                Core::Mock(surrealdb::sql::Mock::Count("x".into(), 1)),
+            ),
+        ];
+        for (name, core) in built {
+            assert!(!converts_to_json(&core), "{name}");
+            assert!(
+                surrealdb::value::from_value::<serde_json::Value>(surrealdb::Value::from_inner(
+                    core
+                ))
+                .is_err(),
+                "{name}"
+            );
+        }
+        // The one kind found that converts without being listed: it is
+        // formatted first and then converted.
+        let table = surrealdb::Value::from_inner(Core::Table(Table::from("tbl")));
+        assert!(!converts_to_json(table.into_inner_ref()));
+        assert!(surrealdb::value::from_value::<serde_json::Value>(table).is_ok());
+    }
 
     #[test]
     fn sql_summary_keeps_only_keyword_and_byte_length() {

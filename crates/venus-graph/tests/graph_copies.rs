@@ -703,6 +703,7 @@ async fn fresh_read(env: &Env) {
             .router
             .read_set(&set, "SELECT VALUE applied_lsn FROM _repl:state", None, Some(lsn), Duration::from_secs(2))
             .await
+            .map(|value| value.to_string())
             .expect("Fresh read");
         let seen = leading_number(&text);
         assert!(seen >= lsn, "Fresh read: answered at {seen}, below {lsn}: {text}");

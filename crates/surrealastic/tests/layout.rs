@@ -48,7 +48,7 @@ fn dual_grouping() {
 #[test]
 fn entry_limit() {
     let items: Vec<Item> = (0..300).map(|n| item(n * 2)).collect();
-    let packs = pack_items(&items, 256, 4 * 1024 * 1024);
+    let packs = pack_items(items, 256, 4 * 1024 * 1024);
     assert_eq!(packs.len(), 2);
     assert!(packs.iter().all(|pack| pack.len() <= 256));
     assert!(packs.iter().all(|pack| {

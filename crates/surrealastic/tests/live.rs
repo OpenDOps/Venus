@@ -1131,6 +1131,7 @@ async fn thrown_link_words_do_not_eject_node() {
             Duration::from_secs(5),
         )
         .await
+        .map(|value| value.to_string())
         .expect("node must remain eligible after statement error");
     assert!(ok.contains('1'), "expected row 1, got: {ok}");
 }

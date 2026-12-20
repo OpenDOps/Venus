@@ -263,6 +263,8 @@ impl Router {
     /// The statement is one `SELECT` that writes nothing (`accept_read`), and
     /// it travels on a socket signed in as the namespace's reader: refused
     /// before it is sent here, refused by the engine past that (scale-audit M18).
+    /// The reply is JSON, the value the engine's result converted to: it is
+    /// not formatted back to text for the caller to parse (scale-audit L12).
     pub async fn read_set(
         &self,
         set_id: &str,
@@ -270,7 +272,7 @@ impl Router {
         min_commit: Option<i64>,
         min_lsn: Option<i64>,
         timeout: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<serde_json::Value, String> {
         crate::layout::accept_read(query).map_err(|err| format!("{err:#}"))?;
         *self
             .inner
@@ -295,7 +297,7 @@ impl Router {
         let first = self.spawn_query(set_id, primary.clone(), script.clone());
         flight.watch(&first);
         tokio::pin!(first);
-        let mut hedge: Option<JoinHandle<Result<String, QueryErr>>> = None;
+        let mut hedge: Option<JoinHandle<Result<serde_json::Value, QueryErr>>> = None;
         let mut hedge_failed = false;
         let mut primary_open = true;
         loop {
@@ -320,13 +322,13 @@ impl Router {
                     primary_open = false;
                     flight.settle();
                     match result {
-                        Ok(Ok(text)) => {
+                        Ok(Ok(value)) => {
                             self.note_hit(&primary, started.elapsed()).await;
                             if let Some(task) = hedge.as_ref() {
                                 task.abort();
                             }
                             backup.take();
-                            return Ok(text);
+                            return Ok(value);
                         }
                         Ok(Err(err)) => {
                             if err.kind == FailKind::Statement {
@@ -358,7 +360,7 @@ impl Router {
                     let result = result;
                     hedge = None;
                     match result {
-                        Ok(Ok(text)) => {
+                        Ok(Ok(value)) => {
                             first.abort();
                             if primary_open {
                                 flight.settle();
@@ -368,7 +370,7 @@ impl Router {
                                 self.note_hit(&held.node, held.sample()).await;
                             }
                             backup.take();
-                            return Ok(text);
+                            return Ok(value);
                         }
                         Ok(Err(err)) => {
                             if err.kind != FailKind::Statement {
@@ -462,8 +464,10 @@ impl Router {
         let mut partial = Vec::new();
         while let Some(joined) = pending.join_next().await {
             match joined {
-                Ok((_, Ok(text))) => {
-                    rows.push_str(&text);
+                // One reply per shard, one text line each: `ReadOut` is the
+                // shards' rows as text, as `Layout::read` gives them.
+                Ok((_, Ok(value))) => {
+                    rows.push_str(&value.to_string());
                     rows.push('\n');
                 }
                 Ok((shard, Err(why))) => partial.push(PartialShard { shard, reason: why }),
@@ -478,7 +482,7 @@ impl Router {
         set_id: &str,
         node: String,
         script: String,
-    ) -> JoinHandle<Result<String, QueryErr>> {
+    ) -> JoinHandle<Result<serde_json::Value, QueryErr>> {
         let cluster = self.inner.cluster.clone();
         let map = Arc::clone(&self.inner);
         let set_id = set_id.to_string();
@@ -519,7 +523,7 @@ impl Router {
                         text: format!("{err:#}"),
                     })?;
                 match crate::link::query_json_last(&conn, &namespace, &database, &script).await {
-                    Ok(value) => return Ok(value.to_string()),
+                    Ok(value) => return Ok(value),
                     Err(err) => {
                         let kind = fail_kind_error(&err);
                         let text = format!("{err:#}");
@@ -617,8 +621,8 @@ impl Router {
         &self,
         flight: &mut Flight,
         primary_open: &mut bool,
-        first: &mut std::pin::Pin<&mut JoinHandle<Result<String, QueryErr>>>,
-        hedge: &mut Option<JoinHandle<Result<String, QueryErr>>>,
+        first: &mut std::pin::Pin<&mut JoinHandle<Result<serde_json::Value, QueryErr>>>,
+        hedge: &mut Option<JoinHandle<Result<serde_json::Value, QueryErr>>>,
         backup: &mut Option<Backup>,
         primary: &str,
         second: &Option<String>,
@@ -664,7 +668,7 @@ impl Flight {
         }
     }
 
-    fn watch(&mut self, task: &JoinHandle<Result<String, QueryErr>>) {
+    fn watch(&mut self, task: &JoinHandle<Result<serde_json::Value, QueryErr>>) {
         self.tasks.push(task.abort_handle());
     }
 
