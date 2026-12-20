@@ -330,6 +330,229 @@ async fn serve_returns_and_search_answers_without_graph_quorum() {
     drop(served);
 }
 
+/// scale-audit L3: a supervisor stops `serve` with SIGTERM, which must end the
+/// process through the exit path Ctrl-C takes, and that path gives the leases
+/// up at once: within 2 s of the signal `repl_lease.lease_until` is past for
+/// `monitor` and for `writer:{ws}`, so a stand-by takes them on its next try,
+/// not one lease (10 s) later. The real binary is run, so the signal reaches
+/// `main`; this is about the lease rows, not about a second `serve`. It is
+/// signalled once its loop runs (`venus-graph serve: ready`): `serve` takes
+/// the leases before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn serve_releases_leases_on_sigterm() {
+    // A hyphenated UUID: the binary's start-up refuses any other shape.
+    const WS: &str = "33333333-3333-4333-8333-333333333333";
+    const READY: &str = "venus-graph serve: ready";
+    const BOUND: Duration = Duration::from_secs(2);
+    let _guard = TEST_LOCK.lock().await;
+    let world = world();
+    wait_sql(&world.pg).await;
+    migrate_allocation(&world.pg).await.expect("migrate");
+    set_node_url(&world.pg, "0", "http://127.0.0.1:28730")
+        .await
+        .expect("graph url");
+    // `holder_name` adds the host, the pid and the start time to the configured
+    // name: the child's rows are the ones whose holder starts with it.
+    let head = format!("l3-sigterm-{}", std::process::id());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_venus-graph"))
+        .arg("serve")
+        .env("DATABASE_URL", &world.pg)
+        .env("VENUS_GRAPH_WORKSPACES", WS)
+        .env("VENUS_GRAPH_HOLDER", &head)
+        .env("REPL_LEASE_MS", "10000")
+        .env("REPL_RENEW_MS", "3000")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn venus-graph serve");
+    // The child's stderr, read as it comes: the ready line is waited for, and
+    // the text goes into every failure's message.
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let pipe = child.stderr.take().expect("stderr");
+    {
+        let stderr = Arc::clone(&stderr);
+        thread::spawn(move || {
+            use std::io::Read;
+            let mut pipe = pipe;
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => stderr
+                        .lock()
+                        .expect("stderr")
+                        .push_str(&String::from_utf8_lossy(&buf[..n])),
+                }
+            }
+        });
+    }
+    let text = || stderr.lock().expect("stderr").clone();
+    let pool = sqlx::PgPool::connect(&world.pg).await.expect("pool");
+    let leases = [surrealastic::MONITOR_LEASE.to_string(), lease_name(WS)];
+    // Before scale-audit L3 nothing listened for a stop until the loop ran,
+    // while `serve` takes the leases first. A binary from before it prints no
+    // line and gets the whole wait (more than one lease) to leave `serve`, so
+    // that it fails below on the leases, not on the line.
+    let _ = wait_while_running(&mut child, &stderr, Duration::from_secs(30), || async {
+        text().contains(READY)
+    })
+    .await
+    .unwrap_or_else(|ended| panic!("{ended}"));
+    for name in &leases {
+        let held = wait_while_running(&mut child, &stderr, Duration::from_secs(30), || async {
+            lease_row(&pool, name)
+                .await
+                .is_some_and(|(holder, _, _)| holder.starts_with(&head))
+        })
+        .await
+        .unwrap_or_else(|ended| panic!("{ended}"));
+        if !held {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "L3: venus-graph serve did not take lease {name} within 30 s; rows:\n{}stderr:\n{}",
+                rows_of(&pool, &leases).await,
+                text()
+            );
+        }
+    }
+
+    let signalled = Instant::now();
+    let pid = child.id().to_string();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("kill -TERM");
+    assert!(killed.success(), "kill -TERM {pid}: {killed:?}");
+    if let Err(after) = wait_for_result(BOUND, || leases_past(&pool, &leases)).await {
+        // For the record: how long the lease outlived the signal, and how the
+        // child ended.
+        let ran_out = wait_for_result(Duration::from_secs(15), || leases_past(&pool, &leases))
+            .await
+            .ok()
+            .map(|()| signalled.elapsed());
+        let status = child_exit(&mut child, Duration::from_secs(5)).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let rows = rows_of(&pool, &leases).await;
+        panic!(
+            "L3: leases not given up within {after:?} of SIGTERM: {rows}ran out: {ran_out:?} \
+             after the signal; child: {}; stderr:\n{}",
+            status_text(status),
+            text()
+        );
+    }
+    let status = child_exit(&mut child, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "L3: venus-graph serve did not exit within 10 s of SIGTERM; stderr:\n{}",
+                text()
+            );
+        });
+    eprintln!("venus-graph serve stderr:\n{}", text());
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "L3: SIGTERM ends `serve` through its exit path, not by the signal: {status:?}"
+    );
+}
+
+/// Polls `check` every 100 ms for `within` while the child runs. `Ok(true)`
+/// once it held, `Ok(false)` when the wait ran out, `Err` with how the child
+/// ended and what it printed once it exited first.
+async fn wait_while_running<F, Fut>(
+    child: &mut std::process::Child,
+    stderr: &Mutex<String>,
+    within: Duration,
+    mut check: F,
+) -> Result<bool, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + within;
+    loop {
+        if check().await {
+            return Ok(true);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "L3: venus-graph serve exited early: {status}; stderr:\n{}",
+                stderr.lock().expect("stderr")
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `repl_lease` row of `name`: the holder, whether `lease_until` is past, and
+/// how many seconds it is ahead of `now()` (`None` at `-infinity`).
+async fn lease_row(pool: &sqlx::PgPool, name: &str) -> Option<(String, bool, Option<f64>)> {
+    sqlx::query_as::<_, (String, bool, Option<f64>)>(
+        "SELECT holder, lease_until < now(),
+                CASE WHEN lease_until > '-infinity'
+                     THEN EXTRACT(EPOCH FROM (lease_until - now()))::float8 END
+         FROM repl_lease WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .expect("lease row")
+}
+
+/// `true` once every named lease's `lease_until` is past: given up
+/// (`release_lease`, `Cluster::expire_lease`) or run out.
+async fn leases_past(pool: &sqlx::PgPool, names: &[String]) -> bool {
+    for name in names {
+        if !lease_row(pool, name).await.is_some_and(|(_, past, _)| past) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The named lease rows, one per line, for a failure's message.
+async fn rows_of(pool: &sqlx::PgPool, names: &[String]) -> String {
+    let mut rows = String::new();
+    for name in names {
+        rows.push_str(&format!("{name}: {:?}\n", lease_row(pool, name).await));
+    }
+    rows
+}
+
+/// The child's exit status once it has exited, polled every 100 ms for
+/// `within`; `None` while it keeps running.
+async fn child_exit(
+    child: &mut std::process::Child,
+    within: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        let status = child
+            .try_wait()
+            .unwrap_or_else(|err| panic!("venus-graph serve: try_wait: {err}"));
+        if status.is_some() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn status_text(status: Option<std::process::ExitStatus>) -> String {
+    match status {
+        None => "still running".to_string(),
+        Some(status) => format!("{status} (code {:?})", status.code()),
+    }
+}
+
 async fn build_env() -> Env {
     build_env_with("").await
 }
