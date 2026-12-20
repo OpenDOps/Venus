@@ -713,6 +713,12 @@ pub async fn add_joining_copy(
 }
 
 /// Remove one copy row while `holder` holds `lease` at `fence`, never the set's last one.
+///
+/// The set's copy rows are locked first, in `node_id` order (scale-audit M21).
+/// The count used to run inside the delete's own statement: under `READ COMMITTED`
+/// two removals of different copies each saw 2, each deleted its row and both
+/// committed, leaving the set with none. Now the second waits for the first on
+/// the locked rows, and its count, a new snapshot, sees the first's delete.
 pub async fn remove_copy_row(
     pool: &PgPool,
     set_id: &str,
@@ -726,17 +732,31 @@ pub async fn remove_copy_row(
         tx.rollback().await.ok();
         return Ok(false);
     }
-    let removed = sqlx::query(
-        "DELETE FROM repl_copy
-          WHERE set_id = $1 AND node_id = $2
-            AND (SELECT count(*) FROM repl_copy WHERE set_id = $1) > 1",
+    // Every copy row of the set, locked in `node_id` order: two removals wait
+    // on the same first row, so the second counts after the first commits.
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM repl_copy WHERE set_id = $1 ORDER BY node_id FOR UPDATE",
     )
     .bind(set_id)
-    .bind(node_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await
-    .context("remove copy row")?
-    .rows_affected();
+    .context("lock copy rows")?;
+    let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM repl_copy WHERE set_id = $1")
+        .bind(set_id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("count copies")?;
+    if copies <= 1 {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
+    let removed = sqlx::query("DELETE FROM repl_copy WHERE set_id = $1 AND node_id = $2")
+        .bind(set_id)
+        .bind(node_id)
+        .execute(&mut *tx)
+        .await
+        .context("remove copy row")?
+        .rows_affected();
     tx.commit().await.context("remove copy row commit")?;
     Ok(removed > 0)
 }

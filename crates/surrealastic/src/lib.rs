@@ -33,6 +33,11 @@ pub use router::Router;
 pub use store::{CopyRow, LayoutRow, SetRow};
 pub use writer::{built_database, Writer, BASE_TAG, HOLE_TAG};
 
+/// The map's statements, for a test that drives them without a cluster: two
+/// removals of one set's copies at once (scale-audit M21). Test builds only.
+#[cfg(feature = "fault")]
+pub use store::{claim_lease, ensure_lease, remove_copy_row};
+
 /// Guarded write against one copy. The writer fans this out. Tests use it for
 /// the replies a single copy gives: `already`, `gap`, `divergent`.
 #[cfg(feature = "fault")]

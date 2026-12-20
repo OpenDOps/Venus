@@ -8032,3 +8032,106 @@ async fn a_guarded_write_reply_does_not_echo_the_body() {
     );
     drop_set(&cluster, &database).await;
 }
+
+/// Two removals of different copies of one set, run at once under Postgres's
+/// `READ COMMITTED`, never leave the set without a copy (scale-audit M21). The
+/// count that guards `remove_copy_row`'s delete ran in the same statement as
+/// the delete: two removals each saw 2 copies, each deleted its own row and
+/// both committed, leaving none. Postgres only: the lease is claimed by hand,
+/// and the copies exist nowhere but `repl_copy`.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn two_copy_removals_at_once_keep_the_last_copy() {
+    let _guard = lock();
+    surrealastic::migrate(&world().pg).await.expect("migrate");
+    // At least two connections: one per removal at once.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&world().pg)
+        .await
+        .expect("pool");
+    drop(tokio::join!(pool.acquire(), pool.acquire()));
+    let holder = "m21";
+    let lease = format!("writer:m21_{}", std::process::id());
+    surrealastic::ensure_lease(&pool, &lease)
+        .await
+        .expect("ensure lease");
+    let (fence, _) = surrealastic::claim_lease(&pool, &lease, holder, 120.0)
+        .await
+        .expect("claim lease")
+        .expect("the lease is free");
+    sqlx::query(
+        "INSERT INTO repl_node (node_id, pool, url, zone, state)
+         VALUES ($1, 'search', $2, 'z1', 'up'), ($3, 'search', $4, 'z2', 'up')
+         ON CONFLICT (node_id) DO NOTHING",
+    )
+    .bind(A.0)
+    .bind(A.1)
+    .bind(B.0)
+    .bind(B.1)
+    .execute(&pool)
+    .await
+    .expect("nodes");
+    let mut attempts = 0;
+    let mut broken = None;
+    for attempt in 1..=200 {
+        let set_id = format!("m21_{}_{attempt}", std::process::id());
+        sqlx::query(
+            "INSERT INTO repl_set (set_id, pool, namespace, database, copies, ack, lease)
+             VALUES ($1, 'search', $2, $3, 2, 1, $4)",
+        )
+        .bind(&set_id)
+        .bind(NS)
+        .bind(&set_id)
+        .bind(&lease)
+        .execute(&pool)
+        .await
+        .expect("set");
+        sqlx::query(
+            "INSERT INTO repl_copy (set_id, node_id, state)
+             VALUES ($1, $2, 'in_sync'), ($1, $3, 'in_sync')",
+        )
+        .bind(&set_id)
+        .bind(A.0)
+        .bind(B.0)
+        .execute(&pool)
+        .await
+        .expect("copies");
+        let (first, second) = tokio::join!(
+            surrealastic::remove_copy_row(&pool, &set_id, A.0, &lease, holder, fence),
+            surrealastic::remove_copy_row(&pool, &set_id, B.0, &lease, holder, fence),
+        );
+        let first = first.expect("the removal on :28731");
+        let second = second.expect("the removal on :28732");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM repl_copy WHERE set_id = $1")
+            .bind(&set_id)
+            .fetch_one(&pool)
+            .await
+            .expect("copies left");
+        attempts = attempt;
+        if left != 1 || first == second {
+            broken = Some((attempt, first, second, left));
+            break;
+        }
+    }
+    sqlx::query("DELETE FROM repl_copy WHERE set_id LIKE 'm21\\_%'")
+        .execute(&pool)
+        .await
+        .expect("copies gone");
+    sqlx::query("DELETE FROM repl_set WHERE set_id LIKE 'm21\\_%'")
+        .execute(&pool)
+        .await
+        .expect("sets gone");
+    sqlx::query("DELETE FROM repl_lease WHERE name = $1")
+        .bind(&lease)
+        .execute(&pool)
+        .await
+        .expect("lease gone");
+    eprintln!("M21: {attempts} pairs of removals at once on a 2-copy set");
+    if let Some((attempt, first, second, left)) = broken {
+        panic!(
+            "attempt {attempt}: the removals returned {first} and {second}, {left} repl_copy rows left on the set"
+        );
+    }
+}
