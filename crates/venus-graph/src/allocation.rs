@@ -1,12 +1,13 @@
 //! Wiki layout in Postgres. Step 3 `search_*` rows are copied into `layout_db`
-//! and those tables are dropped. A second call does not change the map.
+//! and those tables are dropped. A second call does not change the map. The dev
+//! shape (nodes 0, 1, 2, 4 and 5 at loopback) is seeded into an empty map, into
+//! one whose graph pool holds no node of its own, or under `VENUS_GRAPH_DEV_SHAPE`
+//! (scale-audit L4); no wiki is seeded: the fixture wiki is the tests' to create.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 use anyhow::Context;
 use sqlx::PgPool;
 use surrealastic::{homes, shard_set_id, Member, NodeState};
-
-use crate::{DEV_REPLICA_COUNT, DEV_SHARD_COUNT, WORKSPACE_ID};
 
 /// Graph node, then the two search nodes. Zones differ so placement can use both.
 const NODES: &[(&str, &str, &str, &str)] = &[
@@ -15,12 +16,17 @@ const NODES: &[(&str, &str, &str, &str)] = &[
     ("2", "search", "http://127.0.0.1:28732", "2"),
 ];
 
-/// The two extra graph copies of step 13 (`GRAPH_COPIES` 3). Seeded only when
-/// a wiki needs three graph copies, so a dev setup keeps its one graph node.
+/// The two extra graph copies of step 13 (`GRAPH_COPIES` 3). Seeded only into
+/// a dev-shaped map ([`dev_shape`]) when a wiki needs more than one copy, so a
+/// deployment that joined its own graph nodes never gets a loopback one.
 const GRAPH_NODES: &[(&str, &str, &str, &str)] = &[
     ("4", "graph", "http://127.0.0.1:28734", "4"),
     ("5", "graph", "http://127.0.0.1:28735", "5"),
 ];
+
+/// The explicit dev flag (scale-audit L4): `1` seeds the dev shape even into a
+/// map that holds a node of its own.
+const DEV_SHAPE_FLAG: &str = "VENUS_GRAPH_DEV_SHAPE";
 
 pub const LAYOUT_EPOCH: i32 = 1;
 
@@ -35,12 +41,15 @@ pub fn graph_ack(copies: i32) -> i32 {
 }
 
 /// Give a wiki's graph `copies` copies, acked on a majority (step 13). Seeds
-/// graph nodes 4 and 5 when more than one copy is wanted. An existing commit
-/// set is raised in place: `copies` first, while `ack` stays where it was
-/// until the writer's placement sees a majority of the copies `in_sync` and
-/// promotes it (scale-audit D14), so no write waits for the join. Placement
-/// adds the new copies as `joining`, filled by snapshot from an in-sync copy
-/// plus catch-up. Never lowers the count.
+/// graph nodes 4 and 5 when more than one copy is wanted and the map is the dev
+/// shape ([`dev_shape`]). `copies` may not exceed the distinct zones of pool
+/// `graph` (scale-audit L4): a set of four copies on three zones is never green,
+/// and loses writes once `ack` follows to 3. An existing commit set is raised
+/// in place: `copies` first, while `ack` stays where it was until the writer's
+/// placement sees a majority of the copies `in_sync` and promotes it
+/// (scale-audit D14), so no write waits for the join. Placement adds the new
+/// copies as `joining`, filled by snapshot from an in-sync copy plus catch-up.
+/// Never lowers the count.
 pub async fn set_graph_copies(database_url: &str, ws: &str, copies: i32) -> anyhow::Result<()> {
     validate_workspace_id(ws)?;
     let pool = PgPool::connect(database_url)
@@ -61,8 +70,15 @@ fn validate_graph_copies(ws: &str, copies: i32) -> anyhow::Result<()> {
 async fn graph_copies_pool(pool: &PgPool, ws: &str, copies: i32) -> anyhow::Result<()> {
     validate_workspace_id(ws)?;
     validate_graph_copies(ws, copies)?;
-    if copies > 1 {
+    if copies > 1 && dev_shape(pool).await? {
         seed(pool, GRAPH_NODES).await?;
+    }
+    let zones = graph_zones(pool).await?;
+    if copies > zones {
+        anyhow::bail!(
+            "invalid graph copies {copies} for workspace {ws}: pool graph has {zones} distinct \
+             zone(s), and a set of {copies} copies could never be green"
+        );
     }
     sqlx::query("UPDATE repl_set SET copies = $2 WHERE set_id = $1 AND copies < $2")
         .bind(commit_set_id(ws))
@@ -71,6 +87,19 @@ async fn graph_copies_pool(pool: &PgPool, ws: &str, copies: i32) -> anyhow::Resu
         .await
         .context("raise graph copies")?;
     Ok(())
+}
+
+/// Distinct zones of pool `graph` that placement may use: every node that is
+/// a member, so neither `draining` nor `removed` (a `down` node still is one).
+async fn graph_zones(pool: &PgPool) -> anyhow::Result<i32> {
+    let zones: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT zone) FROM repl_node
+         WHERE pool = 'graph' AND state NOT IN ('draining', 'removed')",
+    )
+    .fetch_one(pool)
+    .await
+    .context("count graph zones")?;
+    i32::try_from(zones).context("graph zones")
 }
 
 pub fn db_id(ws: &str) -> String {
@@ -98,6 +127,35 @@ pub fn validate_workspace_id(ws: &str) -> anyhow::Result<()> {
         anyhow::bail!("invalid workspace id {ws:?}: must be a hyphenated UUID or [a-z0-9]+");
     }
     Ok(())
+}
+
+/// A workspace id in the product's form only: a hyphenated UUID. `serve`'s
+/// loop claims `graph_jobs`, whose `workspace_id` is a UUID column, so a
+/// workspace of the test form would fail every claim on `$3::uuid` (scale-audit
+/// L4). The test form stays for the suites, which call `serve` directly.
+pub fn validate_workspace_uuid(ws: &str) -> anyhow::Result<()> {
+    let bytes = ws.as_bytes();
+    let uuid = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    if !uuid {
+        anyhow::bail!("invalid workspace id {ws:?}: must be a hyphenated UUID");
+    }
+    Ok(())
+}
+
+/// The workspaces `venus-graph serve` serves: `VENUS_GRAPH_WORKSPACES`, comma
+/// separated, blanks dropped, each a hyphenated UUID
+/// ([`validate_workspace_uuid`]). Refused before anything is migrated.
+pub fn served_workspaces(list: &str) -> anyhow::Result<Vec<String>> {
+    let mut workspaces = Vec::new();
+    for ws in list.split(',').map(str::trim).filter(|ws| !ws.is_empty()) {
+        validate_workspace_uuid(ws)?;
+        workspaces.push(ws.to_string());
+    }
+    Ok(workspaces)
 }
 
 pub fn commit_set_id(ws: &str) -> String {
@@ -130,7 +188,9 @@ pub struct WikiLayout {
 }
 
 /// Run the surrealastic migration, carry `search_cluster` into `layout_db`, drop
-/// the step 3 tables, and seed the fixture wiki when nothing was carried.
+/// the step 3 tables, and seed the dev shape into an empty map (scale-audit
+/// L4; [`dev_shape`]). No wiki is seeded: the fixture wiki is the tests' to
+/// create with [`ensure_wiki`], and `serve` creates each workspace it lists.
 pub async fn migrate_allocation(database_url: &str) -> anyhow::Result<()> {
     surrealastic::migrate(database_url)
         .await
@@ -141,18 +201,8 @@ pub async fn migrate_allocation(database_url: &str) -> anyhow::Result<()> {
     let carried = read_legacy(&pool).await?;
     drop_legacy(&pool).await?;
     seed_nodes(&pool).await?;
-    if carried.is_empty() {
-        ensure_wiki_pool(
-            &pool,
-            WORKSPACE_ID,
-            i32::try_from(DEV_SHARD_COUNT).expect("shard_count"),
-            i32::try_from(DEV_REPLICA_COUNT).expect("replica_count"),
-        )
-        .await?;
-    } else {
-        for (ws, shard_count, replica_count) in carried {
-            ensure_wiki_pool(&pool, &ws, shard_count, replica_count).await?;
-        }
+    for (ws, shard_count, replica_count) in carried {
+        ensure_wiki_pool(&pool, &ws, shard_count, replica_count).await?;
     }
     crate::jobs::ensure_graph_jobs(&pool).await?;
     Ok(())
@@ -160,7 +210,7 @@ pub async fn migrate_allocation(database_url: &str) -> anyhow::Result<()> {
 
 /// Insert a wiki that is not already in `layout_db`. Existing rows stay as
 /// they are. A workspace id that is not a UUID (or the test form) is refused
-/// before anything connects.
+/// before anything connects. The dev shape is seeded first into an empty map.
 pub async fn ensure_wiki(
     database_url: &str,
     ws: &str,
@@ -359,12 +409,59 @@ async fn drop_legacy(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Seed the dev shape: nodes 0, 1 and 2, and 4 and 5 under `GRAPH_COPIES > 1`,
+/// into a dev-shaped map only ([`dev_shape`]).
 async fn seed_nodes(pool: &PgPool) -> anyhow::Result<()> {
+    if !dev_shape(pool).await? {
+        eprintln!(
+            "venus-graph: repl_node holds a node outside the dev shape; nodes 0, 1, 2, 4 and 5 \
+             are not seeded ({DEV_SHAPE_FLAG}=1 seeds them)"
+        );
+        return Ok(());
+    }
     seed(pool, NODES).await?;
     if graph_copies_from_env() > 1 {
         seed(pool, GRAPH_NODES).await?;
     }
     Ok(())
+}
+
+/// Whether the dev shape may be seeded into this map (scale-audit L4): under
+/// the explicit flag, when `repl_node` is empty (a dev setup's first start),
+/// or when pool `graph` holds no node that is not one of the dev shape's own
+/// rows. A deployment that joined a graph node through `Cluster::join_node`
+/// never gets a loopback node beside it.
+async fn dev_shape(pool: &PgPool) -> anyhow::Result<bool> {
+    if dev_shape_flag(std::env::var(DEV_SHAPE_FLAG).ok().as_deref()) {
+        return Ok(true);
+    }
+    let nodes = sqlx::query_as::<_, (String, String, String, String)>(
+        "SELECT node_id, pool, url, zone FROM repl_node",
+    )
+    .fetch_all(pool)
+    .await
+    .context("read nodes")?;
+    Ok(nodes.is_empty()
+        || nodes
+            .iter()
+            .filter(|(_, pool_name, _, _)| pool_name == "graph")
+            .all(|(node_id, pool_name, url, zone)| is_dev_node(node_id, pool_name, url, zone)))
+}
+
+/// The flag is set to `1` or `true`.
+fn dev_shape_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim(), "1" | "true"))
+}
+
+/// A `repl_node` row that is one of [`NODES`] or [`GRAPH_NODES`], id, pool, url
+/// and zone alike.
+fn is_dev_node(node_id: &str, pool_name: &str, url: &str, zone: &str) -> bool {
+    NODES
+        .iter()
+        .chain(GRAPH_NODES)
+        .any(|(id, pool, url_, zone_)| {
+            (*id, *pool, *url_, *zone_) == (node_id, pool_name, url, zone)
+        })
 }
 
 fn validate_seed_url(url: &str) -> anyhow::Result<&'static str> {
@@ -415,6 +512,23 @@ async fn ensure_wiki_pool(
     let id = db_id(ws);
     let commit = commit_set_id(ws);
     let lease = lease_name(ws);
+    // The members are the map's (scale-audit L4): a wiki is homed on the nodes
+    // `repl_node` holds, by rendezvous, never on a constant's. A pool with no
+    // member refuses the wiki before any row is written.
+    let commit_homes = homes(&commit, 1, &members(pool, "graph").await?);
+    anyhow::ensure!(
+        !commit_homes.is_empty(),
+        "pool graph has no node: the commit set {commit} has no home; join a graph node first"
+    );
+    let copies = u32::try_from(replica_count + 1).unwrap_or(1);
+    let search = members(pool, "search").await?;
+    for shard in 0..shard_count {
+        let set = shard_set_id(&id, LAYOUT_EPOCH, shard);
+        anyhow::ensure!(
+            !homes(&set, copies, &search).is_empty(),
+            "pool search has no node: the shard set {set} has no home; join a search node first"
+        );
+    }
     sqlx::query(
         "INSERT INTO repl_lease (name, holder, fence, lease_until)
          VALUES ($1, '', 0, '-infinity')
@@ -449,7 +563,7 @@ async fn ensure_wiki_pool(
         &lease,
     )
     .await?;
-    for node in homes(&commit, 1, &members("graph")) {
+    for node in commit_homes {
         insert_copy(pool, &commit, &node).await?;
     }
     // The first graph copy holds the history; more copies join it (step 13).
@@ -457,7 +571,6 @@ async fn ensure_wiki_pool(
     if graph_copies > 1 {
         graph_copies_pool(pool, ws, graph_copies).await?;
     }
-    let copies = u32::try_from(replica_count + 1).unwrap_or(1);
     for shard in 0..shard_count {
         let set = shard_set_id(&id, LAYOUT_EPOCH, shard);
         insert_set(
@@ -471,24 +584,32 @@ async fn ensure_wiki_pool(
             &lease,
         )
         .await?;
-        for node in homes(&set, copies, &members("search")) {
+        for node in homes(&set, copies, &search) {
             insert_copy(pool, &set, &node).await?;
         }
     }
     Ok(())
 }
 
-fn members(pool_name: &str) -> Vec<Member> {
-    NODES
-        .iter()
-        .filter(|(_, pool, _, _)| *pool == pool_name)
-        .map(|(node_id, _, _, zone)| Member {
-            node_id: (*node_id).to_string(),
-            zone: (*zone).to_string(),
-            weight: 1,
-            state: NodeState::Up,
+/// The members of `pool_name` as `repl_node` holds them, every state kept as
+/// its [`NodeState`] (`draining` and `removed` ones are no members to placement).
+async fn members(pool: &PgPool, pool_name: &str) -> anyhow::Result<Vec<Member>> {
+    let rows = sqlx::query_as::<_, (String, String, i32, String)>(
+        "SELECT node_id, zone, weight, state FROM repl_node WHERE pool = $1 ORDER BY node_id",
+    )
+    .bind(pool_name)
+    .fetch_all(pool)
+    .await
+    .context("pool members")?;
+    Ok(rows
+        .into_iter()
+        .map(|(node_id, zone, weight, state)| Member {
+            node_id,
+            zone,
+            weight,
+            state: NodeState::parse(&state),
         })
-        .collect()
+        .collect())
 }
 
 async fn insert_set(
@@ -535,7 +656,10 @@ async fn insert_copy(pool: &PgPool, set_id: &str, node_id: &str) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{graph_ack, validate_graph_copies, validate_workspace_id};
+    use super::{
+        dev_shape_flag, graph_ack, is_dev_node, served_workspaces, validate_graph_copies,
+        validate_workspace_id, validate_workspace_uuid,
+    };
 
     #[test]
     fn graph_copies_rejects_zero_and_negative() {
@@ -546,6 +670,63 @@ mod tests {
         assert!(validate_graph_copies("ws1", -1).is_err());
         assert_eq!(graph_ack(1), 1);
         assert_eq!(graph_ack(3), 2);
+    }
+
+    /// scale-audit L4: `serve` lists UUIDs only. The test form is refused
+    /// there, where `graph_jobs.workspace_id` is a UUID column.
+    #[test]
+    fn served_workspaces_are_hyphenated_uuids() {
+        let list = served_workspaces(
+            " 77e4a2b1-8b40-5979-a73c-fd4477216d00, ,00000000-0000-4000-8000-000000001234,",
+        )
+        .expect("uuids");
+        assert_eq!(
+            list,
+            vec![
+                "77e4a2b1-8b40-5979-a73c-fd4477216d00",
+                "00000000-0000-4000-8000-000000001234",
+            ]
+        );
+        assert!(served_workspaces("").expect("empty").is_empty());
+        assert!(validate_workspace_uuid("22222222-2222-4222-8222-222222222222").is_ok());
+        for bad in [
+            "h1612345",
+            "not-a-uuid",
+            "22222222-2222-4222-8222-22222222222",
+        ] {
+            let err = served_workspaces(bad).expect_err(bad);
+            assert!(
+                format!("{err:#}").contains("must be a hyphenated UUID"),
+                "{bad}: {err:#}"
+            );
+        }
+        let err = validate_workspace_uuid("h1612345").expect_err("test form");
+        assert!(
+            format!("{err:#}").contains("must be a hyphenated UUID"),
+            "{err:#}"
+        );
+    }
+
+    /// scale-audit L4: the explicit dev flag is `1` or `true`, and a dev node
+    /// is one of the dev shape's rows, id, pool, url and zone alike.
+    #[test]
+    fn dev_flag_and_dev_nodes() {
+        assert!(dev_shape_flag(Some("1")) && dev_shape_flag(Some(" true ")));
+        assert!(!dev_shape_flag(None) && !dev_shape_flag(Some("")) && !dev_shape_flag(Some("0")));
+        assert!(!dev_shape_flag(Some("TRUE")) && !dev_shape_flag(Some("yes")));
+        assert!(is_dev_node("0", "graph", "http://127.0.0.1:28730", "0"));
+        assert!(is_dev_node("5", "graph", "http://127.0.0.1:28735", "5"));
+        assert!(is_dev_node("2", "search", "http://127.0.0.1:28732", "2"));
+        // The same id on another url, pool or zone is a node of the deployment's own.
+        assert!(!is_dev_node("0", "graph", "http://127.0.0.1:29999", "0"));
+        assert!(!is_dev_node("0", "search", "http://127.0.0.1:28730", "0"));
+        assert!(!is_dev_node(
+            "0",
+            "graph",
+            "http://127.0.0.1:28730",
+            "zone-a"
+        ));
+        assert!(!is_dev_node("3", "search", "http://127.0.0.1:28733", "3"));
     }
 
     /// Review M2: a workspace id is a hyphenated UUID or the documented test

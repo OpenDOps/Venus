@@ -16,12 +16,9 @@ async fn main() -> anyhow::Result<()> {
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL is unset")?;
     let workspaces =
         env::var("VENUS_GRAPH_WORKSPACES").context("VENUS_GRAPH_WORKSPACES is unset")?;
-    let list: Vec<String> = workspaces
-        .split(',')
-        .map(str::trim)
-        .filter(|ws| !ws.is_empty())
-        .map(str::to_string)
-        .collect();
+    // Each a hyphenated UUID: the claim loop below reads `graph_jobs`, whose
+    // `workspace_id` is a UUID column (scale-audit L4).
+    let list = venus_graph::served_workspaces(&workspaces)?;
     let holder = venus_graph::holder_name(
         env::var("VENUS_GRAPH_HOLDER").ok().as_deref(),
         env::var("HOSTNAME").ok().as_deref(),

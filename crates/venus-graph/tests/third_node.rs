@@ -27,7 +27,7 @@ struct Env {
     pool: sqlx::PgPool,
     cluster: Cluster,
     layout: Layout,
-    /// The fixture wiki `migrate_allocation` seeds. Every wiki has a writer,
+    /// The fixture wiki `build_env` seeds. Every wiki has a writer,
     /// as under `serve`: a drained node is `removed` only once no wiki holds a
     /// copy there.
     _fixture: Layout,
@@ -72,6 +72,11 @@ async fn build_env() -> Env {
         .await
         .expect("graph url");
     ensure_wiki(&world.pg, &ws, 2, 1).await.expect("wiki");
+    // The fixture wiki is the tests' to seed (scale-audit L4): `migrate_allocation`
+    // seeds none, so the dev shape of the fixture (2 shards) is asked for here.
+    ensure_wiki(&world.pg, venus_graph::WORKSPACE_ID, 2, 1)
+        .await
+        .expect("fixture wiki");
     let cluster = Cluster::connect(&world.pg, config()).await.expect("cluster");
     let layout = open_writer(&cluster, &ws, "venus-graph")
         .await

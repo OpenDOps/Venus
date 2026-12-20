@@ -11,10 +11,9 @@ mod query;
 mod schema;
 
 pub use allocation::{
-    commit_set_id, copy_pairs, db_id, ensure_wiki, graph_database, lease_name, legacy_table_names,
-    graph_ack, map_snapshot, migrate_allocation, set_graph_copies, set_node_url, shard_database,
-    wiki_layout, WikiLayout,
-    LAYOUT_EPOCH,
+    commit_set_id, copy_pairs, db_id, ensure_wiki, graph_ack, graph_database, lease_name,
+    legacy_table_names, map_snapshot, migrate_allocation, served_workspaces, set_graph_copies,
+    set_node_url, shard_database, wiki_layout, WikiLayout, LAYOUT_EPOCH,
 };
 pub use hkey::hkey;
 pub use jobs::{
