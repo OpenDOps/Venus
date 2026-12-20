@@ -229,8 +229,8 @@ fn snapshot_streams_the_dump() {
         .next()
         .unwrap();
     assert!(
-        import.contains("dump: Dump") && import.contains("dump.path.clone()"),
-        "import must send the dump file"
+        import.contains("dump: Dump") && import.contains("&mut dump.file"),
+        "import must send the dump from the handle the export wrote through (M16)"
     );
     assert!(
         http.contains("Content-Length: {len}"),
@@ -241,8 +241,8 @@ fn snapshot_streams_the_dump() {
         "import must delete the dump file"
     );
     assert!(
-        http.contains("std::io::copy") && !http.contains("read_to_end"),
-        "http.rs must copy the dump in a buffer, not read it whole"
+        http.contains("copy_capped(send, stream") && !http.contains("read_to_end"),
+        "http.rs must copy the dump in a buffer under the deadline, not read it whole (M16)"
     );
     let writer =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/writer.rs")).unwrap();

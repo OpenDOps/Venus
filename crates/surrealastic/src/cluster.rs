@@ -313,6 +313,10 @@ pub enum Fault {
     StateFence(i64),
     /// `_repl:state` re-reads after fencing report a changed `applied_lsn`.
     StateMovingLsn,
+    /// The copy's next snapshot export ends after its first bytes, as a
+    /// source that dies mid-body does (scale-audit M16). The rebuild must
+    /// fail and the copy keep its database.
+    TruncateExport,
 }
 
 /// Held while one copy is rebuilt. Dropping it lets the next rebuild of that

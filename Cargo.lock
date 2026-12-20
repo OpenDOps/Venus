@@ -4713,6 +4713,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "surrealdb",
+ "tempfile",
  "tokio",
  "xxhash-rust",
 ]

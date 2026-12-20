@@ -94,6 +94,18 @@ pub struct Config {
     /// `REPL_MAX_DUMP_BYTES`: maximum size of an exported snapshot dump file
     /// (review M19). Default 4 GiB.
     pub max_dump_bytes: u64,
+    /// `REPL_SNAPSHOT_DEADLINE_MS`: the overall bound on one HTTP request of a
+    /// snapshot — the export, the sign-in, the import — on top of the 120 s
+    /// per-read timeout (scale-audit M16). A source that trickles a byte at a
+    /// time, or a black hole, holds the copy lock and a build slot for at most
+    /// this long. Default 30 min. Every other HTTP request (`/version`) gets
+    /// the same bound.
+    pub snapshot_deadline: Duration,
+    /// `REPL_SPOOL_DIR`: the directory an export is spooled in, on a disk the
+    /// operator chooses (scale-audit M16); a private subdirectory is made in
+    /// it per export. Empty is the process's temp directory, a tmpfs (RAM) in
+    /// many containers.
+    pub spool_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -106,7 +118,7 @@ impl Config {
         static LOGGED: Once = Once::new();
         LOGGED.call_once(|| {
             eprintln!(
-                "surrealastic: config: lease={}ms renew={}ms entry_docs={} entry_bytes={} lag_entries={} lag={}ms catchup_batch={} catchup_bytes={} log_retain={}s log_retain_entries={} log_alert={} log_alert_bytes={} verify={}ms probe={}ms sweep={}ms map_reload={}ms down={}ms reallocate_delay={}ms place={} max_builds_per_node={} hedge_floor={}ms speculative={:?} shard_timeout={}ms hydrate={}ms p95_target={}ms graph_copies={} max_dump_bytes={}",
+                "surrealastic: config: lease={}ms renew={}ms entry_docs={} entry_bytes={} lag_entries={} lag={}ms catchup_batch={} catchup_bytes={} log_retain={}s log_retain_entries={} log_alert={} log_alert_bytes={} verify={}ms probe={}ms sweep={}ms map_reload={}ms down={}ms reallocate_delay={}ms place={} max_builds_per_node={} hedge_floor={}ms speculative={:?} shard_timeout={}ms hydrate={}ms p95_target={}ms graph_copies={} max_dump_bytes={} snapshot_deadline={}ms spool_dir={:?}",
                 cfg.lease.as_millis(),
                 cfg.renew.as_millis(),
                 cfg.entry_docs,
@@ -134,6 +146,8 @@ impl Config {
                 cfg.p95_target.as_millis(),
                 cfg.graph_copies,
                 cfg.max_dump_bytes,
+                cfg.snapshot_deadline.as_millis(),
+                cfg.spool_dir,
             );
         });
         Ok(cfg)
@@ -153,6 +167,7 @@ impl Config {
     pub(crate) fn try_from_lookup<F: FnMut(&str) -> Option<String>>(
         mut get: F,
     ) -> anyhow::Result<Self> {
+        let spool_dir = lookup_string(&mut get, "REPL_SPOOL_DIR", "");
         let cfg = Self {
             lease: Duration::from_millis(lookup_u64_min(&mut get, "REPL_LEASE_MS", 10_000, 1)),
             renew: Duration::from_millis(lookup_u64_min(&mut get, "REPL_RENEW_MS", 3_000, 1)),
@@ -227,6 +242,13 @@ impl Config {
                 4 * 1024 * 1024 * 1024,
                 1,
             ),
+            snapshot_deadline: Duration::from_millis(lookup_u64_min(
+                &mut get,
+                "REPL_SNAPSHOT_DEADLINE_MS",
+                30 * 60 * 1000,
+                1,
+            )),
+            spool_dir: (!spool_dir.is_empty()).then(|| std::path::PathBuf::from(spool_dir)),
         };
         validate_credentials(&cfg)?;
         Ok(cfg)
@@ -469,6 +491,23 @@ mod tests {
         assert!(zero.p95_target > Duration::ZERO);
         assert!(zero.graph_copies >= 1);
         assert!(zero.max_dump_bytes >= 1);
+        assert!(zero.snapshot_deadline > Duration::ZERO);
+        // scale-audit M16: the deadline is a knob with a default and a floor.
+        let own = Config::from_lookup(|k| {
+            (k == "REPL_SNAPSHOT_DEADLINE_MS")
+                .then(|| "1500".to_string())
+                .or_else(|| (k == "REPL_SPOOL_DIR").then(|| "/var/tmp/spool".to_string()))
+        });
+        assert_eq!(own.snapshot_deadline, Duration::from_millis(1500));
+        assert_eq!(
+            own.spool_dir.as_deref(),
+            Some(std::path::Path::new("/var/tmp/spool"))
+        );
+        assert_eq!(
+            Config::from_lookup(|_| None).snapshot_deadline,
+            Duration::from_secs(30 * 60),
+            "the default is 30 min"
+        );
         // Knobs explicitly documented as 0 = off / never remain 0.
         assert_eq!(zero.log_alert, 0);
         assert_eq!(zero.log_alert_bytes, 0);
