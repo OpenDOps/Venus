@@ -269,6 +269,7 @@ fn started_at() -> u128 {
 
 /// Layouts this process holds, the router started with them, and the
 /// monitor, which probes nodes while this process holds lease `monitor`.
+/// The leases are given up by [`Served::shutdown`], not by a drop.
 pub struct Served {
     pub layouts: Vec<Option<Layout>>,
     pub router: Router,
@@ -315,6 +316,30 @@ impl Served {
                 Err(err) => eprintln!("venus-graph serve: reclaim task: {err:#}"),
             }
         }
+    }
+
+    /// Stop, and give the leases up at once so a stand-by takes them on its
+    /// next try instead of after `REPL_LEASE_MS` (scale-audit L3). Dropping
+    /// the value keeps them: `Layout::drop` and `Monitor::drop` stop the
+    /// tasks and leave `repl_lease` as a process that died does. The monitor
+    /// gives `monitor` up through its fence. A `writer:{ws}` lease is expired
+    /// for a layout this process still holds; a stopped one lost its lease
+    /// already, and it may be another holder's now.
+    pub async fn shutdown(mut self) {
+        for (slot, ws) in self.layouts.iter_mut().zip(&self.workspaces) {
+            let Some(layout) = slot.take() else {
+                continue;
+            };
+            let held = !layout.is_stopped();
+            drop(layout);
+            if held {
+                let lease = crate::lease_name(ws);
+                if let Err(err) = self.cluster.expire_lease(&lease).await {
+                    eprintln!("venus-graph serve: release {lease}: {err:#}");
+                }
+            }
+        }
+        self.monitor.shutdown().await;
     }
 }
 
