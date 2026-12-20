@@ -982,6 +982,8 @@ fn fail_kind_error(err: &anyhow::Error) -> FailKind {
                 let lower = format!("{body:#}").to_ascii_lowercase();
                 if lower.contains("behind") {
                     FailKind::Behind
+                } else if database_missing(&lower) {
+                    FailKind::Link
                 } else {
                     FailKind::Statement
                 }
@@ -1025,6 +1027,20 @@ fn is_link(lower: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || database_missing(lower)
+}
+
+/// The engine's reply to a statement on a database that is not there: `The
+/// database 'x' does not exist` (its strict mode; scale-audit M14). The copy
+/// switched to another database and this router's map still names the old
+/// one, so the copy is ejected and the read fails over. Only that sentence: a
+/// table the statement names that is not there is the statement's error, on
+/// every copy.
+fn database_missing(lower: &str) -> bool {
+    lower.split("the database '").skip(1).any(|tail| {
+        tail.find('\'')
+            .is_some_and(|end| tail[end..].starts_with("' does not exist"))
+    })
 }
 
 #[cfg(test)]
@@ -1192,9 +1208,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        begin_inflight, copy_sample, end_inflight, fail_kind, hedge_delay, order_loads, p95,
-        pick_pair, reason, remember_sample, shuffle_copies, sorted_ids, Cand, FailKind, NodeLoad,
-        LATENCY_SAMPLES,
+        begin_inflight, copy_sample, end_inflight, fail_kind, fail_kind_error, hedge_delay,
+        order_loads, p95, pick_pair, reason, remember_sample, shuffle_copies, sorted_ids, Cand,
+        FailKind, NodeLoad, LATENCY_SAMPLES,
     };
 
     fn cand(id: &str) -> Cand {
@@ -1211,6 +1227,33 @@ mod tests {
         let field = "An error occurred: Found NONE for field title";
         assert_eq!(fail_kind(field), FailKind::Statement);
         assert_eq!(reason(field), field);
+    }
+
+    /// scale-audit M14: the engine's reply to a statement on a database that
+    /// is not there is SurrealDB 2.7.0's own sentence (probe M14-probe-1.log,
+    /// strict mode). The copy switched to another database, so the failure is
+    /// the copy's: it is ejected and the read fails over. Through the body is
+    /// how the router meets it (`query_json_last`).
+    #[test]
+    fn a_missing_database_is_a_link_failure() {
+        let gone = "The database 'ws_1_0' does not exist";
+        assert_eq!(fail_kind(gone), FailKind::Link);
+        assert_eq!(reason(gone), "timeout");
+        let wrapped = format!("query SELECT text FROM heading: {gone}");
+        assert_eq!(fail_kind(&wrapped), FailKind::Link);
+        let body = anyhow::Error::from(crate::link::SendError::Body(anyhow::anyhow!(gone)));
+        assert_eq!(fail_kind_error(&body), FailKind::Link);
+        // Not that sentence: a table the statement names, or a login, is the
+        // statement's error on every copy, and no copy is ejected for it.
+        for stays in [
+            "There was a problem with the database: The table 'heading' does not exist",
+            "The database login 'venus_reader' does not exist",
+            "The table 'heading' does not exist",
+        ] {
+            assert_eq!(fail_kind(stays), FailKind::Statement, "{stays}");
+            let body = anyhow::Error::from(crate::link::SendError::Body(anyhow::anyhow!(stays)));
+            assert_eq!(fail_kind_error(&body), FailKind::Statement, "{stays}");
+        }
     }
 
     #[test]

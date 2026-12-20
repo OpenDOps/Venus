@@ -89,6 +89,8 @@ async fn query_live() {
     a_router_read_that_writes_is_refused(env).await;
     the_reader_sign_in_cannot_write(env).await;
     the_router_signs_in_as_the_reader(env).await;
+    #[cfg(feature = "fault")]
+    a_read_over_a_switched_copy_fails_over(env).await;
 }
 
 async fn env() -> &'static Env {
@@ -1484,6 +1486,173 @@ async fn the_router_signs_in_as_the_reader(env: &Env) {
     assert!(router.hedges() <= 1, "Reader router");
 }
 
+/// scale-audit M14: a copy switches to the database a rebuild filled, and a
+/// router's cached map names the previous one until its next reload (200 ms
+/// after a notice; a whole `map_reload` when the listener reconnects). The map
+/// is frozen here, so it never reloads. These nodes do not run `--strict`:
+/// `USE` does not check the database, and the read of the dropped one runs on
+/// an empty database the engine defines for that statement alone (probe
+/// M14-probe-1.log). So before the fix the read that met the switched copy
+/// answered `[]`: a shard without its hits, and nothing to fail over on. (In
+/// strict mode the engine answers `The database '…' does not exist`, which the
+/// router now counts as a link failure.) The previous database now stays one
+/// `map_reload` interval after the switch, and the read right after it is
+/// answered from it. Once it is dropped, a read with the `behind` guard fails
+/// over to the other copy, and one without the guard answers `[]` again: the
+/// window a router still sees whose map is stale for longer than the interval.
+/// Its own workspace and cluster: the interval is 3 s here, and no hedge, so
+/// each read goes to one copy.
+#[cfg(feature = "fault")]
+async fn a_read_over_a_switched_copy_fails_over(env: &Env) {
+    let ws = format!("qrm{}", std::process::id());
+    ensure_wiki(&env.pg, &ws, 2, 1).await.expect("M14 wiki");
+    let mut config = config();
+    config.map_reload = Duration::from_secs(3);
+    config.speculative = Speculative::Failover;
+    let cluster = Cluster::connect(&env.pg, config)
+        .await
+        .expect("M14 cluster");
+    let layout = open_writer(&cluster, &ws, "venus-graph")
+        .await
+        .expect("M14 open")
+        .expect("M14 lease");
+    project(
+        &layout,
+        "job-m14",
+        &[doc(DOC0, "Switchedheading", &format!("{SHARED} m14only"))],
+    )
+    .await
+    .expect("M14 project");
+    let router = Router::start(cluster.clone()).await.expect("M14 router");
+    settle_layout(&layout, &ws).await;
+    let set = shard_set_id(&db_id(&ws), LAYOUT_EPOCH, shard_of(DOC0));
+    let read = "SELECT text FROM heading";
+    let Copy {
+        namespace,
+        database: previous,
+        port,
+    } = copy_of(&env.pg, &set, "2").await;
+    // The copy's position as the copy itself states it: `repl_copy.applied_lsn`
+    // is stored by the position sweep, on its own cadence.
+    let lsn = leading_number(
+        &router
+            .read_set(
+                &set,
+                "SELECT VALUE applied_lsn FROM ONLY _repl:state",
+                None,
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("M14: the copy's state")
+            .to_string(),
+    );
+    assert!(lsn >= 1, "M14: the shard holds no entry: {lsn}");
+    router.reload().await;
+    router.freeze_map(true);
+    // The awaited switch: `refill_copy_now` returns after the copy serves its
+    // built database.
+    layout.refill_copy_now(&set, "2").await.expect("M14 refill");
+    let now = copy_of(&env.pg, &set, "2").await.database;
+    assert_ne!(now, previous, "M14: the copy did not switch");
+    // Every read picks the rebuilt copy: the other one is pinned busy.
+    router.testing_reset().await;
+    router.testing_inflight("1", 50).await;
+    // Right after the switch the frozen map names the previous database.
+    let text = router
+        .read_set(&set, read, None, None, Duration::from_secs(2))
+        .await
+        .expect("M14: a read that meets the switched copy")
+        .to_string();
+    assert!(
+        text.contains("Switchedheading"),
+        "M14: the read met the switched copy through the frozen map and answered: {text}"
+    );
+    let hits = router.node_hits().await;
+    assert_eq!(hits.get("2").copied(), Some(1), "M14 hits {hits:?}");
+    assert!(!hits.contains_key("1"), "M14 hits {hits:?}");
+    // The previous database is still on the node. Its name is a prefix of the
+    // built one, so it is looked up as a whole key.
+    let info = || sql(port, &format!("USE NS {namespace}; INFO FOR NS;"));
+    let listed = info();
+    assert!(
+        listed.contains(&format!("\"{previous}\":")),
+        "M14: the previous database was dropped at the switch: {listed}"
+    );
+    // One interval later it is gone.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while info().contains(&format!("\"{previous}\":")) {
+        assert!(
+            Instant::now() < deadline,
+            "M14: the previous database stayed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The frozen map still names it. With the guard the empty database
+    // answers `behind`, and the read fails over to the other copy.
+    let text = router
+        .read_set(&set, read, None, Some(lsn), Duration::from_secs(2))
+        .await
+        .expect("M14: the guarded read fails over")
+        .to_string();
+    assert!(
+        text.contains("Switchedheading"),
+        "M14: the guarded read answered: {text}"
+    );
+    let hits = router.node_hits().await;
+    assert_eq!(hits.get("1").copied(), Some(1), "M14 hits {hits:?}");
+    assert_eq!(hits.get("2").copied(), Some(1), "M14 hits {hits:?}");
+    assert_eq!(router.failovers(), 1, "M14");
+    // Without the guard the stale name answers empty, from the switched copy.
+    let text = router
+        .read_set(&set, read, None, None, Duration::from_secs(2))
+        .await
+        .expect("M14: the unguarded read")
+        .to_string();
+    assert_eq!(text, "[]", "M14: the unguarded read answered: {text}");
+    let hits = router.node_hits().await;
+    assert_eq!(hits.get("2").copied(), Some(2), "M14 hits {hits:?}");
+    router.freeze_map(false);
+    router.reload().await;
+    router.testing_reset().await;
+    drop(router);
+    drop(layout);
+}
+
+/// `node`'s copy of `set` as Postgres holds it: the set's namespace, the
+/// database the copy serves, and the node's port.
+struct Copy {
+    namespace: String,
+    database: String,
+    port: u16,
+}
+
+async fn copy_of(pg: &str, set: &str, node: &str) -> Copy {
+    let pool = sqlx::PgPool::connect(pg).await.expect("copy_of");
+    let (namespace, database, url) = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT s.namespace, COALESCE(c.database, s.database), n.url
+         FROM repl_set s
+         JOIN repl_copy c ON c.set_id = s.set_id
+         JOIN repl_node n ON n.node_id = c.node_id
+         WHERE s.set_id = $1 AND c.node_id = $2",
+    )
+    .bind(set)
+    .bind(node)
+    .fetch_one(&pool)
+    .await
+    .expect("copy_of");
+    let port = url
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("copy_of: node url {url}"));
+    Copy {
+        namespace,
+        database,
+        port,
+    }
+}
+
 fn shard_of(doc_id: &str) -> i32 {
     (hkey(doc_id) % 2) as i32
 }
@@ -1587,15 +1756,18 @@ async fn wait_served(env: &Env, set: &str, why: &str) {
 }
 
 async fn settle(env: &Env) {
+    settle_layout(&env.layout, &env.ws).await
+}
+
+async fn settle_layout(layout: &surrealastic::Layout, ws: &str) {
     for shard in 0..2 {
-        let set = shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard);
-        let _ = env.layout.catch_up(&set).await;
+        let set = shard_set_id(&db_id(ws), LAYOUT_EPOCH, shard);
+        let _ = layout.catch_up(&set).await;
     }
-    let _ = env.layout.catch_up(&commit_set_id(&env.ws)).await;
+    let _ = layout.catch_up(&commit_set_id(ws)).await;
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if env
-            .layout
+        if layout
             .lag()
             .await
             .map(|rows| rows.iter().all(|row| row.behind == 0))

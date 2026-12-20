@@ -2231,14 +2231,18 @@ async fn an_inherited_divergent_shard_copy_is_refilled() {
 }
 
 /// Two rebuilds of one shard copy in one process take turns. The first holds
-/// the copy's build lock from choosing its second database to removing the
-/// previous one. The second waits, then reads the name the copy now serves
-/// and builds under the other name. Without the lock both chose one name,
-/// and one's `REMOVE DATABASE` could wipe the other's build.
+/// the copy's build lock from choosing its second database to its switch; the
+/// previous database is removed one `map_reload` interval later (scale-audit
+/// M14), and that removal takes the lock again. The second waits, then reads
+/// the name the copy now serves and builds under the other name. Without the
+/// lock both chose one name, and one's `REMOVE DATABASE` could wipe the
+/// other's build. The interval is 500 ms here, so the removals are seen.
 #[tokio::test]
 async fn two_rebuilds_of_one_copy_take_turns() {
     let _guard = gate().await;
-    let cluster = cluster().await;
+    let mut quick = config();
+    quick.map_reload = Duration::from_millis(500);
+    let cluster = Cluster::connect(&world().pg, quick).await.expect("cluster");
     let (layout, scratch) = scratch(
         &cluster,
         &[vec!["n28731", "n28732"], vec!["n28731", "n28732"]],
@@ -2291,6 +2295,19 @@ async fn two_rebuilds_of_one_copy_take_turns() {
         live.ends_with('b'),
         "the second refill did not take the other name: {live}"
     );
+    // Each refill's previous database goes one interval after its switch.
+    until("the previous databases are dropped", || {
+        let cluster = &cluster;
+        let live = live.clone();
+        let database = database.clone();
+        async move {
+            built_databases(cluster, "n28732", node_url("n28732"), NS, &database)
+                .await
+                .unwrap()
+                == vec![live.clone()]
+        }
+    })
+    .await;
     let names = built_databases(&cluster, "n28732", node_url("n28732"), NS, &database)
         .await
         .unwrap();
