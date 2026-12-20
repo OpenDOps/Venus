@@ -2853,9 +2853,10 @@ impl Inner {
         fence: i64,
     ) -> anyhow::Result<BuiltCopy> {
         // No other rebuild of this copy runs in this process until this one
-        // has switched and removed its previous database (review: two
-        // rebuilds of one copy). The name it serves is read under that lock:
-        // `target` may be from before another rebuild switched it.
+        // has switched (review: two rebuilds of one copy). The name it serves
+        // is read under that lock: `target` may be from before another
+        // rebuild switched it. The previous database is removed later, and
+        // that removal takes the lock again to re-read the name.
         let build = self.cluster.copy_build(&set.set_id, &target.node_id).await;
         // A build slot on the node, after the copy lock and only while this
         // copy is filled: a refill of the next copy locks it without holding
@@ -2986,6 +2987,7 @@ impl Inner {
         }
         Ok(BuiltCopy {
             node: target.node_id.clone(),
+            url: target.url.clone(),
             conn,
             current,
             built,
@@ -2996,8 +2998,9 @@ impl Inner {
     /// Switch every built copy in one lease-fenced Postgres update, then point
     /// the lanes at the new databases and mark the copies `in_sync` at
     /// `applied`. A lost lease drops every built database. The previous
-    /// databases are removed last; a failed removal is left for the next build
-    /// of that copy, which removes the same name first.
+    /// databases go one `map_reload` interval later, so a router whose cached
+    /// map still names one finds it (scale-audit M14); a removal that fails is
+    /// left for the next build of that copy, which removes the same name first.
     async fn switch_built(
         &self,
         set: &store::SetRow,
@@ -3053,14 +3056,14 @@ impl Inner {
         }
         for one in &built {
             if one.current != one.built {
-                if let Err(err) =
-                    crate::writer::drop_database(&one.conn, &set.namespace, &one.current).await
-                {
-                    eprintln!(
-                        "surrealastic: refill {} on {}: previous database {} stays: {err:#}",
-                        set.set_id, one.node, one.current
-                    );
-                }
+                crate::writer::drop_previous_later(
+                    &self.cluster,
+                    &set.set_id,
+                    &one.node,
+                    &one.url,
+                    &set.namespace,
+                    &one.current,
+                );
             }
         }
         Ok(())
@@ -3431,11 +3434,13 @@ impl Fill {
 /// One shard copy filled in its second database, not yet switched in.
 struct BuiltCopy {
     node: String,
+    /// The node's url, for the delayed removal of `current`.
+    url: String,
     conn: Arc<crate::link::Conn>,
     /// The live database before the switch.
     current: String,
     built: String,
-    /// This copy's rebuild lock, held until the previous database is removed.
+    /// This copy's rebuild lock, held until the switch is done.
     _build: crate::cluster::CopyBuild,
 }
 

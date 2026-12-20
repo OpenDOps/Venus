@@ -7288,6 +7288,55 @@ pub(crate) async fn drop_database(
     Ok(())
 }
 
+/// Remove the database `node`'s copy of `set_id` served before its switch,
+/// one `map_reload` interval later (scale-audit M14). A router's cached map
+/// names that database until its next reload, which the interval covers; a
+/// read that reaches it meanwhile finds it, not a statement error that no
+/// failover covers. Nothing is held during the wait. Then the copy's rebuild
+/// lock is taken again, so no rebuild of this copy is between the name it
+/// chose and its switch, and the name is removed only if the copy does not
+/// serve it: under one fence a third rebuild serves the name the second one
+/// left. A failure leaves the name to the next build's `sweep_built`.
+pub(crate) fn drop_previous_later(
+    cluster: &Cluster,
+    set_id: &str,
+    node: &str,
+    url: &str,
+    namespace: &str,
+    database: &str,
+) {
+    let cluster = cluster.clone();
+    let set_id = set_id.to_string();
+    let node = node.to_string();
+    let url = url.to_string();
+    let namespace = namespace.to_string();
+    let database = database.to_string();
+    let delay = cluster.config().map_reload;
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let stays = |why: String| {
+            eprintln!("surrealastic: {set_id} on {node}: previous database {database} stays: {why}")
+        };
+        let _build = cluster.copy_build(&set_id, &node).await;
+        let served = match cluster.copies(&set_id).await {
+            Ok(copies) => copies
+                .into_iter()
+                .any(|copy| copy.node_id == node && copy.database == database),
+            Err(err) => return stays(format!("{err:#}")),
+        };
+        if served {
+            return;
+        }
+        let conn = match cluster.maint_conn(&node, &url).await {
+            Ok(conn) => conn,
+            Err(err) => return stays(format!("{err:#}")),
+        };
+        if let Err(err) = drop_database(&conn, &namespace, &database).await {
+            stays(format!("{err:#}"));
+        }
+    });
+}
+
 fn spawn_lane(
     cluster: Cluster,
     namespace: String,
@@ -7811,8 +7860,9 @@ impl LaneCopy {
         // The copy's rebuild lock first, then a build slot on its node: a
         // build never waits for a lock while it holds a slot, so slot holders
         // always finish (review M8, M13). No other rebuild of this copy runs
-        // in this process until the previous database is removed: two would
-        // choose the same name.
+        // in this process until this one has switched: two would choose the
+        // same name. The previous database is removed later, and that removal
+        // takes the lock again to re-read the name.
         let _build = self.cluster.copy_build(&job.set_id, &self.node_id).await;
         let _slot = self.cluster.build_slot(&self.node_id).await;
         let (l0, l0_fence) = crate::link::state_of(source, &self.namespace, source_db)
@@ -7939,9 +7989,14 @@ impl LaneCopy {
         #[cfg(feature = "fault")]
         self.cluster.clear_rejected_entry(&self.slot);
         if current != built {
-            drop_database(&conn, &self.namespace, &current)
-                .await
-                .context("snapshot drop previous")?;
+            drop_previous_later(
+                &self.cluster,
+                &job.set_id,
+                &self.node_id,
+                &self.url,
+                &self.namespace,
+                &current,
+            );
         }
         self.cluster
             .snapshot_hold_point(crate::cluster::SnapshotStage::State, &job.stopped)
