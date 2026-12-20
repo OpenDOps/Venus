@@ -7260,6 +7260,264 @@ async fn lost_hands_over_the_items_of_the_discarded_tail() {
 }
 
 // ---------------------------------------------------------------------------
+// scale-audit M25: a rederive of the head needs the claim's quorum and
+// compares the logs; one copy's unacknowledged tip is not the head.
+// ---------------------------------------------------------------------------
+
+/// `ack` 2, three plain copies: :28731, :28732 and the graph node, placed as
+/// `the_fill_reads_the_reference` places them. Neither a shard nor a commit
+/// set.
+async fn three_copy_plain_set(cluster: &Cluster) -> (String, String) {
+    graph_up();
+    wait_port(28730);
+    let id = format!("r{}", uuid_ish());
+    let database = format!("recover_{}", uuid_ish());
+    for ((node, url), zone) in [A, B, G].into_iter().zip(["z1", "z2", "z0"]) {
+        cluster
+            .upsert_node(node, "search", url, zone, 1, "up")
+            .await
+            .unwrap();
+    }
+    cluster
+        .upsert_set(&SetRow {
+            set_id: id.clone(),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: database.clone(),
+            copies: 3,
+            ack: 2,
+            lease: format!("writer:{id}"),
+        })
+        .await
+        .unwrap();
+    for (node, _) in [A, B, G] {
+        cluster.upsert_copy(&id, node, "in_sync").await.unwrap();
+    }
+    cluster.ensure(&id).await.unwrap();
+    (id, database)
+}
+
+/// An unacknowledged entry `lsn` under an older fence (0) on the graph copy,
+/// as a writer that lost its lease left it; its position follows.
+async fn unacked_tip_on_graph(cluster: &Cluster, database: &str, lsn: i64) {
+    raw(
+        cluster,
+        G.0,
+        G.1,
+        NS,
+        database,
+        &format!(
+            "UPSERT _repl_log:{lsn} CONTENT {{ fence: 0, tag: 'only-g', body: {{ statements: [] }}, at: time::now() }};
+             UPDATE _repl:state SET applied_lsn = {lsn}, applied_fence = 0;",
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+/// The graph copy is `in_sync` again at `head` with the acked history: the
+/// rebuild that follows a `failed` copy snapshots :28731 over it, into a
+/// database of another name. Returns that live name.
+async fn wait_graph_rebuilt(cluster: &Cluster, set_id: &str, database: &str, head: i64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let live_g = live(cluster, G.0, database).await;
+        if state(cluster, set_id, G.0).await == "in_sync"
+            && applied(cluster, G, database).await == head
+            && log_fence_of(cluster, G, &live_g, 10).await > 0
+        {
+            return live_g;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the graph copy was not rebuilt to {head}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// scale-audit M25 (the Flow). `ack` 2, three copies. :28731 and :28732 hold
+/// the acked lsn 10. The graph copy holds an unacknowledged 11 under an older
+/// fence, on another history (its row 10 is under fence 0 too). Two writes
+/// overlap and the older fails on transport on every copy while the newer lsn
+/// is issued, so `rederive_head` runs. The acked pair is paused (unreachable:
+/// its state reads time out) and only the graph copy answers. One copy is not
+/// `read_set_need(2, 3) = 2`: the head stays where the write left it and the
+/// copy is not `in_sync`. The rederive runs again on the next use of the set;
+/// with the pair answering, the tips differ, the logs are compared, the graph
+/// copy's tail is extra: the head is the pair's 10 and that copy is `failed`,
+/// then rebuilt from :28731. Entry 12 waits in a hold throughout, so no copy
+/// judges it before the assertions.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_rederive_waits_for_a_quorum_and_compares_the_logs() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = three_copy_plain_set(&cluster).await;
+    let writer = Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 10).await;
+    let fence10 = log_fence_of(&cluster, A, &database, 10).await;
+    raw(
+        &cluster,
+        G.0,
+        G.1,
+        NS,
+        &database,
+        "UPDATE _repl_log:10 SET fence = 0;",
+    )
+    .await
+    .unwrap();
+    unacked_tip_on_graph(&cluster, &database, 11).await;
+    let paused_a = Paused::search_0();
+    let paused_b = Paused::search_1();
+    for (node, _) in [A, B, G] {
+        cluster.set_fault(&set_id, node, Some(Fault::DropConnectionSlowOnce));
+    }
+    let older = spawn_write(&writer, &set_id, 11);
+    // The once-faults are taken by now; what follows waits in the hold.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for (node, _) in [A, B, G] {
+        cluster.set_fault(&set_id, node, Some(Fault::HoldSend));
+    }
+    let newer = spawn_write(&writer, &set_id, 12);
+    tokio::time::timeout(Duration::from_secs(20), older)
+        .await
+        .expect("the write of 11 did not return")
+        .expect("the write task panicked")
+        .expect_err("the write of 11 reached a copy");
+    assert_eq!(
+        writer.writer_head(&set_id).await,
+        12,
+        "the rederive moved the head to the one copy that answered"
+    );
+    assert_ne!(
+        state(&cluster, &set_id, G.0).await,
+        "in_sync",
+        "one answering copy was promoted to in_sync"
+    );
+    // The acked pair answers again: the pending rederive runs on the next use.
+    // (No read of :28731 or :28732 until they are unpaused: it would hang.)
+    drop(paused_a);
+    drop(paused_b);
+    assert_eq!(
+        applied(&cluster, A, &database).await,
+        10,
+        ":28731 was written to while paused"
+    );
+    writer.catch_up(&set_id).await.expect("catch-up");
+    assert_eq!(
+        writer.writer_head(&set_id).await,
+        10,
+        "the head is not the acked pair's tip"
+    );
+    assert_eq!(state(&cluster, &set_id, A.0).await, "in_sync");
+    assert_eq!(state(&cluster, &set_id, B.0).await, "in_sync");
+    assert_eq!(
+        state(&cluster, &set_id, G.0).await,
+        "failed",
+        "the copy whose tail disagrees with the logs was not failed"
+    );
+    assert_eq!(
+        reason(&cluster, &set_id, G.0).await.as_deref(),
+        Some("divergent"),
+        "why the graph copy is failed"
+    );
+    assert_eq!(
+        log_fence_of(&cluster, A, &database, 10).await,
+        fence10,
+        ":28731's acked history was touched"
+    );
+    assert_eq!(
+        log_of(&cluster, A, &database).await,
+        (1..=10).collect::<Vec<_>>()
+    );
+    // Entry 12 goes out now: every copy is at 10, so it is a gap and the
+    // write fails; the failed graph copy is rebuilt from :28731 meanwhile.
+    for (node, _) in [A, B, G] {
+        cluster.set_fault(&set_id, node, None);
+    }
+    tokio::time::timeout(Duration::from_secs(60), newer)
+        .await
+        .expect("the write of 12 did not return")
+        .expect("the write task panicked")
+        .expect_err("the write of 12 landed");
+    let live_g = wait_graph_rebuilt(&cluster, &set_id, &database, 10).await;
+    assert_eq!(
+        log_fence_of(&cluster, G, &live_g, 10).await,
+        fence10,
+        "the graph copy kept its other history"
+    );
+    assert_eq!(
+        log_of(&cluster, G, &database).await,
+        (1..=10).collect::<Vec<_>>()
+    );
+    assert_eq!(writer.writer_head(&set_id).await, 10);
+    drop(writer);
+    drop_set_on_three(&cluster, &database).await;
+}
+
+/// scale-audit M25 (`lagging` copy). The same trigger with the acked pair
+/// `down`, so the graph copy is the only target: its transport error makes it
+/// `lagging` before `rederive_head` reads it, while :28731 and :28732 answer
+/// `in_sync` at 10. The graph copy holds an unacknowledged 11 under fence 0 on
+/// the shared history, so only its state keeps it from winning. The head is
+/// the acked pair's tip: `reference_of` leaves a `lagging` copy out while
+/// enough others answer. Released, entry 12 finds the graph copy `divergent`
+/// (another fence at its 11), which fails and rebuilds it.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_lagging_copy_with_a_higher_tip_does_not_define_the_head() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = three_copy_plain_set(&cluster).await;
+    let writer = Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    write_n(&writer, &set_id, 1, 10).await;
+    let fence10 = log_fence_of(&cluster, A, &database, 10).await;
+    unacked_tip_on_graph(&cluster, &database, 11).await;
+    writer.force_down(&[A.0, B.0]);
+    cluster.set_fault(&set_id, G.0, Some(Fault::DropConnectionSlowOnce));
+    let older = spawn_write(&writer, &set_id, 11);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cluster.set_fault(&set_id, G.0, Some(Fault::HoldSend));
+    let newer = spawn_write(&writer, &set_id, 12);
+    tokio::time::timeout(Duration::from_secs(20), older)
+        .await
+        .expect("the write of 11 did not return")
+        .expect("the write task panicked")
+        .expect_err("the write of 11 reached a copy");
+    assert_eq!(
+        writer.writer_head(&set_id).await,
+        10,
+        "the rederive took the lagging copy's higher tip for the head"
+    );
+    assert_eq!(
+        state(&cluster, &set_id, G.0).await,
+        "lagging",
+        "the lagging copy was promoted"
+    );
+    assert_eq!(applied(&cluster, A, &database).await, 10);
+    assert_eq!(applied(&cluster, B, &database).await, 10);
+    writer.force_down(&[]);
+    cluster.set_fault(&set_id, G.0, None);
+    tokio::time::timeout(Duration::from_secs(60), newer)
+        .await
+        .expect("the write of 12 did not return")
+        .expect("the write task panicked")
+        .expect_err("the write of 12 landed");
+    let live_g = wait_graph_rebuilt(&cluster, &set_id, &database, 10).await;
+    assert_eq!(
+        log_fence_of(&cluster, G, &live_g, 10).await,
+        fence10,
+        "the graph copy was not rebuilt from the acked pair"
+    );
+    assert_eq!(writer.writer_head(&set_id).await, 10);
+    drop(writer);
+    drop_set_on_three(&cluster, &database).await;
+}
+
+// ---------------------------------------------------------------------------
 // scale-audit H18 (D13): an empty copy of a long set starts from a snapshot.
 // ---------------------------------------------------------------------------
 
