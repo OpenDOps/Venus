@@ -314,13 +314,14 @@ pub fn log_tail_start(l0: i64) -> i64 {
     l0 + 1
 }
 
-/// Split items into entries of at most `max_docs` and `max_bytes`.
-pub fn pack_items(items: &[Item], max_docs: u32, max_bytes: u32) -> Vec<Vec<Item>> {
+/// Split items into entries of at most `max_docs` and `max_bytes`. The items
+/// are moved into their packs, not copied (scale-audit L12).
+pub fn pack_items(items: Vec<Item>, max_docs: u32, max_bytes: u32) -> Vec<Vec<Item>> {
     let mut packs = Vec::new();
-    let mut current = Vec::new();
+    let mut current: Vec<Item> = Vec::new();
     let mut bytes = 0_u32;
     for item in items {
-        let size = item_bytes(item);
+        let size = item_bytes(&item);
         let full = !current.is_empty()
             && (current.len() as u32 >= max_docs || bytes.saturating_add(size) > max_bytes);
         if full {
@@ -328,7 +329,7 @@ pub fn pack_items(items: &[Item], max_docs: u32, max_bytes: u32) -> Vec<Vec<Item
             bytes = 0;
         }
         bytes = bytes.saturating_add(size);
-        current.push(item.clone());
+        current.push(item);
     }
     if !current.is_empty() {
         packs.push(current);
@@ -336,11 +337,17 @@ pub fn pack_items(items: &[Item], max_docs: u32, max_bytes: u32) -> Vec<Vec<Item
     packs
 }
 
+/// Count one copy of each item's body in `items`: every clone of an item
+/// copies its body (scale-audit L12; fault builds count, others do nothing).
+fn note_item_copies(items: &[Item]) {
+    crate::body::note_body_copies(items.iter().filter(|item| !item.body.is_empty()).count());
+}
+
 fn item_bytes(item: &Item) -> u32 {
     let n = if item.delete {
         item.rids.iter().map(|rid| rid.len() + 8).sum()
     } else {
-        item.body.logged().to_string().len()
+        item.body.logged_len() as usize
     };
     n as u32
 }
@@ -684,8 +691,8 @@ impl Layout {
     pub async fn write(&self, commit_body: Body, items: Vec<Item>) -> anyhow::Result<i64> {
         let docs = self.inner.cluster.config().entry_docs;
         let bytes = self.inner.cluster.config().entry_bytes;
-        let chunks = commit_chunks(commit_body, &items, docs, bytes)?;
         let tag = entry_tag(&items);
+        let chunks = commit_chunks(commit_body, items, docs, bytes)?;
         let commit_set = self.db().await.commit_set;
         let inner = Arc::clone(&self.inner);
         let mut last = 0_i64;
@@ -697,7 +704,7 @@ impl Layout {
             last = lsn;
             // Every commit this writer issues carries its fence (D5).
             let fence = inner.writer.fence();
-            inner.fan_out(lsn, fence, &chunk_items).await;
+            inner.fan_out(lsn, fence, chunk_items).await;
         }
         Ok(last)
     }
@@ -1138,14 +1145,16 @@ impl Inner {
     /// The items of `commit` this shard has not parked.
     async fn unparked(&self, shard: i32, commit: i64, items: &[Item]) -> Vec<Item> {
         let parked = self.parked.lock().await;
-        match parked.get(&shard) {
+        let unparked = match parked.get(&shard) {
             Some(list) if !list.is_empty() => items
                 .iter()
                 .filter(|item| !list.iter().any(|p| p.commit == commit && p.key == item.key))
                 .cloned()
                 .collect(),
             _ => items.to_vec(),
-        }
+        };
+        note_item_copies(&unparked);
+        unparked
     }
 
     /// A commit of `shard` applied with nothing parked: its back-off ends.
@@ -1183,9 +1192,9 @@ impl Inner {
         let _ = self.writer.park_set(set_id, false).await;
     }
 
-    async fn fan_out(self: &Arc<Self>, commit: i64, fence: i64, items: &[Item]) {
+    async fn fan_out(self: &Arc<Self>, commit: i64, fence: i64, items: Vec<Item>) {
         let db = self.db.lock().await.clone();
-        let grouped = match group_items(items, db.shard_count, db.shard_count_next) {
+        let mut grouped = match group_items(items, db.shard_count, db.shard_count_next) {
             Ok(grouped) => grouped,
             Err(err) => {
                 eprintln!("surrealastic: fan_out {}: {err:#}", db.db_id);
@@ -1196,13 +1205,14 @@ impl Inner {
         for shard in 0..span(&db) {
             let set_id = shard_set_id(&db.db_id, db.epoch, shard);
             self.note_health(&set_id, false).await;
-            let group = grouped.get(&shard).cloned().unwrap_or_default();
+            // Each shard's group is taken out of the map, not copied from it.
+            let group = grouped.remove(&shard).unwrap_or_default();
             jobs.push((shard, group));
         }
         let mut set = JoinSet::new();
         for (shard, group) in jobs {
             let inner = Arc::clone(self);
-            set.spawn(async move { inner.apply_in_order(shard, commit, fence, &group).await });
+            set.spawn(async move { inner.apply_in_order(shard, commit, fence, group).await });
         }
         while set.join_next().await.is_some() {}
     }
@@ -1234,7 +1244,7 @@ impl Inner {
         shard: i32,
         commit: i64,
         fence: i64,
-        items: &[Item],
+        items: Vec<Item>,
     ) -> anyhow::Result<()> {
         let lock = self.shard_apply(shard);
         // A refill holds this lock for as long as it fills the shard. The
@@ -1254,13 +1264,13 @@ impl Inner {
                 .push(Pending {
                     commit,
                     fence,
-                    items: items.to_vec(),
+                    items,
                 });
             return Ok(());
         };
         let result = async {
             self.drain_queue(shard).await?;
-            self.apply_group(shard, commit, fence, items).await
+            self.apply_group(shard, commit, fence, &items).await
         }
         .await;
         if result.is_err() {
@@ -1272,7 +1282,7 @@ impl Inner {
                 .push(Pending {
                     commit,
                     fence,
-                    items: items.to_vec(),
+                    items,
                 });
         }
         result
@@ -1289,28 +1299,44 @@ impl Inner {
             self.prune_queue(shard, cursor).await;
         }
         loop {
-            let next = {
-                let queue = self.queue.lock().await;
-                queue.get(&shard).and_then(|v| v.first()).map(|p| Pending {
-                    commit: p.commit,
-                    fence: p.fence,
-                    items: p.items.clone(),
-                })
+            // The head stays queued while it applies (a queue rebuild skips
+            // the commits it sees queued); only its items are taken out, so
+            // nothing is copied (scale-audit L12). This shard's apply lock
+            // is held, so no other holder of it touches the list meanwhile;
+            // a write that queues behind it can only append.
+            let pending = {
+                let mut queue = self.queue.lock().await;
+                let Some(first) = queue.get_mut(&shard).and_then(|list| list.first_mut()) else {
+                    return Ok(());
+                };
+                Pending {
+                    commit: first.commit,
+                    fence: first.fence,
+                    items: std::mem::take(&mut first.items),
+                }
             };
-            let Some(pending) = next else {
-                return Ok(());
-            };
-            self.apply_group(shard, pending.commit, pending.fence, &pending.items)
-                .await?;
+            let applied = self
+                .apply_group(shard, pending.commit, pending.fence, &pending.items)
+                .await;
             let mut queue = self.queue.lock().await;
-            if let Some(list) = queue.get_mut(&shard) {
-                if list.first().map(|p| p.commit) == Some(pending.commit) {
+            // The entry whose items were taken out is the one with this
+            // commit and no items: it goes on failure, and goes away on success.
+            let taken = |p: &Pending| p.commit == pending.commit && p.items.is_empty();
+            if applied.is_err() {
+                let list = queue.entry(shard).or_default();
+                match list.first_mut() {
+                    Some(first) if taken(first) => first.items = pending.items,
+                    _ => list.insert(0, pending),
+                }
+            } else if let Some(list) = queue.get_mut(&shard) {
+                if list.first().is_some_and(taken) {
                     list.remove(0);
                 }
                 if list.is_empty() {
                     queue.remove(&shard);
                 }
             }
+            applied?;
         }
     }
 
@@ -1332,27 +1358,30 @@ impl Inner {
         }
         // An item parked at this commit is not sent again.
         let items = self.unparked(shard, commit, items).await;
+        let held = !items.is_empty();
         let docs = self.cluster.config().entry_docs;
         let bytes = self.cluster.config().entry_bytes;
-        let packed = pack_items(&items, docs, bytes);
+        let packed = pack_items(items, docs, bytes);
         let packs = if packed.is_empty() {
             vec![Vec::new()]
         } else {
             packed
         };
+        let count = packs.len();
         let mut parked = false;
-        for (index, pack) in packs.iter().enumerate() {
-            let last = index + 1 == packs.len();
-            let body = shard_body(pack, commit, fence, last)?;
-            let tag = entry_tag(pack);
+        for (index, pack) in packs.into_iter().enumerate() {
+            let last = index + 1 == count;
+            let empty = pack.is_empty();
+            let tag = entry_tag(&pack);
             let keys: Vec<i64> = pack.iter().map(|item| item.key).collect();
+            let body = shard_body(pack, commit, fence, last)?;
             match self.writer.write(&set_id, body, &tag).await {
                 // A later version of an item that was parked is on the shard.
                 Ok(_) => self.landed(shard, &set_id, &keys).await,
                 Err(err) => {
                     // Only a body every copy refused is parked: a copy that
                     // is down, a lease that ended, an outcome unknown are not.
-                    let refused = if pack.is_empty() {
+                    let refused = if empty {
                         None
                     } else {
                         crate::writer::body_refused(&err)
@@ -1365,8 +1394,9 @@ impl Inner {
                     // The cursor was to ride on this pack: send it alone, so
                     // the shard is not `behind` for the commit.
                     if last {
-                        let body = shard_body(&[], commit, fence, true)?;
-                        self.writer.write(&set_id, body, &entry_tag(&[])).await?;
+                        let body = shard_body(Vec::new(), commit, fence, true)?;
+                        let tag = entry_tag(&[]);
+                        self.writer.write(&set_id, body, &tag).await?;
                     }
                 }
             }
@@ -1374,7 +1404,7 @@ impl Inner {
         // A commit that carried items for this shard and parked none ends a
         // run of parks. One with nothing for the shard (only its cursor)
         // says nothing about the schema, and leaves the run as it is.
-        if !parked && !items.is_empty() {
+        if !parked && held {
             self.park_forgive(shard);
         }
         self.note_cursor(shard, commit).await;
@@ -2898,7 +2928,7 @@ impl Inner {
                 let items: Vec<Item> = page.into_iter().map(StoredItem::into_item).collect();
                 #[cfg(feature = "fault")]
                 self.cluster.note_refill_page(items.len());
-                for pack in pack_items(&items, docs, bytes) {
+                for pack in pack_items(items, docs, bytes) {
                     self.fill_body(
                         &conn,
                         &set.namespace,
@@ -2912,7 +2942,7 @@ impl Inner {
                     .await?;
                 }
             }
-            let cursor = shard_body(&[], fill.l0, fill.l0_fence, true)?;
+            let cursor = shard_body(Vec::new(), fill.l0, fill.l0_fence, true)?;
             crate::link::run_body(&conn, &set.namespace, &built, &cursor).await?;
             for tail in &fill.tail {
                 self.fill_body(
@@ -3127,7 +3157,7 @@ impl Inner {
             let body = replay_body(
                 self.writer.fence(),
                 commit_lsn,
-                shard_body(&mine, commit_lsn, commit_fence, true)?,
+                shard_body(mine, commit_lsn, commit_fence, true)?,
             )?;
             let mut took = false;
             for copy in &copies {
@@ -3433,14 +3463,22 @@ impl StoredItem {
 }
 
 fn group_items(
-    items: &[Item],
+    items: Vec<Item>,
     count: i32,
     next: Option<i32>,
 ) -> anyhow::Result<BTreeMap<i32, Vec<Item>>> {
     let mut map: BTreeMap<i32, Vec<Item>> = BTreeMap::new();
     for item in items {
-        for shard in shards_for(item.key, count, next)? {
+        let mut shards = shards_for(item.key, count, next)?;
+        // Moved onto its last shard, copied onto any other: an item lands on
+        // two only while a reshard is under way (scale-audit L12).
+        let last = shards.pop();
+        for shard in shards {
+            note_item_copies(std::slice::from_ref(&item));
             map.entry(shard).or_default().push(item.clone());
+        }
+        if let Some(shard) = last {
+            map.entry(shard).or_default().push(item);
         }
     }
     Ok(map)
@@ -3513,10 +3551,11 @@ pub fn max_item_bytes(entry_bytes: u32) -> u32 {
 
 /// One chunk when the job fits. Otherwise each piece stays within the entry limits.
 /// An item whose body exceeds `max_item_bytes(max_bytes)` is rejected before any
-/// lsn is issued (review H2).
+/// lsn is issued (review H2). The items are moved into their chunks: nothing
+/// of an item is copied here but the body its entry binds (scale-audit L12).
 fn commit_chunks(
     commit_body: Body,
-    items: &[Item],
+    items: Vec<Item>,
     max_docs: u32,
     max_bytes: u32,
 ) -> anyhow::Result<Vec<(Body, Vec<Item>)>> {
@@ -3524,7 +3563,7 @@ fn commit_chunks(
     let max_bytes = max_bytes.max(1);
     let item_cap = max_item_bytes(max_bytes);
     let mut seen_keys: HashMap<i64, Option<&str>> = HashMap::with_capacity(items.len());
-    for item in items {
+    for item in &items {
         check_rids(&item.rids)?;
         if item.delete {
             seen_keys.insert(item.key, None);
@@ -3544,9 +3583,9 @@ fn commit_chunks(
         }
     }
     if (items.len() as u32) <= max_docs {
-        let whole = finish_chunk(commit_body.clone(), items)?;
+        let whole = finish_chunk(commit_body.clone(), &items)?;
         if whole.byte_len() <= max_bytes {
-            return Ok(vec![(whole, items.to_vec())]);
+            return Ok(vec![(whole, items)]);
         }
     }
     let mut chunks = Vec::new();
@@ -3560,7 +3599,7 @@ fn commit_chunks(
     let mut batch: Vec<Item> = Vec::new();
     let mut batch_bytes = 0_u32;
     for item in items {
-        let item_size = chunk_item_bytes(item);
+        let item_size = chunk_item_bytes(&item);
         let projected = carry_bytes
             .saturating_add(batch_bytes)
             .saturating_add(item_size)
@@ -3580,12 +3619,12 @@ fn commit_chunks(
                 carry_bytes = 0;
             }
             chunks.push((
-                finish_chunk(Body::new(), std::slice::from_ref(item))?,
-                vec![item.clone()],
+                finish_chunk(Body::new(), std::slice::from_ref(&item))?,
+                vec![item],
             ));
             continue;
         }
-        batch.push(item.clone());
+        batch.push(item);
         batch_bytes = batch_bytes.saturating_add(item_size);
     }
     if !batch.is_empty() || chunks.is_empty() {
@@ -3601,9 +3640,7 @@ fn commit_chunks(
 /// incrementally instead of rebuilding the body per item (review H15).
 /// The manifest does not carry the body (audit D7); `push_item` does, once.
 fn chunk_item_bytes(item: &Item) -> u32 {
-    let logged_len = serde_json::to_vec(&item.body.logged())
-        .map(|b| b.len())
-        .unwrap_or(0);
+    let logged_len = item.body.logged_len() as usize;
     let rids_len: usize = item.rids.iter().map(|r| r.len() + 3).sum();
     let meta_len = item.item.len() + item.tag.len() + rids_len;
     let total = if item.delete {
@@ -3621,13 +3658,14 @@ fn finish_chunk(mut body: Body, items: &[Item]) -> anyhow::Result<Body> {
     push_manifest(body, items)
 }
 
-/// `_repl_log` rows of a range read, in lsn order. A read that returned no
+/// `_repl_log` rows of a range read, in lsn order, by reference: the row
+/// array is sorted, never copied (scale-audit L12). A read that returned no
 /// row is empty. A reply that is not rows (text that did not convert) is an
 /// error: it is never read as an empty range (review H3).
-pub(crate) fn log_rows(value: &Value) -> anyhow::Result<Vec<Value>> {
-    let mut rows = match value {
-        Value::Array(rows) => rows.clone(),
-        Value::Object(_) => vec![value.clone()],
+pub(crate) fn log_rows_ref(value: &Value) -> anyhow::Result<Vec<&Value>> {
+    let mut rows: Vec<&Value> = match value {
+        Value::Array(rows) => rows.iter().collect(),
+        Value::Object(_) => vec![value],
         Value::Null => Vec::new(),
         _ => anyhow::bail!("the log range did not return rows"),
     };
@@ -3635,12 +3673,17 @@ pub(crate) fn log_rows(value: &Value) -> anyhow::Result<Vec<Value>> {
     Ok(rows)
 }
 
+/// The same rows, owned.
+pub(crate) fn log_rows(value: &Value) -> anyhow::Result<Vec<Value>> {
+    Ok(log_rows_ref(value)?.into_iter().cloned().collect())
+}
+
 /// The lsn and tag of each `_repl_log` row, in lsn order, from a read that
 /// selected no body (`SELECT tag, <string> id AS id`). The tags a divergent
 /// copy hands to `lost` never depend on a body parsing (review H3).
 pub(crate) fn tags_from_log(value: &Value) -> anyhow::Result<Vec<(i64, String)>> {
     let mut tags = Vec::new();
-    for row in log_rows(value)? {
+    for row in log_rows_ref(value)? {
         if let Some(lsn) = record_key(row.get("id")) {
             let tag = row
                 .get("tag")
@@ -3659,8 +3702,8 @@ pub(crate) fn tags_from_log(value: &Value) -> anyhow::Result<Vec<(i64, String)>>
 pub(crate) fn entries_from_log(value: &Value, prev_fence: i64) -> anyhow::Result<Vec<Entry>> {
     let mut parsed = Vec::new();
     let mut fence_before = prev_fence;
-    for row in log_rows(value)? {
-        if let Some(entry) = entry_from_log(&row, fence_before)? {
+    for row in log_rows_ref(value)? {
+        if let Some(entry) = entry_from_log(row, fence_before)? {
             fence_before = entry.fence;
             parsed.push(entry);
         }
@@ -3727,7 +3770,7 @@ fn fenced_body(fence: i64, body: Body) -> anyhow::Result<Body> {
         .statement(&format!(
             "LET $sf = (SELECT VALUE fence FROM ONLY _repl:state) ?? 0; IF $sf > {fence} {{ THROW \"fenced\" }};"
         ))?
-        .append(&body))
+        .append_body(body))
 }
 
 /// What a replayed body throws on a copy whose cursor already holds its commit.
@@ -3745,7 +3788,7 @@ fn replay_body(fence: i64, commit: i64, body: Body) -> anyhow::Result<Body> {
             .statement(&format!(
                 "LET $replay_at = type::int((SELECT VALUE commit FROM _layout:cursor)[0] ?? 0); IF $replay_at >= {commit} {{ THROW \"{PAST_CURSOR}\" }};"
             ))?
-            .append(&body),
+            .append_body(body),
     )
 }
 
@@ -3753,7 +3796,7 @@ fn replay_body(fence: i64, commit: i64, body: Body) -> anyhow::Result<Body> {
 /// wrote on this shard and this version does not (`_layout_rids:{key}`), so a
 /// doc that loses a row loses it here too. A delete removes both lists. The
 /// lookup is by key on the shard's own data, so a replay gives the same rows.
-fn shard_body(items: &[Item], commit: i64, fence: i64, cursor: bool) -> anyhow::Result<Body> {
+fn shard_body(items: Vec<Item>, commit: i64, fence: i64, cursor: bool) -> anyhow::Result<Body> {
     let mut body = Body::new();
     for item in items {
         check_rids(&item.rids)?;
@@ -3771,7 +3814,7 @@ fn shard_body(items: &[Item], commit: i64, fence: i64, cursor: bool) -> anyhow::
             body = body.statement(&format!(
                 "FOR $layout_rid IN array::complement($layout_prev, ${rids}) {{ DELETE type::record($layout_rid); }}"
             ))?;
-            body = body.append(&item.body);
+            body = body.append_body(item.body);
             body = body.statement(&format!(
                 "UPSERT _layout_rids:{key} CONTENT {{ rids: ${rids} }}"
             ))?;
@@ -3799,7 +3842,10 @@ async fn run_filled(
     fence: i64,
     cursor: bool,
 ) -> anyhow::Result<()> {
-    let body = shard_body(items, commit, fence, cursor)?;
+    // The refill keeps `items` for the per-item retry a refusal runs, so
+    // the body takes a copy of them here (scale-audit L12).
+    note_item_copies(items);
+    let body = shard_body(items.to_vec(), commit, fence, cursor)?;
     crate::link::run_body(conn, namespace, built, &body).await
 }
 
@@ -4315,8 +4361,8 @@ async fn log_entries(
         format!("SELECT body, digest, tag, fence, <string> id AS id FROM _repl_log:{from}..={to};");
     let value = crate::link::query_logged(conn, &source.namespace, &source.database, &sql).await?;
     let mut out = BTreeMap::new();
-    for row in log_rows(&value)? {
-        if let Some(entry) = entry_from_log(&row, 0)? {
+    for row in log_rows_ref(&value)? {
+        if let Some(entry) = entry_from_log(row, 0)? {
             out.insert(entry.lsn, entry.body);
         }
     }
@@ -5136,7 +5182,7 @@ mod tests {
     fn a_small_commit_stays_one_entry() {
         let item = sample_item(1);
         let chunks =
-            super::commit_chunks(super::Body::new(), &[item], 256, 4 * 1024 * 1024).unwrap();
+            super::commit_chunks(super::Body::new(), vec![item], 256, 4 * 1024 * 1024).unwrap();
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].1.len(), 1);
     }
@@ -5144,7 +5190,7 @@ mod tests {
     #[test]
     fn a_large_commit_splits_on_the_doc_cap() {
         let items: Vec<_> = (0..300).map(sample_item).collect();
-        let chunks = super::commit_chunks(super::Body::new(), &items, 256, u32::MAX).unwrap();
+        let chunks = super::commit_chunks(super::Body::new(), items, 256, u32::MAX).unwrap();
         assert_eq!(chunks.len(), 2, "{}", chunks.len());
         assert_eq!(chunks[0].1.len(), 256);
         assert_eq!(chunks[1].1.len(), 44);
@@ -5157,7 +5203,7 @@ mod tests {
     #[test]
     fn one_oversized_item_is_rejected() {
         let item = sample_item(7);
-        let err = super::commit_chunks(super::Body::new(), &[item], 256, 40)
+        let err = super::commit_chunks(super::Body::new(), vec![item], 256, 40)
             .expect_err("item over the per-item cap must be rejected");
         assert!(
             err.to_string().contains("item too large"),
@@ -5172,7 +5218,7 @@ mod tests {
         let first = sample_item(7);
         let mut second = sample_item(7);
         second.item = "other".into();
-        let err = super::commit_chunks(super::Body::new(), &[first, second], 1, 4 * 1024 * 1024)
+        let err = super::commit_chunks(super::Body::new(), vec![first, second], 1, 4 * 1024 * 1024)
             .expect_err("within-job key collision must be rejected before chunk 1");
         assert!(
             err.to_string().contains("key collision"),
@@ -5217,14 +5263,14 @@ mod tests {
         let items_2000 = make_items(2000);
         let t0 = std::time::Instant::now();
         let chunks_2000 =
-            super::commit_chunks(super::Body::new(), &items_2000, 256, max_bytes).unwrap();
+            super::commit_chunks(super::Body::new(), items_2000, 256, max_bytes).unwrap();
         let t_2000 = t0.elapsed();
         assert!(!chunks_2000.is_empty());
 
         let items_4000 = make_items(4000);
         let t1 = std::time::Instant::now();
         let chunks_4000 =
-            super::commit_chunks(super::Body::new(), &items_4000, 256, max_bytes).unwrap();
+            super::commit_chunks(super::Body::new(), items_4000, 256, max_bytes).unwrap();
         let t_4000 = t1.elapsed();
 
         let total_items: usize = chunks_4000.iter().map(|(_, items)| items.len()).sum();
@@ -5246,6 +5292,61 @@ mod tests {
         assert!(
             t_4000 < floor * 3,
             "H15: non-linear scaling: t(4000)={t_4000:?}, t(2000)={t_2000:?}"
+        );
+    }
+
+    /// scale-audit L12: an item's body is copied once from `commit_chunks` to
+    /// the commit entry that is sent first (the body the entry binds), and not
+    /// at all from the chunk's items to the shard body. The pure functions
+    /// the write path runs, in its order, counted on this thread.
+    #[cfg(feature = "fault")]
+    #[test]
+    fn an_item_body_is_copied_once_before_the_first_send() {
+        let payload = "x".repeat(200);
+        let items: Vec<super::Item> = (0..4_i64)
+            .map(|n| {
+                let body = super::Body::new()
+                    .upsert(
+                        &format!("page:doc{n}"),
+                        serde_json::json!({ "id": n, "title": format!("Document {n}"), "summary": payload }),
+                    )
+                    .upsert(
+                        &format!("block:['doc{n}', 'b0']"),
+                        serde_json::json!({ "doc": n, "idx": 0, "text": payload }),
+                    );
+                super::Item {
+                    key: n,
+                    item: format!("doc:{n}"),
+                    tag: "project".into(),
+                    rids: vec![format!("page:doc{n}"), format!("block:['doc{n}', 'b0']")],
+                    body,
+                    delete: false,
+                }
+            })
+            .collect();
+        let again = items.clone();
+        let count = items.len() as u64;
+        let max_bytes = 4 * 1024 * 1024_u32;
+
+        let before = crate::body::body_copies();
+        let chunks = super::commit_chunks(super::Body::new(), items, 256, max_bytes).unwrap();
+        let commit_copies = crate::body::body_copies() - before;
+        assert_eq!(chunks.len(), 1, "four items fit one entry");
+
+        // The same items, as the chunk hands them to `fan_out`.
+        let before = crate::body::body_copies();
+        let mut grouped = super::group_items(again, 1, None).unwrap();
+        let group = grouped.remove(&0).expect("one shard holds every item");
+        for pack in super::pack_items(group, 256, max_bytes) {
+            let body = super::shard_body(pack, 1, 1, true).unwrap();
+            assert!(body.byte_len() > 0);
+        }
+        let shard_copies = crate::body::body_copies() - before;
+        assert_eq!(
+            (commit_copies, shard_copies),
+            (count, 0),
+            "copies of item bodies: from commit_chunks to the commit entry (one per item, the \
+             body the entry binds), then from the chunk's items to the shard body (none)"
         );
     }
 
@@ -5427,12 +5528,12 @@ mod tests {
                     "push_item accepted bad rid {rid:?} (delete={delete})"
                 );
                 assert!(
-                    super::commit_chunks(super::Body::new(), &[item.clone()], 10, 64 * 1024)
+                    super::commit_chunks(super::Body::new(), vec![item.clone()], 10, 64 * 1024)
                         .is_err(),
                     "commit_chunks accepted bad rid {rid:?} (delete={delete})"
                 );
                 assert!(
-                    super::shard_body(&[item], 1, 1, false).is_err(),
+                    super::shard_body(vec![item], 1, 1, false).is_err(),
                     "shard_body accepted bad rid {rid:?} (delete={delete})"
                 );
             }
@@ -5453,9 +5554,9 @@ mod tests {
         let mut item = sample_item(2);
         item.rids = good.iter().map(|s| (*s).to_string()).collect();
         super::push_item(super::Body::new(), &item).expect("push_item accepts valid rids");
-        super::commit_chunks(super::Body::new(), &[item.clone()], 10, 64 * 1024)
+        super::commit_chunks(super::Body::new(), vec![item.clone()], 10, 64 * 1024)
             .expect("commit_chunks accepts valid rids");
-        super::shard_body(&[item], 1, 1, false).expect("shard_body accepts valid rids");
+        super::shard_body(vec![item], 1, 1, false).expect("shard_body accepts valid rids");
         let row = serde_json::json!({
             "key": 2,
             "item": "b",

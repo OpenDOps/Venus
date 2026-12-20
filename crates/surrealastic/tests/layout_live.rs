@@ -2787,7 +2787,8 @@ async fn a_fresh_read_past_the_cursor_is_behind() {
             None,
             Duration::from_secs(2),
         )
-        .await;
+        .await
+        .map(|value| value.to_string());
     assert!(routed.is_ok_and(|rows| rows.contains("row:0")));
     finish(&cluster, &scratch).await;
     drop(layout);

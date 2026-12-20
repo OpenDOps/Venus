@@ -103,7 +103,7 @@ pub async fn exact(
         "SELECT doc_id, norm FROM mention WHERE norm = '{}' LIMIT 20",
         literal(norm)?
     );
-    let text = router
+    let reply = router
         .read_set(
             &commit_set_id(ws),
             &query,
@@ -114,7 +114,7 @@ pub async fn exact(
         .await
         .map_err(|err| anyhow::anyhow!(err))
         .context("exact read")?;
-    Ok(parse_exact(&text))
+    Ok(parse_exact(reply))
 }
 
 /// `heading_text` indexes `text` and `body`. Surreal matches both through
@@ -189,12 +189,12 @@ async fn hydrate(
     let Some(query) = hydrate_sql(hits) else {
         return Ok(HashMap::new());
     };
-    let text = router
+    let reply = router
         .read_set(&commit_set_id(ws), &query, None, min_lsn, timeout)
         .await
         .map_err(|err| anyhow::anyhow!(err))?;
     let mut out = HashMap::new();
-    for row in rows(&text) {
+    for row in rows(reply) {
         let Some(rid) = text_field(&row, "rid") else {
             continue;
         };
@@ -252,7 +252,7 @@ fn merge_hits(mut found: Vec<Hit>) -> Vec<Hit> {
 }
 
 fn parse_hits(text: &str) -> Vec<Hit> {
-    rows(text)
+    rows_of_text(text)
         .into_iter()
         .filter_map(|row| {
             let doc_id = text_field(&row, "doc_id")?;
@@ -271,8 +271,10 @@ fn parse_hits(text: &str) -> Vec<Hit> {
         .collect()
 }
 
-fn parse_exact(text: &str) -> Vec<ExactHit> {
-    rows(text)
+/// `exact`'s hits out of the commit set's reply: the rows `read_set`
+/// converted, taken by value (scale-audit L12).
+fn parse_exact(reply: Value) -> Vec<ExactHit> {
+    rows(reply)
         .into_iter()
         .filter_map(|row| {
             Some(ExactHit {
@@ -283,20 +285,24 @@ fn parse_exact(text: &str) -> Vec<ExactHit> {
         .collect()
 }
 
-fn rows(text: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(line) {
-            Ok(Value::Array(rows)) => out.extend(rows),
-            Ok(value @ Value::Object(_)) => out.push(value),
-            _ => {}
-        }
+/// The rows of one reply: an array of rows, or one row as an object. The
+/// reply is taken by value; nothing is copied or parsed.
+fn rows(reply: Value) -> Vec<Value> {
+    match reply {
+        Value::Array(rows) => rows,
+        value @ Value::Object(_) => vec![value],
+        _ => Vec::new(),
     }
-    out
+}
+
+/// The rows of `read_layout`'s text: one reply per shard, one per line.
+fn rows_of_text(text: &str) -> Vec<Value> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(rows)
+        .collect()
 }
 
 fn number(value: &Value) -> f64 {
@@ -370,7 +376,38 @@ fn text_field(row: &Value, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hydrate_sql, literal, page, search_sql, Hit, MAX_K, MAX_OFFSET, MAX_TEXT};
+    use super::{
+        hydrate_sql, literal, page, rows, rows_of_text, search_sql, Hit, MAX_K, MAX_OFFSET,
+        MAX_TEXT,
+    };
+
+    /// scale-audit L12: a reply is read by value (an array of rows, or one
+    /// object row; anything else is no row), and the per-shard text
+    /// `read_layout` still gives holds the same rows.
+    #[test]
+    fn rows_come_from_a_reply_or_from_the_layout_text() {
+        let reply = serde_json::json!([{ "n": 1 }, { "n": 2 }]);
+        assert_eq!(
+            rows(reply.clone()),
+            vec![serde_json::json!({ "n": 1 }), serde_json::json!({ "n": 2 })]
+        );
+        assert_eq!(
+            rows(serde_json::json!({ "n": 1 })),
+            vec![serde_json::json!({ "n": 1 })]
+        );
+        assert!(rows(serde_json::json!(1)).is_empty());
+        assert!(rows(serde_json::Value::Null).is_empty());
+        let text = format!(
+            "{}\n {}\n 7 \n",
+            serde_json::json!([{ "n": 1 }]),
+            serde_json::json!({ "n": 2 })
+        );
+        assert_eq!(
+            rows_of_text(&text),
+            vec![serde_json::json!({ "n": 1 }), serde_json::json!({ "n": 2 })]
+        );
+        assert!(rows_of_text("").is_empty());
+    }
 
     fn hit(n: usize) -> Hit {
         Hit {

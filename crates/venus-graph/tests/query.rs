@@ -279,6 +279,7 @@ async fn graph_floor(env: &Env) {
             Duration::from_secs(2),
         )
         .await
+        .map(|value| value.to_string())
         .expect("Graph floor");
     let lsn = leading_number(&text);
     let hits = venus_graph::exact(&env.router, &env.ws, MENTION, Some(lsn))
@@ -476,6 +477,7 @@ async fn hedge(env: &Env) {
             Duration::from_secs(2),
         )
         .await
+        .map(|value| value.to_string())
         .expect("Hedge");
     assert!(
         text.contains("Alphaheading") || text.contains("alpha"),
@@ -560,7 +562,8 @@ async fn hedge_error_keeps_primary(env: &Env) {
     let text = read
         .await
         .expect("Hedge error: the read task")
-        .expect("Hedge error");
+        .expect("Hedge error")
+        .to_string();
     assert!(
         text.contains("Alphaheading") || text.contains("alpha"),
         "Hedge error {text}"
@@ -646,6 +649,7 @@ async fn fresh_read(env: &Env) {
             Duration::from_secs(2),
         )
         .await
+        .map(|value| value.to_string())
         .expect("Fresh read");
     assert!(text.contains("Newheading"), "Fresh read {text}");
     assert!(!text.contains("Alphaheading"), "Fresh read {text}");
@@ -929,6 +933,7 @@ async fn cancel_releases(env: &Env) {
             Duration::from_secs(2),
         )
         .await
+        .map(|value| value.to_string())
         .expect("Cancel");
     assert!(
         text.contains("heading") || text.contains("[]"),
@@ -973,6 +978,7 @@ async fn statement_stays(env: &Env) {
             Duration::from_secs(2),
         )
         .await
+        .map(|value| value.to_string())
         .expect("Statement");
     assert!(
         text.contains("heading") || text.contains("Alpha"),
@@ -1320,6 +1326,7 @@ async fn a_router_read_that_writes_is_refused(env: &Env) {
         .router
         .read_set(&set, &probe, None, None, Duration::from_secs(2))
         .await
+        .map(|value| value.to_string())
         .expect("Refused write: probe");
     assert!(before.contains("Betaheading"), "Refused write {before}");
     for (sql, refused) in [
@@ -1350,6 +1357,7 @@ async fn a_router_read_that_writes_is_refused(env: &Env) {
         .router
         .read_set(&set, &probe, None, None, Duration::from_secs(2))
         .await
+        .map(|value| value.to_string())
         .expect("Refused write: probe");
     assert_eq!(before, after, "Refused write: a router read wrote");
 }
