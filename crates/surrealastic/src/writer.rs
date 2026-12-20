@@ -447,6 +447,208 @@ fn reference_of(ack: i32, copies: usize, read: &[Seen], shard: bool) -> Option<&
         .max_by_key(|row| (row.row, row.applied, row.applied_fence))
 }
 
+/// Whether a rederive of the head may move it (scale-audit M25). On an
+/// `ack` > 1 set it needs what the claim needs: `read_set_need` answers out
+/// of the set's `copies`, and under D15 an answer that holds no
+/// `_repl:state` row counts only when every member answered empty. `ack` 1
+/// needs one answer. A `joining`, `refused` or `failed` copy is no answer:
+/// the first was never written to, the other two are about to be repaired,
+/// so none of them vouches for the acknowledged history. `members` is how
+/// many non-`joining` copies the set has.
+fn rederive_has_quorum(ack: i32, copies: usize, members: usize, read: &[Seen]) -> bool {
+    let answers: Vec<&Seen> = read
+        .iter()
+        .filter(|seen| seen.pg_state != "joining" && !refused_or_failed(&seen.pg_state))
+        .collect();
+    if ack > 1 {
+        quorum_reached(read_set_need(ack, copies), members, &answers)
+    } else {
+        !answers.is_empty()
+    }
+}
+
+/// On a set that is not a shard, a copy whose log is not a prefix of the
+/// highest tip is an extra tail: it does not become the reference, and
+/// the reference does not gain its entries. A longer tip that disagrees
+/// on a shared fence is the tail. A same-length tip with a lower fence is
+/// the tail. A shorter log with the same fences is only behind.
+async fn elect_reference<'a>(
+    cluster: &Cluster,
+    namespace: &str,
+    batch: i64,
+    ack: i32,
+    copies: usize,
+    read: &'a [Seen],
+    shard: bool,
+) -> (Option<&'a Seen>, Vec<(String, i64)>) {
+    if shard {
+        return (reference_of(ack, copies, read, true), Vec::new());
+    }
+    let mut banned = HashSet::new();
+    let mut extras = Vec::new();
+    loop {
+        let eligible: Vec<Seen> = read
+            .iter()
+            .filter(|row| !banned.contains(&row.node))
+            .cloned()
+            .collect();
+        let Some(node) = reference_of(ack, copies, &eligible, false).map(|row| row.node.clone())
+        else {
+            return (None, extras);
+        };
+        let candidate = read.iter().find(|row| row.node == node).expect("candidate");
+        let mut reject: Option<i64> = None;
+        let mut candidate_unreadable = false;
+        let mut pending = Vec::new();
+        for other in read {
+            if other.node == candidate.node
+                || banned.contains(&other.node)
+                || refused_or_failed(&other.pg_state)
+            {
+                continue;
+            }
+            match tail_of(cluster, namespace, batch, candidate, other).await {
+                Tail::Agree | Tail::Disjoint => {}
+                Tail::Unreadable { candidate_failed } => {
+                    if candidate_failed || candidate.applied > other.applied {
+                        banned.insert(candidate.node.clone());
+                        candidate_unreadable = true;
+                        break;
+                    }
+                }
+                Tail::Extra {
+                    on_candidate,
+                    common,
+                } => {
+                    if on_candidate {
+                        reject = Some(common);
+                        break;
+                    }
+                    pending.push((other.node.clone(), common));
+                }
+            }
+        }
+        if candidate_unreadable {
+            continue;
+        }
+        if let Some(common) = reject {
+            banned.insert(candidate.node.clone());
+            extras.push((candidate.node.clone(), common));
+            continue;
+        }
+        for (node, common) in pending {
+            banned.insert(node.clone());
+            extras.push((node, common));
+        }
+        let candidate = read.iter().find(|row| row.node == node).expect("candidate");
+        return (Some(candidate), extras);
+    }
+}
+
+/// `other` against `candidate`. Checks the single tip row first (under the
+/// guard's `prev_fence` chain, matching `(tip, fence)` guarantees matching
+/// prefixes below `tip`), and pages downward in `batch` windows only on a
+/// mismatch (review H12).
+async fn tail_of(
+    cluster: &Cluster,
+    namespace: &str,
+    batch: i64,
+    candidate: &Seen,
+    other: &Seen,
+) -> Tail {
+    let tip = candidate.applied.min(other.applied);
+    if tip == 0 {
+        return Tail::Agree;
+    }
+    let Ok(left_tip) = fences_range(cluster, namespace, candidate, tip, tip).await else {
+        return Tail::Unreadable {
+            candidate_failed: true,
+        };
+    };
+    let Ok(right_tip) = fences_range(cluster, namespace, other, tip, tip).await else {
+        return Tail::Unreadable {
+            candidate_failed: false,
+        };
+    };
+    if let (Some(l), Some(r)) = (left_tip.get(&tip), right_tip.get(&tip)) {
+        if l == r {
+            return Tail::Agree;
+        }
+    }
+    let mut lowest_shared = if left_tip.contains_key(&tip) && right_tip.contains_key(&tip) {
+        Some(tip)
+    } else {
+        None
+    };
+    let mut high = tip - 1;
+    while high >= 1 {
+        let low = (high - batch + 1).max(1);
+        let Ok(left) = fences_range(cluster, namespace, candidate, low, high).await else {
+            return Tail::Unreadable {
+                candidate_failed: true,
+            };
+        };
+        let Ok(right) = fences_range(cluster, namespace, other, low, high).await else {
+            return Tail::Unreadable {
+                candidate_failed: false,
+            };
+        };
+        for lsn in (low..=high).rev() {
+            match (left.get(&lsn), right.get(&lsn)) {
+                (Some(l), Some(r)) if l == r => {
+                    return Tail::Extra {
+                        on_candidate: candidate.applied > other.applied,
+                        common: lsn,
+                    };
+                }
+                (Some(_), Some(_)) => lowest_shared = Some(lsn),
+                _ => {}
+            }
+        }
+        if left.is_empty() || right.is_empty() {
+            break;
+        }
+        high = low - 1;
+    }
+    match lowest_shared.map(|lsn| lsn - 1) {
+        Some(common) => Tail::Extra {
+            on_candidate: candidate.applied > other.applied,
+            common,
+        },
+        None => Tail::Disjoint,
+    }
+}
+
+/// One range read of `_repl_log` from `from` through `to` on this copy.
+async fn fences_range(
+    cluster: &Cluster,
+    namespace: &str,
+    copy: &Seen,
+    from: i64,
+    to: i64,
+) -> anyhow::Result<BTreeMap<i64, i64>> {
+    let bound = Duration::from_secs(2);
+    let conn = tokio::time::timeout(bound, cluster.maint_conn(&copy.node, &copy.url))
+        .await
+        .map_err(|_| anyhow::anyhow!("fences_range dial {} timed out", copy.node))??;
+    match tokio::time::timeout(
+        bound,
+        crate::link::log_fences(&conn, namespace, &copy.database, from, to),
+    )
+    .await
+    {
+        Ok(Ok(map)) => Ok(map),
+        Ok(Err(err)) => {
+            cluster.drop_maint_conn(&copy.node, &conn).await;
+            Err(err)
+        }
+        Err(_) => {
+            cluster.drop_maint_conn(&copy.node, &conn).await;
+            anyhow::bail!("fences_range on {} timed out", copy.node)
+        }
+    }
+}
+
 /// First pause between `settle_short` resend rounds. Doubles up to the probe
 /// interval. The first round is sent at once.
 const FIRST_RESEND: Duration = Duration::from_millis(50);
@@ -1699,138 +1901,17 @@ impl Writer {
         read: &'a [Seen],
         shard: bool,
     ) -> (Option<&'a Seen>, Vec<(String, i64)>) {
-        if shard {
-            return (reference_of(set.ack, copies, read, true), Vec::new());
-        }
-        let mut banned = HashSet::new();
-        let mut extras = Vec::new();
-        loop {
-            let eligible: Vec<Seen> = read
-                .iter()
-                .filter(|row| !banned.contains(&row.node))
-                .cloned()
-                .collect();
-            let Some(node) =
-                reference_of(set.ack, copies, &eligible, false).map(|row| row.node.clone())
-            else {
-                return (None, extras);
-            };
-            let candidate = read.iter().find(|row| row.node == node).expect("candidate");
-            let mut reject: Option<i64> = None;
-            let mut candidate_unreadable = false;
-            let mut pending = Vec::new();
-            for other in read {
-                if other.node == candidate.node
-                    || banned.contains(&other.node)
-                    || refused_or_failed(&other.pg_state)
-                {
-                    continue;
-                }
-                match self.tail_of(set, candidate, other).await {
-                    Tail::Agree | Tail::Disjoint => {}
-                    Tail::Unreadable { candidate_failed } => {
-                        if candidate_failed || candidate.applied > other.applied {
-                            banned.insert(candidate.node.clone());
-                            candidate_unreadable = true;
-                            break;
-                        }
-                    }
-                    Tail::Extra {
-                        on_candidate,
-                        common,
-                    } => {
-                        if on_candidate {
-                            reject = Some(common);
-                            break;
-                        }
-                        pending.push((other.node.clone(), common));
-                    }
-                }
-            }
-            if candidate_unreadable {
-                continue;
-            }
-            if let Some(common) = reject {
-                banned.insert(candidate.node.clone());
-                extras.push((candidate.node.clone(), common));
-                continue;
-            }
-            for (node, common) in pending {
-                banned.insert(node.clone());
-                extras.push((node, common));
-            }
-            let candidate = read.iter().find(|row| row.node == node).expect("candidate");
-            return (Some(candidate), extras);
-        }
-    }
-
-    /// `other` against `candidate`. Checks the single tip row first (under the
-    /// guard's `prev_fence` chain, matching `(tip, fence)` guarantees matching
-    /// prefixes below `tip`), and pages downward in `REPL_CATCHUP_BATCH`
-    /// windows only on a mismatch (review H12).
-    async fn tail_of(&self, set: &SetRow, candidate: &Seen, other: &Seen) -> Tail {
-        let tip = candidate.applied.min(other.applied);
-        if tip == 0 {
-            return Tail::Agree;
-        }
-        let Ok(left_tip) = self.fences_range(set, candidate, tip, tip).await else {
-            return Tail::Unreadable {
-                candidate_failed: true,
-            };
-        };
-        let Ok(right_tip) = self.fences_range(set, other, tip, tip).await else {
-            return Tail::Unreadable {
-                candidate_failed: false,
-            };
-        };
-        if let (Some(l), Some(r)) = (left_tip.get(&tip), right_tip.get(&tip)) {
-            if l == r {
-                return Tail::Agree;
-            }
-        }
-        let mut lowest_shared = if left_tip.contains_key(&tip) && right_tip.contains_key(&tip) {
-            Some(tip)
-        } else {
-            None
-        };
         let batch = i64::from(self.cluster.config().catchup_batch.max(1));
-        let mut high = tip - 1;
-        while high >= 1 {
-            let low = (high - batch + 1).max(1);
-            let Ok(left) = self.fences_range(set, candidate, low, high).await else {
-                return Tail::Unreadable {
-                    candidate_failed: true,
-                };
-            };
-            let Ok(right) = self.fences_range(set, other, low, high).await else {
-                return Tail::Unreadable {
-                    candidate_failed: false,
-                };
-            };
-            for lsn in (low..=high).rev() {
-                match (left.get(&lsn), right.get(&lsn)) {
-                    (Some(l), Some(r)) if l == r => {
-                        return Tail::Extra {
-                            on_candidate: candidate.applied > other.applied,
-                            common: lsn,
-                        };
-                    }
-                    (Some(_), Some(_)) => lowest_shared = Some(lsn),
-                    _ => {}
-                }
-            }
-            if left.is_empty() || right.is_empty() {
-                break;
-            }
-            high = low - 1;
-        }
-        match lowest_shared.map(|lsn| lsn - 1) {
-            Some(common) => Tail::Extra {
-                on_candidate: candidate.applied > other.applied,
-                common,
-            },
-            None => Tail::Disjoint,
-        }
+        elect_reference(
+            &self.cluster,
+            &set.namespace,
+            batch,
+            set.ack,
+            copies,
+            read,
+            shard,
+        )
+        .await
     }
 
     /// A read-set copy at the head lsn but under a different fence holds a
@@ -2903,26 +2984,7 @@ impl Writer {
         from: i64,
         to: i64,
     ) -> anyhow::Result<BTreeMap<i64, i64>> {
-        let bound = Duration::from_secs(2);
-        let conn = tokio::time::timeout(bound, self.cluster.maint_conn(&copy.node, &copy.url))
-            .await
-            .map_err(|_| anyhow::anyhow!("fences_range dial {} timed out", copy.node))??;
-        match tokio::time::timeout(
-            bound,
-            crate::link::log_fences(&conn, &set.namespace, &copy.database, from, to),
-        )
-        .await
-        {
-            Ok(Ok(map)) => Ok(map),
-            Ok(Err(err)) => {
-                self.cluster.drop_maint_conn(&copy.node, &conn).await;
-                Err(err)
-            }
-            Err(_) => {
-                self.cluster.drop_maint_conn(&copy.node, &conn).await;
-                anyhow::bail!("fences_range on {} timed out", copy.node)
-            }
-        }
+        fences_range(&self.cluster, &set.namespace, copy, from, to).await
     }
 
     /// One state read on the reference after a failed shard fill. The
@@ -5298,11 +5360,17 @@ impl Mover {
         sets.get(set_id).is_some_and(|set| set.head == lsn)
     }
 
-    /// Read `_repl:state` from every reachable copy and set the head to the
-    /// highest `(applied_lsn, applied_fence)`, the same rule as `load_set`. A
-    /// copy at that head is `in_sync`; a copy behind it is caught up.
-    /// A rederive that reached no copy left the head where it was (review
-    /// M4). Run it again before the set is used. `true` when it ran.
+    /// Read `_repl:state` from every copy and set the head to the reference
+    /// `load_set` elects. On an `ack` > 1 set the head moves only once
+    /// `read_set_need` member copies answered (D15, scale-audit M25): the
+    /// answers overlap the acknowledged entries, so one copy's unacknowledged
+    /// tip is not the head and no acked copy is caught up from it. The tip is
+    /// `reference_of`'s pick, verified against the other logs when the tips
+    /// differ: a copy whose extra tail disagrees on a shared fence is `failed`
+    /// and repaired, never the reference. A copy at the head is `in_sync`; a
+    /// copy behind it is caught up. A rederive that could not move the head
+    /// (too few answers, no reference) left it where it was (review M4). Run it
+    /// again before the set is used. `true` when it ran.
     async fn rederive_if_pending(&self, set_id: &str) -> bool {
         let pending = self
             .sets
@@ -5317,52 +5385,88 @@ impl Mover {
     }
 
     async fn rederive_head(&self, set_id: &str) {
-        let (namespace, copies) = {
+        let (namespace, ack, copies, members, shard, targets) = {
             let sets = self.sets.lock().await;
             let Some(set) = sets.get(set_id) else {
                 return;
             };
             (
                 set.row.namespace.clone(),
+                set.row.ack,
+                set.copies.len(),
+                set.copies
+                    .values()
+                    .filter(|copy| copy.state != "joining")
+                    .count(),
+                set.shard,
                 set.copies
                     .iter()
                     // A survivor holds history from before the restart (review
                     // D8, C2): it never defines the head.
                     .filter(|(node, _)| !self.is_survivor(set_id, node))
-                    .map(|(node, copy)| (node.clone(), copy.url.clone(), copy.db()))
+                    .map(|(node, copy)| {
+                        (
+                            node.clone(),
+                            copy.url.clone(),
+                            copy.db(),
+                            copy.state.clone(),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
         };
         let bound = Duration::from_secs(2);
-        let mut reached = Vec::new();
-        for (node, url, database) in copies {
+        let mut read = Vec::new();
+        for (node, url, database, pg_state) in targets {
             let Ok(Ok(conn)) =
                 tokio::time::timeout(bound, self.cluster.maint_conn(&node, &url)).await
             else {
                 continue;
             };
-            let Ok(Ok((applied, applied_fence))) =
-                tokio::time::timeout(bound, crate::link::state_of(&conn, &namespace, &database))
-                    .await
-            else {
+            let answer = tokio::time::timeout(
+                bound,
+                crate::link::repl_state_row(&conn, &namespace, &database),
+            )
+            .await;
+            let Ok(answer) = answer else {
                 self.cluster.drop_maint_conn(&node, &conn).await;
                 continue;
             };
-            reached.push((node, applied, applied_fence));
+            // A statement error is not applied 0 (recover-5 H1): the copy did
+            // not answer.
+            let Some((applied, applied_fence, row)) = state_answer(answer) else {
+                self.cluster.drop_maint_conn(&node, &conn).await;
+                continue;
+            };
+            read.push(Seen {
+                node,
+                url,
+                database,
+                applied,
+                applied_fence,
+                pg_state,
+                row,
+            });
         }
-        if reached.is_empty() {
-            // Nothing to derive from. Keep the head, and try again when the
-            // set is used (review M4): a copy that answers then fixes it.
+        if !rederive_has_quorum(ack, copies, members, &read) {
+            // Nothing to derive from, or too few answers to overlap the acked
+            // entries (scale-audit M25). Keep the head, and try again when the
+            // set is used (review M4): the copies that answer then fix it.
             if let Some(set) = self.sets.lock().await.get_mut(set_id) {
                 set.rederive = true;
             }
             return;
         }
-        let (head, head_fence) = reached
-            .iter()
-            .map(|(_, applied, fence)| (*applied, *fence))
-            .max()
-            .unwrap();
+        let batch = i64::from(self.cluster.config().catchup_batch.max(1));
+        let (reference, extras) =
+            elect_reference(&self.cluster, &namespace, batch, ack, copies, &read, shard).await;
+        let Some(reference) = reference else {
+            if let Some(set) = self.sets.lock().await.get_mut(set_id) {
+                set.rederive = true;
+            }
+            return;
+        };
+        let (head, head_fence) = (reference.applied, reference.applied_fence);
         let mut behind = Vec::new();
         let mut at_head = Vec::new();
         {
@@ -5373,27 +5477,61 @@ impl Mover {
             set.head = head;
             set.head_fence = head_fence;
             set.rederive = false;
-            for (node, applied, _) in &reached {
-                if let Some(copy) = set.copies.get_mut(node) {
-                    copy.applied = *applied;
+            for seen in &read {
+                if let Some(copy) = set.copies.get_mut(&seen.node) {
+                    copy.applied = seen.applied;
                 }
             }
-            for (node, copy) in &set.copies {
+            for seen in &read {
+                let Some(copy) = set.copies.get(&seen.node) else {
+                    continue;
+                };
                 if refused_or_failed(&copy.state) || copy.catching {
                     continue;
                 }
-                if copy.applied < head {
-                    behind.push(node.clone());
-                } else if reached.iter().any(|(n, _, _)| n == node) {
-                    at_head.push((node.clone(), copy.applied));
+                if seen.applied < head {
+                    behind.push(seen.node.clone());
+                } else if (seen.applied, seen.applied_fence) == (head, head_fence)
+                    // A `joining` copy is filled by catch-up, which makes it
+                    // `in_sync`; an empty head is not a fill (D15, review C2).
+                    && copy.state != "joining"
+                {
+                    at_head.push((seen.node.clone(), seen.applied));
                 }
+                // A copy above the head, or at its lsn under another fence,
+                // is neither: the next write judges it (`divergent`).
             }
+        }
+        // The extra tails are `failed` before any catch-up picks its source,
+        // and repaired off the write path as a `divergent` reply repairs a
+        // copy (divergence.md step 3).
+        for (node, common) in &extras {
+            fail_at(
+                &self.cluster,
+                &self.sets,
+                set_id,
+                node,
+                Some(*common),
+                store::FailReason::Divergent,
+                &self.lease,
+                &self.holder,
+                self.fence,
+            )
+            .await;
         }
         for (node, applied) in at_head {
             self.mark_in_sync(set_id, &node, applied).await;
         }
         for node in behind {
             let _ = self.start(set_id, &node, None).await;
+        }
+        let kind = if shard {
+            Inherited::Refill
+        } else {
+            Inherited::Rebuild
+        };
+        for (node, _) in extras {
+            spawn_repair(self.clone(), set_id.to_string(), node, kind);
         }
     }
 
@@ -8606,6 +8744,70 @@ mod tests {
         assert!(quorum_reached(2, 3, &[&populated, &lagging]));
         let failed = seen("b", 6, "failed", true);
         assert!(quorum_reached(2, 3, &[&populated, &failed]));
+    }
+
+    /// scale-audit M25: a rederive of the head on an `ack` > 1 set needs the
+    /// answers a claim needs. One copy alone, holding an unacknowledged tip
+    /// while the two that acked are unreachable, is no quorum; a `joining`,
+    /// `refused` or `failed` copy is no answer; an empty copy counts only when
+    /// every member answered empty (D15). `ack` 1 needs one answer.
+    #[test]
+    fn a_rederive_of_the_head_needs_a_quorum_of_member_answers() {
+        let seen = |node: &str, applied: i64, pg_state: &str, row: bool| Seen {
+            node: node.into(),
+            url: String::new(),
+            database: "db".into(),
+            applied,
+            applied_fence: 0,
+            pg_state: pg_state.into(),
+            row,
+        };
+        let acked = seen("a", 10, "in_sync", true);
+        let unacked = seen("g", 11, "in_sync", true);
+        let three = |read: &[Seen]| rederive_has_quorum(2, 3, 3, read);
+        let two = |read: &[Seen]| rederive_has_quorum(2, 2, 2, read);
+        let one = |read: &[Seen]| rederive_has_quorum(1, 2, 2, read);
+        // The Flow: nodes 0 and 4 unreachable, only node 5 answers.
+        assert!(
+            !three(std::slice::from_ref(&unacked)),
+            "one copy's unacknowledged tip moved the head"
+        );
+        assert!(!three(&[]), "no answer is no quorum");
+        // Two members answer, one of them `lagging`: the quorum (its position
+        // overlaps the acked pairs, recover-5 H3).
+        let lagging = seen("g", 11, "lagging", true);
+        assert!(three(&[acked.clone(), lagging.clone()]));
+        assert!(three(&[acked.clone(), unacked.clone()]));
+        // A `joining`, `refused` or `failed` copy is no second answer.
+        for state in ["joining", "refused", "failed"] {
+            assert!(
+                !three(&[acked.clone(), seen("g", 11, state, true)]),
+                "{state} counted as an answer"
+            );
+        }
+        assert!(three(&[
+            acked.clone(),
+            seen("g", 11, "refused", true),
+            seen("b", 10, "in_sync", true)
+        ]));
+        // D15: an empty copy is no answer while a member is silent, and the
+        // quorum when every member answered empty.
+        let wiped = seen("a", 0, "in_sync", false);
+        assert!(!three(&[wiped.clone(), unacked.clone()]));
+        assert!(!three(&[wiped.clone(), seen("b", 0, "in_sync", false)]));
+        assert!(three(&[
+            wiped.clone(),
+            seen("b", 0, "in_sync", false),
+            seen("g", 0, "in_sync", false)
+        ]));
+        // `read_set_need` over the set's copies: two copies, `ack` 2, need one.
+        assert!(two(std::slice::from_ref(&unacked)));
+        assert!(!two(&[]));
+        // `ack` 1: a live write may have committed on only one copy, so one
+        // answer is enough, a `lagging` one too; a `joining` one is none.
+        assert!(one(&[lagging]));
+        assert!(!one(&[seen("g", 0, "joining", false)]));
+        assert!(!one(&[]));
     }
 
     #[test]
