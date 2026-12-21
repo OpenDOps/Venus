@@ -60,6 +60,15 @@ async fn third_node_live() {
     let rejoined = no_id_reuse(&env, &removed, stopped).await;
     draining(&env, &rejoined).await;
     no_rehash(&env).await;
+    // scale-audit L20: `draining` left two search nodes; the machine it
+    // removed joins again, then the pins of M20 and C3 at this layer, the
+    // re-join of a machine whose stale databases stayed on its disk, and H17,
+    // which leaves two search nodes.
+    join_removed_machine(&env).await;
+    stray_joining_copy_is_removed(&env).await;
+    stopped_writer_placement_is_a_no_op(&env).await;
+    rejoin_without_wipe(&env).await;
+    drain_below_copies_zones(&env).await;
     monitor.shutdown().await;
 }
 
@@ -364,6 +373,485 @@ async fn no_rehash(env: &Env) {
     }
 }
 
+/// The machine of a `removed` search node that no live node uses joins again
+/// under the next id: `draining` left it with no copy and no database, so its
+/// disk is as good as new. Three search nodes again, which the scenarios
+/// below need (a spare for a replacement, two nodes to drain).
+async fn join_removed_machine(env: &Env) {
+    let live: BTreeSet<u16> = search_nodes(env)
+        .await
+        .iter()
+        .map(|node| port_of(node))
+        .collect();
+    let removed: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT node_id, url, zone FROM repl_node WHERE pool = 'search' AND state = 'removed'",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .expect("removed nodes");
+    let (old, url, zone) = removed
+        .into_iter()
+        .find(|(_, url, _)| !live.contains(&port_in(url)))
+        .expect("Join: a removed machine no live node uses");
+    wait_port(port_in(&url));
+    let joined = env
+        .cluster
+        .join_node("search", &url, &zone, 1)
+        .await
+        .expect("Join: join");
+    assert_ne!(joined, old, "Join: the removed id was taken again");
+    let expected = expected_homes(env).await;
+    wait_for(
+        "Join: the machine takes its homes",
+        Duration::from_secs(60),
+        || async { settled(env, &expected).await },
+    )
+    .await;
+    assert_eq!(search_nodes(env).await.len(), 3, "Join: three search nodes");
+}
+
+/// scale-audit M20 (L20): a `joining` copy on a node that drops out of
+/// `wanted` before it reaches `in_sync` is removed at once, not once the set
+/// is ready. The busiest node stops past the delay, so its sets get `joining`
+/// replacements, whose snapshots are held so they stay `joining`. Then it
+/// starts again with this wiki's probe held: it is `up`, its own copies stay
+/// `lagging`, so `ready` stays false. The stray `joining` rows go anyway,
+/// before their homes are `in_sync`. Released, every set settles on its homes.
+async fn stray_joining_copy_is_removed(env: &Env) {
+    let node = busiest_node(env).await;
+    env.cluster.hold_snapshots(true);
+    let stopped = stop(&[service_of(&node)]);
+    wait_node(env, &node, "down", DOWN + Duration::from_secs(10)).await;
+    wait_for(
+        "M20: a joining copy off the stopped node",
+        DELAY + Duration::from_secs(60),
+        || async {
+            copies(env)
+                .await
+                .values()
+                .any(|(state, _)| state == "joining")
+        },
+    )
+    .await;
+    let stray: Vec<(String, String)> = copies(env)
+        .await
+        .into_iter()
+        .filter(|(_, (state, _))| state == "joining")
+        .map(|(key, _)| key)
+        .collect();
+    for (set, home) in &stray {
+        assert_ne!(
+            home, &node,
+            "M20: {set} placed its replacement on the stopped node"
+        );
+    }
+    // The home comes back `up` with the probe held: its copies stay `lagging`.
+    env.layout.hold_probe(true);
+    drop(stopped);
+    wait_port(port_of(&node));
+    wait_node(env, &node, "up", Duration::from_secs(20)).await;
+    wait_for(
+        "M20: the stray joining copies are removed",
+        Duration::from_secs(30),
+        || async {
+            copies(env)
+                .await
+                .values()
+                .all(|(state, _)| state != "joining")
+        },
+    )
+    .await;
+    for (set, _) in &stray {
+        assert_eq!(
+            copies(env).await[&(set.clone(), node.clone())].0,
+            "lagging",
+            "M20: {set} on {node} was in_sync: its replacement went after ready, not before"
+        );
+    }
+    // Released: the home catches up from its peer, and every set settles.
+    env.cluster.hold_snapshots(false);
+    env.layout.hold_probe(false);
+    let expected = expected_homes(env).await;
+    wait_for(
+        "M20: homes match rendezvous",
+        Duration::from_secs(60),
+        || async { settled(env, &expected).await },
+    )
+    .await;
+    assert_search(env, "M20").await;
+}
+
+/// scale-audit C3 / D10 (L20): a stopped writer's placement is a no-op. A
+/// second wiki's writer loses its lease to a second writer, whose placement
+/// is off, and stops. From then on `remove_copy_row` under its old holder and
+/// fence affects no row, and a node `down` past the delay — which the first
+/// writer would have answered with a `joining` copy on the spare — adds and
+/// removes nothing: only the second writer's probe writes, the stopped one's
+/// rows are neither added nor removed, and the copies' databases are still on
+/// the node when it returns.
+async fn stopped_writer_placement_is_a_no_op(env: &Env) {
+    let world = world();
+    let ws = format!("c3{}", std::process::id());
+    ensure_wiki(&world.pg, &ws, 2, 1).await.expect("wiki");
+    let fenced = open_writer(&env.cluster, &ws, "venus-graph-c3-a")
+        .await
+        .expect("open")
+        .expect("lease");
+    let expected = expected_homes_of(env, &ws).await;
+    wait_for(
+        "C3: the wiki's copies settle",
+        Duration::from_secs(60),
+        || async { settled_of(env, &ws, &expected).await },
+    )
+    .await;
+    let before = copies_of(env, &ws).await;
+    let lease = venus_graph::lease_name(&ws);
+    let (holder, fence): (String, i64) =
+        sqlx::query_as("SELECT holder, fence FROM repl_lease WHERE name = $1")
+            .bind(&lease)
+            .fetch_one(&env.pool)
+            .await
+            .expect("C3: lease row");
+    // The lease moves to a second writer, whose placement is off: a `joining`
+    // copy on a spare could then only be the stopped writer's doing.
+    env.cluster
+        .expire_lease(&lease)
+        .await
+        .expect("C3: expire lease");
+    let mut quiet = config();
+    quiet.place = false;
+    let quiet = Cluster::connect(&world.pg, quiet)
+        .await
+        .expect("C3: cluster");
+    let live = open_writer(&quiet, &ws, "venus-graph-c3-b")
+        .await
+        .expect("C3: open b")
+        .expect("C3: lease b");
+    let (holder_b, fence_b): (String, i64) =
+        sqlx::query_as("SELECT holder, fence FROM repl_lease WHERE name = $1")
+            .bind(&lease)
+            .fetch_one(&env.pool)
+            .await
+            .expect("C3: lease row b");
+    assert_ne!(holder_b, holder, "C3: the lease did not move");
+    assert!(
+        fence_b > fence,
+        "C3: the fence did not move: {fence} -> {fence_b}"
+    );
+    // The first writer's next renew meets the moved lease.
+    wait_for(
+        "C3: the first writer is stopped",
+        Duration::from_secs(10),
+        || async { fenced.is_stopped() },
+    )
+    .await;
+    assert!(!live.is_stopped(), "C3: the second writer stopped");
+    for (set, on) in before.keys() {
+        let removed = surrealastic::remove_copy_row(&env.pool, set, on, &lease, &holder, fence)
+            .await
+            .expect("C3: remove_copy_row");
+        assert!(
+            !removed,
+            "C3: remove_copy_row on {set}/{on} under the moved lease removed a row"
+        );
+    }
+    assert_eq!(
+        copies_of(env, &ws).await,
+        before,
+        "C3: the stopped writer changed the map"
+    );
+    // A node `down` past the delay: a live placement would add a `joining`
+    // copy on the spare; the stopped one adds nothing and removes nothing.
+    let node = busiest_of(env, &ws).await;
+    let stopped = stop(&[service_of(&node)]);
+    wait_node(env, &node, "down", DOWN + Duration::from_secs(10)).await;
+    wait_for(
+        "C3: the node is down past the delay",
+        DELAY + Duration::from_secs(20),
+        || async { down_age(env, &node).await >= DELAY + Duration::from_secs(3) },
+    )
+    .await;
+    let during = copies_of(env, &ws).await;
+    assert!(
+        !during.values().any(|(state, _)| state == "joining"),
+        "C3: the stopped writer placed a joining copy: {during:?}"
+    );
+    let rows: Vec<(String, String)> = during.keys().cloned().collect();
+    let had: Vec<(String, String)> = before.keys().cloned().collect();
+    assert_eq!(
+        rows, had,
+        "C3: the stopped writer removed a row: {during:?}"
+    );
+    drop(stopped);
+    wait_port(port_of(&node));
+    wait_node(env, &node, "up", Duration::from_secs(20)).await;
+    for ((set, on), (_, database)) in before.iter().filter(|((_, on), _)| on == &node) {
+        let out = sql(
+            port_of(on),
+            &format!("USE NS search DB `{database}`; SELECT applied_lsn FROM _repl:state;"),
+        );
+        assert!(
+            out.contains("applied_lsn"),
+            "C3: {database} of {set} on {on} was dropped: {out}"
+        );
+    }
+    let after: Vec<(String, String)> = copies_of(env, &ws).await.keys().cloned().collect();
+    assert_eq!(
+        after, had,
+        "C3: the stopped writer changed the map while the node was away"
+    );
+    drop(fenced);
+    drop(live);
+    // The wiki's rows go, so no pool health reads a set without a writer.
+    let prefix = format!("{}%", db_id(&ws));
+    let commit = commit_set_id(&ws);
+    sqlx::query("DELETE FROM repl_copy WHERE set_id LIKE $1 OR set_id = $2")
+        .bind(&prefix)
+        .bind(&commit)
+        .execute(&env.pool)
+        .await
+        .expect("C3: cleanup repl_copy");
+    sqlx::query("DELETE FROM repl_set WHERE set_id LIKE $1 OR set_id = $2")
+        .bind(&prefix)
+        .bind(&commit)
+        .execute(&env.pool)
+        .await
+        .expect("C3: cleanup repl_set");
+    sqlx::query("DELETE FROM layout_db WHERE db_id = $1")
+        .bind(db_id(&ws))
+        .execute(&env.pool)
+        .await
+        .expect("C3: cleanup layout_db");
+    sqlx::query("DELETE FROM repl_lease WHERE name = $1")
+        .bind(&lease)
+        .execute(&env.pool)
+        .await
+        .expect("C3: cleanup repl_lease");
+    // The live wikis settle again on their homes.
+    let expected = expected_homes(env).await;
+    wait_for(
+        "C3: the test wiki settles",
+        Duration::from_secs(60),
+        || async { settled(env, &expected).await },
+    )
+    .await;
+}
+
+/// scale-audit H17 / D12 (L20): draining when fewer than `copies` zones
+/// remain. Two of the three search nodes drain in one statement (two
+/// statements are two notifications, and placement may run between them): one
+/// eligible zone is left for two copies, so the drained nodes keep their
+/// `in_sync` copies, placement says why, and neither is `removed`. The
+/// operator's force path still works: `remove_node` drops that node's copies
+/// and every set runs on the other two nodes.
+async fn drain_below_copies_zones(env: &Env) {
+    let nodes = search_nodes(env).await;
+    assert_eq!(nodes.len(), 3, "H17: three search nodes: {nodes:?}");
+    // The two homes of the first shard set drain: with the third node the only
+    // eligible zone, that set could not keep two copies without them.
+    let first = shard_sets(env)[0].clone();
+    let mut homes: Vec<String> = copies(env)
+        .await
+        .keys()
+        .filter(|(set, _)| set == &first)
+        .map(|(_, node)| node.clone())
+        .collect();
+    homes.sort();
+    assert_eq!(homes.len(), 2, "H17: {first} has {homes:?}");
+    let (drained, kept) = (homes[0].clone(), homes[1].clone());
+    let captured = capture_stderr();
+    sqlx::query(
+        "UPDATE repl_node SET state = 'draining', state_at = now() WHERE node_id = ANY($1)",
+    )
+    .bind(vec![drained.clone(), kept.clone()])
+    .execute(&env.pool)
+    .await
+    .expect("H17: drain two nodes");
+    // Several placement passes: every set keeps two `in_sync` copies throughout.
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until {
+        let rows = copies(env).await;
+        for set in shard_sets(env) {
+            let in_sync = rows
+                .iter()
+                .filter(|((s, _), (state, _))| s == &set && state == "in_sync")
+                .count();
+            assert!(
+                in_sync >= 2,
+                "H17: {set} has {in_sync} in_sync copies: {rows:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let stderr = release_stderr(captured);
+    let rows = copies(env).await;
+    for node in [&drained, &kept] {
+        assert_eq!(
+            node_state(env, node).await,
+            "draining",
+            "H17: {node} was removed"
+        );
+        assert!(
+            rows.keys().any(|(_, on)| on == node),
+            "H17: {node} lost its copies with one zone left: {rows:?}"
+        );
+    }
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("keeping copy on"))
+        .collect();
+    for node in [&drained, &kept] {
+        let said = format!("keeping copy on {node} (draining)");
+        assert!(
+            notes
+                .iter()
+                .any(|line| line.contains(&said) && line.contains("too few zones")),
+            "H17: placement did not say it keeps {node}'s copies: {notes:?}"
+        );
+    }
+    // Force path: the removed node's copies go; the other drained node keeps
+    // its own, and every set runs on it and the third node.
+    assert!(
+        env.cluster
+            .remove_node(&drained)
+            .await
+            .expect("H17: remove"),
+        "H17: remove {drained}"
+    );
+    wait_for(
+        "H17: the removed node's copies are dropped",
+        Duration::from_secs(30),
+        || async { copies(env).await.keys().all(|(_, on)| on != &drained) },
+    )
+    .await;
+    let rows = copies(env).await;
+    for set in shard_sets(env) {
+        let held: Vec<&String> = rows
+            .keys()
+            .filter(|(s, _)| s == &set)
+            .map(|(_, on)| on)
+            .collect();
+        assert_eq!(held.len(), 2, "H17: {set} runs on {held:?}");
+        for on in held {
+            assert_eq!(
+                rows[&(set.clone(), on.clone())].0,
+                "in_sync",
+                "H17: {set} on {on}"
+            );
+        }
+    }
+    assert_eq!(node_state(env, &kept).await, "draining", "H17: {kept}");
+    // The operator takes the second drain back: every set is on two nodes again.
+    sqlx::query("UPDATE repl_node SET state = 'up', state_at = now() WHERE node_id = $1")
+        .bind(&kept)
+        .execute(&env.pool)
+        .await
+        .expect("H17: drain taken back");
+    let expected = expected_homes(env).await;
+    wait_for(
+        "H17: homes match rendezvous",
+        Duration::from_secs(60),
+        || async { settled(env, &expected).await },
+    )
+    .await;
+    assert_search(env, "H17").await;
+}
+
+/// scale-audit L20 (its Flow 2): an operator re-joins a machine without
+/// wiping its stale databases first. The busiest node stops past the delay,
+/// its replacements are `in_sync`, and it is `removed` while it is down, so
+/// its copies' databases stay on its disk. It starts again and joins under the
+/// next id with no wipe: its new copies are built in databases named for the
+/// new id (a set with an empty log serves its own name), never one of the old
+/// id, the old id's databases are neither read nor removed, every set settles
+/// on its homes, and search finds the fixture.
+async fn rejoin_without_wipe(env: &Env) {
+    let node = busiest_node(env).await;
+    let port = port_of(&node);
+    let stale = wiki_databases(port, &env.ws);
+    assert!(
+        !stale.is_empty(),
+        "Rejoin: no database of the wiki on :{port}"
+    );
+    let stopped = stop(&[service_of(&node)]);
+    wait_node(env, &node, "down", DOWN + Duration::from_secs(10)).await;
+    let others: Vec<String> = search_nodes(env)
+        .await
+        .into_iter()
+        .filter(|other| other != &node)
+        .collect();
+    wait_for(
+        "Rejoin: replacements in_sync",
+        DELAY + Duration::from_secs(60),
+        || async {
+            let rows = copies(env).await;
+            shard_sets(env).iter().all(|set| {
+                others.iter().all(|other| {
+                    rows.get(&(set.clone(), other.clone()))
+                        .is_some_and(|(state, _)| state == "in_sync")
+                })
+            })
+        },
+    )
+    .await;
+    assert!(
+        env.cluster
+            .remove_node(&node)
+            .await
+            .expect("Rejoin: remove"),
+        "Rejoin: remove {node}"
+    );
+    wait_for(
+        "Rejoin: its copy rows dropped",
+        Duration::from_secs(30),
+        || async { copies(env).await.keys().all(|(_, on)| on != &node) },
+    )
+    .await;
+    drop(stopped);
+    wait_port(port);
+    // No wipe: the old id's databases are still on the machine.
+    assert!(
+        wiki_databases(port, &env.ws)
+            .iter()
+            .all(|name| stale.contains(name))
+            && !stale.is_empty(),
+        "Rejoin: the old id's databases are gone before the re-join"
+    );
+    let zone = zone_of(env, &node).await;
+    let url = format!("http://127.0.0.1:{port}");
+    let joined = env
+        .cluster
+        .join_node("search", &url, &zone, 1)
+        .await
+        .expect("Rejoin: join");
+    assert_ne!(joined, node, "Rejoin: the removed id was taken again");
+    let expected = expected_homes(env).await;
+    wait_for(
+        "Rejoin: the new node takes its homes",
+        Duration::from_secs(60),
+        || async { settled(env, &expected).await },
+    )
+    .await;
+    let rows = copies(env).await;
+    let mine: Vec<_> = rows.iter().filter(|((_, on), _)| on == &joined).collect();
+    assert!(!mine.is_empty(), "Rejoin: {joined} holds no copy: {rows:?}");
+    // A copy built by snapshot serves `{set}__{joined}__f..`; a set whose log
+    // is empty needs no build and serves the set's own name. Never the old
+    // id's database.
+    for ((set, _), (_, database)) in mine {
+        assert!(
+            !database.contains(&format!("__{node}__")),
+            "Rejoin: {set} on {joined} serves {database}, a database of the old id {node}"
+        );
+    }
+    let after = wiki_databases(port, &env.ws);
+    assert!(
+        stale.iter().all(|name| after.contains(name)),
+        "Rejoin: a stale database was removed: {stale:?} -> {after:?}"
+    );
+    assert_search(env, "Rejoin").await;
+}
+
 // ---------------------------------------------------------------------------
 
 fn pg(_env: &Env) -> String {
@@ -371,20 +859,29 @@ fn pg(_env: &Env) -> String {
 }
 
 fn shard_sets(env: &Env) -> Vec<String> {
+    shard_sets_of(&env.ws)
+}
+
+fn shard_sets_of(ws: &str) -> Vec<String> {
     (0..2)
-        .map(|shard| shard_set_id(&db_id(&env.ws), LAYOUT_EPOCH, shard))
+        .map(|shard| shard_set_id(&db_id(ws), LAYOUT_EPOCH, shard))
         .collect()
 }
 
 /// `(set, node) -> (state, database)` for this wiki.
 async fn copies(env: &Env) -> BTreeMap<(String, String), (String, String)> {
+    copies_of(env, &env.ws).await
+}
+
+/// `(set, node) -> (state, database)` for a wiki: its commit set and shards.
+async fn copies_of(env: &Env, ws: &str) -> BTreeMap<(String, String), (String, String)> {
     sqlx::query_as::<_, (String, String, String, String)>(
         "SELECT c.set_id, c.node_id, c.state, COALESCE(c.database, s.database)
            FROM repl_copy c JOIN repl_set s ON s.set_id = c.set_id
           WHERE c.set_id = $1 OR c.set_id LIKE $2",
     )
-    .bind(commit_set_id(&env.ws))
-    .bind(format!("{}%", db_id(&env.ws)))
+    .bind(commit_set_id(ws))
+    .bind(format!("{}%", db_id(ws)))
     .fetch_all(&env.pool)
     .await
     .expect("copies")
@@ -422,8 +919,12 @@ async fn search_nodes(env: &Env) -> Vec<String> {
 
 /// Each shard set's rendezvous homes over the current members.
 async fn expected_homes(env: &Env) -> BTreeMap<String, Vec<String>> {
+    expected_homes_of(env, &env.ws).await
+}
+
+async fn expected_homes_of(env: &Env, ws: &str) -> BTreeMap<String, Vec<String>> {
     let members = members(env).await;
-    shard_sets(env)
+    shard_sets_of(ws)
         .into_iter()
         .map(|set| {
             let mut placed = homes(&set, 2, &members);
@@ -435,7 +936,11 @@ async fn expected_homes(env: &Env) -> BTreeMap<String, Vec<String>> {
 
 /// Every shard set has exactly its expected homes, all `in_sync`.
 async fn settled(env: &Env, expected: &BTreeMap<String, Vec<String>>) -> bool {
-    let rows = copies(env).await;
+    settled_of(env, &env.ws, expected).await
+}
+
+async fn settled_of(env: &Env, ws: &str, expected: &BTreeMap<String, Vec<String>>) -> bool {
+    let rows = copies_of(env, ws).await;
     expected.iter().all(|(set, homes)| {
         let mut held: Vec<String> = rows
             .iter()
@@ -453,10 +958,18 @@ async fn settled(env: &Env, expected: &BTreeMap<String, Vec<String>>) -> bool {
 
 /// The search member holding the most shard copies, lowest id on a tie.
 async fn busiest_node(env: &Env) -> String {
-    let rows = copies(env).await;
+    busiest_of(env, &env.ws).await
+}
+
+async fn busiest_of(env: &Env, ws: &str) -> String {
+    let rows = copies_of(env, ws).await;
+    let sets: BTreeSet<String> = shard_sets_of(ws).into_iter().collect();
     let mut best: Option<(usize, String)> = None;
     for node in search_nodes(env).await {
-        let held = rows.keys().filter(|(_, n)| n == &node).count();
+        let held = rows
+            .keys()
+            .filter(|(set, n)| sets.contains(set) && n == &node)
+            .count();
         if best.as_ref().map_or(true, |(most, _)| held > *most) {
             best = Some((held, node));
         }
@@ -464,9 +977,90 @@ async fn busiest_node(env: &Env) -> String {
     best.expect("a search node").1
 }
 
+/// How long Postgres says `node` has been `down` (zero in any other state).
+async fn down_age(env: &Env, node: &str) -> Duration {
+    let (state, age): (String, f64) = sqlx::query_as(
+        "SELECT state, GREATEST(EXTRACT(EPOCH FROM now() - state_at), 0)::float8
+           FROM repl_node WHERE node_id = $1",
+    )
+    .bind(node)
+    .fetch_one(&env.pool)
+    .await
+    .expect("node age");
+    if state == "down" {
+        Duration::from_secs_f64(age)
+    } else {
+        Duration::ZERO
+    }
+}
+
+async fn zone_of(env: &Env, node: &str) -> String {
+    sqlx::query_scalar("SELECT zone FROM repl_node WHERE node_id = $1")
+        .bind(node)
+        .fetch_one(&env.pool)
+        .await
+        .expect("node zone")
+}
+
+/// The databases of a wiki (named `{ws}...`) a search node holds, sorted.
+fn wiki_databases(port: u16, ws: &str) -> Vec<String> {
+    let info = sql(port, "USE NS search; INFO FOR NS;");
+    let value: serde_json::Value = serde_json::from_str(&info).unwrap_or_default();
+    let mut names: Vec<String> = value
+        .as_array()
+        .and_then(|results| results.last())
+        .and_then(|last| last.get("result"))
+        .and_then(|result| result.get("databases"))
+        .and_then(|dbs| dbs.as_object())
+        .map(|dbs| {
+            dbs.keys()
+                .filter(|name| name.starts_with(ws))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The test process's stderr, redirected to a file from here until
+/// `release_stderr`: placement's log lines included.
+fn capture_stderr() -> (PathBuf, i32) {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn dup(fd: i32) -> i32;
+        fn dup2(fd: i32, to: i32) -> i32;
+    }
+    let path = std::env::temp_dir().join(format!("third-node-stderr-{}", std::process::id()));
+    let file = std::fs::File::create(&path).expect("stderr file");
+    let saved = unsafe { dup(2) };
+    assert!(saved >= 0, "dup stderr");
+    unsafe { dup2(file.as_raw_fd(), 2) };
+    (path, saved)
+}
+
+fn release_stderr(captured: (PathBuf, i32)) -> String {
+    unsafe extern "C" {
+        fn dup2(fd: i32, to: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    unsafe {
+        dup2(captured.1, 2);
+        close(captured.1);
+    }
+    std::fs::read_to_string(&captured.0).unwrap_or_default()
+}
+
 fn port_of(node: &str) -> u16 {
     let url = sqlx_url_of(node);
     url.rsplit(':').next().and_then(|port| port.parse().ok()).expect("port")
+}
+
+fn port_in(url: &str) -> u16 {
+    url.rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("port")
 }
 
 fn sqlx_url_of(node: &str) -> String {
