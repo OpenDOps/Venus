@@ -29,7 +29,10 @@ struct Env {
     cluster: Cluster,
     router: Router,
     ws: String,
-    layout: tokio::sync::Mutex<Option<Layout>>,
+    /// The current writer. A spawned write holds an `Arc` of it, so the
+    /// `&'static Layout` casts this file used (sound only while nothing
+    /// replaced the slot under them) are gone (scale-audit L20).
+    layout: tokio::sync::Mutex<Option<Arc<Layout>>>,
     owner: tokio::sync::Mutex<Arc<GraphOwner>>,
     reruns: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(String, Vec<String>)>>,
     rerun_tx: tokio::sync::mpsc::UnboundedSender<(String, Vec<String>)>,
@@ -51,6 +54,7 @@ async fn graph_copies_live() {
     let _guard = TEST_LOCK.lock().await;
     let env = build_env().await;
     joining_copies_do_not_form_the_quorum(&env).await;
+    takeover_misses_node_0_while_joining_copies_are_empty(&env).await;
     ack_follows_the_copies(&env).await;
     let watch = Cluster::connect(&world().pg, config()).await.expect("monitor cluster");
     let monitor = Monitor::start(watch, "graph-monitor").await.expect("monitor");
@@ -60,6 +64,7 @@ async fn graph_copies_live() {
     short_of_ack(&env).await;
     no_lost_ack(&env).await;
     resent_until_ack(&env).await;
+    unacked_tip_propagates_on_takeover(&env).await;
     divergent(&env).await;
     quorum_wait(&env).await;
     quorum_fill_wait(&env).await;
@@ -98,10 +103,10 @@ async fn divergent_reply_does_not_block_write() {
     let docs = docs_for("h19-divergent", &next_ids(&env));
     env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
     let stuck = {
-        let layout = env.layout.lock().await;
-        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
         let job = job.clone();
-        tokio::spawn(async move { project(layout, &job, &docs).await })
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
     };
     wait_for(
         "H19: :28735 alone holds the divergent entry",
@@ -641,7 +646,7 @@ async fn take_over(env: &Env) {
         .await
         .expect("open")
         .expect("lease");
-    *slot = Some(layout);
+    *slot = Some(Arc::new(layout));
 }
 
 /// Majority ack: with :28735 stopped, entries ack on :28730 and :28734
@@ -660,11 +665,9 @@ async fn majority_ack(env: &Env) {
         let docs = docs_for("one-of-three", &next_ids(env));
         let job = format!("job-one-of-three-{}", env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
-        let layout = env.layout.lock().await;
-        // Run the write on its own task with a raw pointer to the layout the
-        // test keeps alive until the task ends.
-        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
-        async move { project(layout, &job, &docs).await }
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
+        async move { project(&layout, &job, &docs).await }
     });
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!pending.is_finished(), "Majority ack: a write acked on one copy of three");
@@ -692,7 +695,9 @@ async fn majority_ack(env: &Env) {
 }
 
 /// Fresh read: :28735 holds every send, so it stays behind. A read with
-/// `min_lsn` of the last acked entry never returns from it.
+/// `min_lsn` of the last acked entry never returns from it. Once it caught up
+/// and all three copies are up, the same read is served from each of the three
+/// (scale-audit L20).
 async fn fresh_read(env: &Env) {
     let set = commit_set_id(&env.ws);
     env.cluster.set_fault(&set, G5.0, Some(Fault::HoldSend));
@@ -713,6 +718,42 @@ async fn fresh_read(env: &Env) {
         position(env, G5).await.0 >= lsn && graph_states(env).await == vec!["in_sync"; 3]
     })
     .await;
+    // All three copies up and `in_sync`: forty fresh reads, and every copy
+    // serves some of them.
+    wait_for(
+        "Fresh read: the router sees three candidates",
+        Duration::from_secs(10),
+        || async { env.router.candidate_nodes(&set).await.len() == 3 },
+    )
+    .await;
+    env.router.testing_reset().await;
+    for _ in 0..40 {
+        let text = env
+            .router
+            .read_set(
+                &set,
+                "SELECT VALUE applied_lsn FROM _repl:state",
+                None,
+                Some(lsn),
+                Duration::from_secs(2),
+            )
+            .await
+            .map(|value| value.to_string())
+            .expect("Fresh read: all three up");
+        let seen = leading_number(&text);
+        assert!(
+            seen >= lsn,
+            "Fresh read: all three up: answered at {seen}, below {lsn}: {text}"
+        );
+    }
+    let hits = env.router.node_hits().await;
+    for node in [G0, G4, G5] {
+        assert!(
+            hits.get(node.0).copied().unwrap_or(0) > 0,
+            "Fresh read: {} served none of the forty reads: {hits:?}",
+            node.1
+        );
+    }
 }
 
 /// Short of ack: `ack` 2, :28735 down, :28734 refuses the body. :28730 keeps
@@ -744,11 +785,22 @@ async fn short_of_ack(env: &Env) {
 /// No lost ack: an entry acked on two copies, then one of them wiped. The
 /// takeover waits for the silent third copy (D15, review C2: one row and an
 /// empty copy are no majority of three), so :28735 comes back while it
-/// waits. Then the entry is on the reference and on the rebuilt copy.
+/// waits. Then the entry is on the reference and on the rebuilt copy, and the
+/// rebuilt copy's graph came through the snapshot import: the `page`,
+/// `heading` and `mention` rows and the `contains` and `mentions` edges of
+/// the acked job's documents are on all three copies (scale-audit L20).
 async fn no_lost_ack(env: &Env) {
     let stopped5 = stop(&[G5.2]);
+    let pages_before = page_count(env, G0).await;
+    let acked = next_ids(env);
     let lsn = write(env, "acked").await;
     let tag = tag_at(env, G0, lsn).await;
+    let pages = page_count(env, G0).await;
+    assert_eq!(
+        pages,
+        pages_before + acked.len() as i64,
+        "No lost ack: the acked job's pages on :28730"
+    );
     wipe(env, G4).await;
     let old = env.layout.lock().await.take().expect("layout");
     drop(old);
@@ -779,13 +831,39 @@ async fn no_lost_ack(env: &Env) {
         .unwrap()
         .expect("No lost ack: open")
         .expect("No lost ack: lease");
-    *env.layout.lock().await = Some(layout);
+    *env.layout.lock().await = Some(Arc::new(layout));
     wait_for("No lost ack: rebuilt", Duration::from_secs(60), || async {
         graph_states(env).await == vec!["in_sync"; 3] && position(env, G4).await.0 >= lsn
     })
     .await;
     for node in [G0, G4, G5] {
         assert_eq!(tag_at(env, node, lsn).await, tag, "No lost ack: {} lacks the acked entry", node.1);
+    }
+    for node in [G0, G4, G5] {
+        for doc in &acked {
+            let rows = graph_rows_of(env, node, doc).await;
+            assert!(
+                rows.pages == pages
+                    && rows.headings == pages
+                    && rows.mentions == pages
+                    && rows.contains_edges == pages
+                    && rows.mentions_edges == pages,
+                "No lost ack: {} holds {} pages, {} headings, {} mentions, {} contains and {} mentions edges; :28730 holds {pages} of each (import errors are ignored, so only the rows tell)",
+                node.1,
+                rows.pages,
+                rows.headings,
+                rows.mentions,
+                rows.contains_edges,
+                rows.mentions_edges
+            );
+            assert!(
+                rows.contains && rows.mentioned,
+                "No lost ack: {} lost the edges of {doc}: page ->contains->heading {} , heading ->mentions->mention {}",
+                node.1,
+                rows.contains,
+                rows.mentioned
+            );
+        }
     }
 }
 
@@ -810,12 +888,10 @@ async fn resent_until_ack(env: &Env) {
     env.cluster
         .set_fault(&set, G4.0, Some(Fault::DropReplyOnce));
     let call = {
-        let layout = env.layout.lock().await;
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
         let job = job.clone();
-        // Run the write on its own task with a raw pointer to the layout the
-        // test keeps alive until the task ends.
-        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
-        tokio::spawn(async move { project(layout, &job, &docs).await })
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
     };
     wait_for(
         "Resent until ack: :28734 applied the entry",
@@ -877,6 +953,115 @@ async fn resent_until_ack(env: &Env) {
     );
 }
 
+/// scale-audit L20 (review M4, M25; C1's `finish`): an entry the old writer
+/// never saw acked is the tip of the majority reference at a takeover. With
+/// :28734 and :28735 cut off, one entry lands on :28730 alone and the call
+/// waits for a second copy. The old writer goes; the new one's claim reads
+/// :28730 at head + 1 and the other two at head: :28730 is the reference and
+/// its tip is the head. One copy at the head is short of `ack` 2, so the
+/// claim fills :28734 and :28735 from :28730 before it returns. The next
+/// write takes head + 2, the entry is on all three copies with one body, and
+/// `lost` was not called for it.
+async fn unacked_tip_propagates_on_takeover(env: &Env) {
+    let set = commit_set_id(&env.ws);
+    let lost_before = env.owner.lock().await.lost_jobs().len();
+    let head = position(env, G0).await.0;
+    env.cluster
+        .set_fault(&set, G4.0, Some(Fault::DropConnection));
+    env.cluster
+        .set_fault(&set, G5.0, Some(Fault::DropConnection));
+    let job = format!(
+        "job-unacked-tip-{}",
+        env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let docs = docs_for("unacked-tip", &next_ids(env));
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let stuck = {
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
+        let job = job.clone();
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
+    };
+    wait_for(
+        "Tip: :28730 alone holds the entry",
+        Duration::from_secs(15),
+        || async { position(env, G0).await.0 == head + 1 },
+    )
+    .await;
+    assert!(
+        !stuck.is_finished(),
+        "Tip: the call returned with one copy of three"
+    );
+    for node in [G4, G5] {
+        assert_eq!(
+            position(env, node).await.0,
+            head,
+            "Tip: {} was reached while cut off",
+            node.1
+        );
+    }
+    stuck.abort();
+    let _ = stuck.await;
+    // The old writer goes before the faults clear, so no resend of its lane
+    // lands the entry on a second copy.
+    let old = env.layout.lock().await.take().expect("layout");
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    env.cluster
+        .expire_lease(&lease_name(&env.ws))
+        .await
+        .expect("Tip: expire lease");
+    env.cluster.set_fault(&set, G4.0, None);
+    env.cluster.set_fault(&set, G5.0, None);
+    take_over(env).await;
+    // The claim kept the entry as its head, and filled the other two copies
+    // from :28730 before it returned.
+    assert_eq!(
+        position(env, G0).await.0,
+        head + 1,
+        "Tip: the claim moved the head off the unacked entry"
+    );
+    for node in [G4, G5] {
+        assert_eq!(
+            position(env, node).await.0,
+            head + 1,
+            "Tip: {} was not filled to the reference's tip in the claim",
+            node.1
+        );
+    }
+    let next = write(env, "after-unacked-tip").await;
+    assert_eq!(
+        next,
+        head + 2,
+        "Tip: the new writer issued the lsn the unacked entry holds"
+    );
+    let body = log_body(env, G0, head + 1).await;
+    for node in [G0, G4, G5] {
+        assert_eq!(
+            tag_at(env, node, head + 1).await,
+            job,
+            "Tip: {} lacks the entry",
+            node.1
+        );
+        assert_eq!(
+            log_body(env, node, head + 1).await,
+            body,
+            "Tip: {} holds another body at {}",
+            node.1,
+            head + 1
+        );
+    }
+    assert_eq!(
+        env.owner.lock().await.lost_jobs().len(),
+        lost_before,
+        "Tip: lost was called for an entry the claim propagated"
+    );
+    wait_for("Tip: all in_sync", Duration::from_secs(60), || async {
+        graph_states(env).await == vec!["in_sync"; 3]
+    })
+    .await;
+}
+
 /// Divergent: an entry commits on :28735 only, under the old fence. :28735 is
 /// paused, a new writer takes over on :28730 and :28734 and writes one entry.
 /// :28735 resumes, replies `divergent`, its job reaches `lost` and is re-run,
@@ -891,10 +1076,10 @@ async fn divergent(env: &Env) {
     let docs = docs_for("divergent", &next_ids(env));
     env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
     let stuck = {
-        let layout = env.layout.lock().await;
-        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
         let job = job.clone();
-        tokio::spawn(async move { project(layout, &job, &docs).await })
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
     };
     wait_for("Divergent: :28735 alone holds the entry", Duration::from_secs(15), || async {
         position(env, G5).await.0 == head + 1
@@ -937,6 +1122,45 @@ async fn divergent(env: &Env) {
         env.owner.lock().await.lost_items(),
         ids,
         "Divergent: lost did not get the items of the discarded commit"
+    );
+    // scale-audit L20: a read that needs the new entry at head + 1 never
+    // comes from the divergent copy, whose own entry at that lsn is the
+    // discarded one: it leaves the read set, and the copies still in it answer.
+    wait_for(
+        "Divergent: :28735 leaves the read set",
+        Duration::from_secs(10),
+        || async {
+            !env.router
+                .candidate_nodes(&set)
+                .await
+                .contains(&G5.0.to_string())
+        },
+    )
+    .await;
+    env.router.testing_reset().await;
+    for _ in 0..20 {
+        let text = env
+            .router
+            .read_set(
+                &set,
+                "SELECT VALUE applied_lsn FROM _repl:state",
+                None,
+                Some(lsn),
+                Duration::from_secs(2),
+            )
+            .await
+            .map(|value| value.to_string())
+            .expect("Divergent: a fresh read with :28735 failed");
+        let seen = leading_number(&text);
+        assert!(
+            seen >= lsn,
+            "Divergent: answered at {seen}, below {lsn}: {text}"
+        );
+    }
+    let hits = env.router.node_hits().await;
+    assert!(
+        hits.get(G5.0).copied().unwrap_or(0) == 0,
+        "Divergent: the divergent copy served a read that needs lsn {lsn}: {hits:?}"
     );
     // Before the re-run, no copy of the reference holds the old body.
     assert!(
@@ -986,7 +1210,7 @@ async fn quorum_wait(env: &Env) {
     .expect("Quorum wait: open_writer_with must return with quorum_pending (D11)")
     .expect("Quorum wait: open")
     .expect("Quorum wait: lease");
-    *env.layout.lock().await = Some(layout);
+    *env.layout.lock().await = Some(Arc::new(layout));
 
     // Reads continue while the graph quorum is out.
     let read = tokio::time::timeout(
@@ -1009,9 +1233,9 @@ async fn quorum_wait(env: &Env) {
     let docs = docs_for("after-quorum", &next_ids(env));
     env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
     let pending_write = {
-        let layout = env.layout.lock().await;
-        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
-        tokio::spawn(async move { project(layout, &job, &docs).await })
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
     };
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(
@@ -1085,7 +1309,7 @@ async fn quorum_fill_wait(env: &Env) {
     .expect("Quorum fill: open_writer_with must return with quorum_pending (D11)")
     .expect("Quorum fill: open")
     .expect("Quorum fill: lease");
-    *env.layout.lock().await = Some(layout);
+    *env.layout.lock().await = Some(Arc::new(layout));
     // Every entry sent to :28730 for this set parks on its lane until this is
     // cleared: the entry the fill replays included. No live entry is issued
     // while the set is pending, so the fill is the first to meet the hold.
@@ -1098,9 +1322,9 @@ async fn quorum_fill_wait(env: &Env) {
     let docs = docs_for("after-quorum-fill", &next_ids(env));
     env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
     let pending_write = {
-        let layout = env.layout.lock().await;
-        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
-        tokio::spawn(async move { project(layout, &job, &docs).await })
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
     };
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(
@@ -1251,7 +1475,7 @@ async fn quorum_read_set(env: &Env) {
     .expect("Read set: open_writer_with must return with quorum_pending (D11)")
     .expect("Read set: open")
     .expect("Read set: lease");
-    *env.layout.lock().await = Some(layout);
+    *env.layout.lock().await = Some(Arc::new(layout));
 
     let job = format!(
         "job-quorum-read-set-{}",
@@ -1260,9 +1484,9 @@ async fn quorum_read_set(env: &Env) {
     let docs = docs_for("after-quorum-read-set", &next_ids(env));
     env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
     let pending_write = {
-        let layout = env.layout.lock().await;
-        let layout: &'static Layout = unsafe { &*(layout.as_ref().unwrap() as *const Layout) };
-        tokio::spawn(async move { project(layout, &job, &docs).await })
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = env.layout.lock().await.as_ref().unwrap().clone();
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
     };
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(
@@ -1465,6 +1689,157 @@ async fn joining_copies_do_not_form_the_quorum(env: &Env) {
         || async { policy_of(env, &set).await == (3, 2, 3) },
     )
     .await;
+    drop(second);
+    env.cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+}
+
+/// scale-audit L20, review C2's case 1 with :28730 slow: the claim of the
+/// scenario above that misses :28730's state read while only the empty
+/// `joining` copies answer. Raised to three copies with `ack` still 1 (D14),
+/// two `joining` rows and no database behind them, :28730's `_repl:state`
+/// reads held (`Cluster::hold_state`). The claim returns with :28730 unseen,
+/// and the joining copies elect nothing: a write while :28730 is silent is
+/// refused (`unseen copy`), no lsn is issued and nothing reaches the joining
+/// copies; once it answers, the next write continues its history (lsn 6, not
+/// 1), nothing of the acknowledged history is lost, and :28734 and :28735
+/// are filled from :28730 (the probe's catch-up, which the held read does
+/// not reach). Not asserted: the claim also reads the two empty answers as a
+/// restart, so the epoch moves although nothing restarted (the
+/// `joining_copies_do_not_form_the_quorum` note; found, not changed).
+async fn takeover_misses_node_0_while_joining_copies_are_empty(env: &Env) {
+    let world = world();
+    let ws = ws_homed_on_node_0(env, "gcm").await;
+    let set = commit_set_id(&ws);
+    ensure_wiki(&world.pg, &ws, 1, 1).await.expect("wiki");
+    let first = open_writer_with(
+        &env.cluster,
+        &ws,
+        "graph-writer-miss-1",
+        Arc::new(GraphOwner::default()),
+    )
+    .await
+    .expect("open")
+    .expect("lease");
+    let mut seeded = Vec::new();
+    for n in 0..5 {
+        seeded.push(write_on(env, &first, &format!("miss-{n}")).await);
+    }
+    assert_eq!(seeded, vec![1, 2, 3, 4, 5], "Miss: the seed writes");
+    first.sweep_now().await.expect("Miss: sweep");
+    drop(first);
+    env.cluster
+        .expire_lease(&lease_name(&ws))
+        .await
+        .expect("expire lease");
+    set_graph_copies(&world.pg, &ws, 3)
+        .await
+        .expect("graph copies");
+    assert_eq!(
+        policy_of(env, &set).await,
+        (3, 1, 1),
+        "Miss: copies go to 3 first; ack stays 1 while one copy is in_sync"
+    );
+    for node in [G4, G5] {
+        env.cluster
+            .upsert_copy(&set, node.0, "joining")
+            .await
+            .expect("joining copy");
+    }
+    let kept = log_tags_of(env, &set, G0).await;
+    assert_eq!(kept.len(), 5, "Miss: :28730 holds the five entries");
+    // :28730 answers nothing while the claim reads: only the empty joining
+    // copies answer, and with `ack` 1 the claim returns on them.
+    env.cluster
+        .hold_state(G0.0, &url_of(G0), true)
+        .await
+        .expect("Miss: hold :28730's state reads");
+    let owner = Arc::new(GraphOwner::default());
+    let second = Arc::new(
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            open_writer_with(&env.cluster, &ws, "graph-writer-miss-2", Arc::clone(&owner)),
+        )
+        .await
+        .expect("Miss: the claim waited for :28730 on an `ack` 1 set")
+        .expect("Miss: open")
+        .expect("Miss: lease"),
+    );
+    let n = env.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let docs = docs_for("miss-after", &[format!("gcpa{n}"), format!("gcpb{n}")]);
+    let job = format!("job-miss-after-{n}");
+    env.bodies.lock().unwrap().insert(job.clone(), docs.clone());
+    let tag = job.clone();
+    let pending = {
+        // The task holds an `Arc` of the writer, so the slot may change under it.
+        let layout = Arc::clone(&second);
+        tokio::spawn(async move { project(&layout, &job, &docs).await })
+    };
+    // No lsn is issued while :28730, the only copy with a history, is silent:
+    // the write is refused as `unseen copy`, and nothing above the five
+    // entries reaches the joining copies (the probe fills them from :28730,
+    // which the claim's held read does not reach).
+    let refused = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("Miss: the write hung with :28730 unseen")
+        .expect("Miss: write task ended");
+    let err = refused.expect_err("Miss: a write was issued with :28730 unseen");
+    assert!(
+        format!("{err:#}").contains("unseen copy"),
+        "Miss: the write failed for another reason: {err:#}"
+    );
+    for node in [G4, G5] {
+        assert!(
+            position_of(env, &set, node).await.0 <= 5,
+            "Miss: {} was written to while :28730 was silent",
+            node.1
+        );
+        assert!(
+            !log_tags_of(env, &set, node).await.contains(&tag),
+            "Miss: {} holds the refused write",
+            node.1
+        );
+    }
+    env.cluster
+        .hold_state(G0.0, &url_of(G0), false)
+        .await
+        .expect("Miss: release :28730's state reads");
+    let next = write_on(env, &second, "miss-after-again").await;
+    eprintln!("L20 miss: the write after the claim took lsn={next}");
+    assert_eq!(
+        next, 6,
+        "Miss: the empty joining copies were elected the reference; the write took lsn {next}"
+    );
+    wait_for(
+        "Miss: :28734 and :28735 filled from :28730",
+        Duration::from_secs(60),
+        || async {
+            graph_states_of(env, &set).await == vec!["in_sync"; 3]
+                && position_of(env, &set, G4).await.0 >= 6
+                && position_of(env, &set, G5).await.0 >= 6
+        },
+    )
+    .await;
+    assert_eq!(
+        log_tags_of(env, &set, G0).await[..5],
+        kept[..],
+        "Miss: :28730 lost its history"
+    );
+    for node in [G4, G5] {
+        assert_eq!(
+            log_tags_of(env, &set, node).await[..5],
+            kept[..],
+            "Miss: {} was not filled from :28730",
+            node.1
+        );
+    }
+    assert!(
+        owner.lost_jobs().is_empty(),
+        "Miss: lost was called: {:?}",
+        owner.lost_jobs()
+    );
     drop(second);
     env.cluster
         .expire_lease(&lease_name(&ws))
@@ -1858,6 +2233,79 @@ async fn log_tags_of(env: &Env, set: &str, node: (&str, u16, &str)) -> Vec<Strin
         .and_then(|rows| rows.as_array())
         .map(|rows| rows.iter().filter_map(|tag| tag.as_str().map(str::to_string)).collect())
         .unwrap_or_default()
+}
+
+/// What `project` wrote for one document, read on one graph copy: the
+/// `page`, `heading` and `mention` counts of the wiki and those of its
+/// `contains` and `mentions` relation tables, and whether the page contains
+/// its `h1` and that heading mentions its mention.
+struct GraphRows {
+    pages: i64,
+    headings: i64,
+    mentions: i64,
+    contains_edges: i64,
+    mentions_edges: i64,
+    contains: bool,
+    mentioned: bool,
+}
+
+async fn page_count(env: &Env, node: (&str, u16, &str)) -> i64 {
+    let database = copy_database(env, node.0).await;
+    sql_count(
+        node.1,
+        &format!("USE NS graph DB `{database}`; SELECT VALUE count() FROM page GROUP ALL;"),
+    )
+}
+
+async fn graph_rows_of(env: &Env, node: (&str, u16, &str), doc: &str) -> GraphRows {
+    let database = copy_database(env, node.0).await;
+    let use_db = format!("USE NS graph DB `{database}`;");
+    let count = |table: &str| {
+        sql_count(
+            node.1,
+            &format!("{use_db} SELECT VALUE count() FROM {table} GROUP ALL;"),
+        )
+    };
+    let contains = sql_quiet(
+        node.1,
+        &format!("{use_db} SELECT VALUE ->contains->heading FROM page:{doc};"),
+    )
+    .unwrap_or_default();
+    let mentioned = sql_quiet(
+        node.1,
+        &format!("{use_db} SELECT VALUE ->mentions->mention FROM heading:['{doc}', 'h1'];"),
+    )
+    .unwrap_or_default();
+    GraphRows {
+        pages: count("page"),
+        headings: count("heading"),
+        mentions: count("mention"),
+        contains_edges: count("contains"),
+        mentions_edges: count("mentions"),
+        contains: contains.contains(&format!("heading:['{doc}', 'h1']")),
+        mentioned: mentioned.contains(&format!("mention:['{doc}', 'h1', 'uuid', 0]")),
+    }
+}
+
+/// The one count a `/sql` statement answers (`SELECT ... count() ...
+/// GROUP ALL` gives `[{"count": n}]`), or -1 when it did not answer one.
+fn sql_count(port: u16, body: &str) -> i64 {
+    let out = sql_quiet(port, body).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    let last = value
+        .as_array()
+        .and_then(|results| results.last())
+        .and_then(|last| last.get("result"))
+        .and_then(|rows| rows.as_array())
+        .and_then(|rows| rows.first());
+    match last {
+        Some(serde_json::Value::Object(row)) => {
+            row.get("count").and_then(serde_json::Value::as_i64)
+        }
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        _ => None,
+    }
+    .unwrap_or(-1)
 }
 
 /// Remove a graph copy's database, as a wiped volume would.

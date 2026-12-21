@@ -1,6 +1,8 @@
 //! ss-cluster step-compose.
-//! Profile off: default `docker compose` does not start the three SurrealDB processes.
-//! Three processes: `--profile graph` makes :28730, :28731, and :28732 healthy at 1g each.
+//! Profile off: default `docker compose` does not start the six SurrealDB processes.
+//! Six processes: `--profile graph` makes :28730, :28731, :28732, :28733, :28734,
+//! and :28735 healthy at 1g each (scale-audit L20: all six, with their `-init`
+//! services, are asserted; before, three of them were).
 //! Independent disk: a row on :28731 survives a recreate of :28732.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -12,8 +14,24 @@ use std::time::Duration;
 
 use venus_graph::SURREAL_IMAGE;
 
-const SERVICES: [&str; 3] = ["surreal-graph", "surreal-search-0", "surreal-search-1"];
+/// The SurrealDB services of profile `graph`: the service, its loopback port,
+/// and the named volume it alone mounts at `/data`.
+const SERVICES: [(&str, u16, &str); 6] = [
+    ("surreal-graph", 28730, "surreal-graph-data"),
+    ("surreal-graph-1", 28734, "surreal-graph-1-data"),
+    ("surreal-graph-2", 28735, "surreal-graph-2-data"),
+    ("surreal-search-0", 28731, "surreal-search-0-data"),
+    ("surreal-search-1", 28732, "surreal-search-1-data"),
+    ("surreal-search-2", 28733, "surreal-search-2-data"),
+];
 const ONE_GIB: &str = "1073741824";
+const CACHE: &str = "64MB";
+/// The SurrealDB image's own user; a service must not override it with root.
+const IMAGE_USER: &str = "65532";
+
+fn service_names() -> Vec<&'static str> {
+    SERVICES.iter().map(|(service, _, _)| *service).collect()
+}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -49,7 +67,26 @@ fn service_lines(config_services: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Default `up` does not include the graph profile.
+/// The resolved configuration of profile `graph`, as `compose config` prints
+/// it in JSON: one object per service, the `-init` ones included.
+fn graph_config() -> serde_json::Value {
+    let with = compose(&["--profile", "graph", "config", "--format", "json"]);
+    serde_json::from_str(&with).unwrap_or_else(|err| panic!("compose config json: {err}"))
+}
+
+fn service_of<'a>(config: &'a serde_json::Value, service: &str) -> &'a serde_json::Value {
+    config["services"].get(service).unwrap_or_else(|| {
+        panic!(
+            "profile graph must define {service}: {}",
+            config["services"]
+        )
+    })
+}
+
+/// Default `up` does not include the graph profile, and under the profile each
+/// of the six SurrealDB services publishes one loopback port, mounts its own
+/// named volume only, is capped at 1g with the 64MB block cache, runs as the
+/// image user, and waits for an `-init` of the same profile that hands it `/data`.
 #[test]
 fn profile_off() {
     let file = include_str!("../../../docker-compose.yml");
@@ -63,10 +100,15 @@ fn profile_off() {
 
     let plain = compose(&["config", "--services"]);
     let names = service_lines(&plain);
-    for service in SERVICES {
+    for (service, _, _) in SERVICES {
+        let init = format!("{service}-init");
         assert!(
             !names.contains(&service),
             "default compose config must not start {service}: {plain}"
+        );
+        assert!(
+            !names.contains(&init.as_str()),
+            "default compose config must not start {init}: {plain}"
         );
     }
     assert!(
@@ -74,34 +116,61 @@ fn profile_off() {
         "default path stays postgres hub web: {plain}"
     );
 
-    let with = compose(&["--profile", "graph", "config"]);
-    for service in SERVICES {
+    let with = graph_config();
+    let graph = serde_json::json!(["graph"]);
+    for (service, port, volume) in SERVICES {
+        let row = service_of(&with, service);
+        assert_eq!(
+            row["profiles"], graph,
+            "{service} must sit on profile graph"
+        );
+        assert_eq!(row["image"], SURREAL_IMAGE, "{service} image");
+        // Loopback-only publish of exactly its port, to the container's 8000.
+        let ports = row["ports"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{service} ports"));
+        assert_eq!(ports.len(), 1, "{service} publishes one port: {ports:?}");
+        assert_eq!(ports[0]["host_ip"], "127.0.0.1", "{service} host publish");
+        assert_eq!(ports[0]["published"], port.to_string(), "{service} port");
+        assert_eq!(ports[0]["target"], 8000, "{service} container port");
+        // Its own named volume at /data, and no other.
+        let mounts = row["volumes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{service} volumes"));
+        assert_eq!(mounts.len(), 1, "{service} mounts one volume: {mounts:?}");
+        assert_eq!(mounts[0]["source"], *volume, "{service} volume");
+        assert_eq!(mounts[0]["target"], "/data", "{service} mount target");
+        // The cap, the cache, and the image user.
+        assert_eq!(row["mem_limit"], ONE_GIB, "{service} mem_limit");
+        assert_eq!(
+            row["environment"]["SURREAL_ROCKSDB_BLOCK_CACHE_SIZE"], CACHE,
+            "{service} block cache"
+        );
         assert!(
-            with.contains(&format!("  {service}:")),
-            "profile graph must define {service}"
+            row.get("user").is_none_or(serde_json::Value::is_null),
+            "{service} must run as the image user, not as {:?}",
+            row["user"]
+        );
+        // The -init service of the same profile hands /data to the image user.
+        let init = format!("{service}-init");
+        let hand = service_of(&with, &init);
+        assert_eq!(hand["profiles"], graph, "{init} must sit on profile graph");
+        assert_eq!(hand["volumes"][0]["source"], *volume, "{init} volume");
+        assert_eq!(hand["network_mode"], "none", "{init} must have no network");
+        assert!(hand["ports"].is_null(), "{init} must publish no port");
+        assert_eq!(
+            row["depends_on"][&init]["condition"], "service_completed_successfully",
+            "{service} must wait for {init}"
         );
     }
-    assert!(with.contains("host_ip: 127.0.0.1"));
-    assert!(
-        !with.contains("host_ip: 0.0.0.0"),
-        "host publish must not be 0.0.0.0"
-    );
-    for (host, volume) in [
-        ("published: \"28730\"", "surreal-graph-data"),
-        ("published: \"28731\"", "surreal-search-0-data"),
-        ("published: \"28732\"", "surreal-search-1-data"),
-    ] {
-        assert!(with.contains(host), "missing {host}");
-        assert!(with.contains(volume), "missing {volume}");
-    }
-    let search0 = with
-        .split("surreal-search-0:")
-        .nth(1)
-        .expect("search-0 service");
-    let search0 = search0.split("surreal-search-1:").next().unwrap();
-    assert!(
-        search0.contains("surreal-search-0-data") && !search0.contains("surreal-search-1-data"),
-        "search-0 must mount only its own volume"
+    // Six volumes, all distinct.
+    let mut volumes: Vec<&str> = SERVICES.iter().map(|(_, _, volume)| *volume).collect();
+    volumes.sort_unstable();
+    volumes.dedup();
+    assert_eq!(
+        volumes.len(),
+        SERVICES.len(),
+        "volumes must be distinct: {volumes:?}"
     );
 }
 
@@ -193,29 +262,22 @@ fn assert_host_port_free(port: u16) {
 
 impl GraphProfile {
     fn start() -> Self {
-        for port in [28730u16, 28731, 28732] {
+        for port in [28730u16, 28731, 28732, 28733, 28734, 28735] {
             assert_host_port_free(port);
         }
         let profile = Self {
             volumes: surreal_volume_names(),
         };
-        graph_up(&["surreal-graph", "surreal-search-0", "surreal-search-1"]);
+        graph_up(&service_names());
         profile
     }
 }
 
 impl Drop for GraphProfile {
     fn drop(&mut self) {
-        let _ = docker(&[
-            "compose",
-            "--profile",
-            "graph",
-            "rm",
-            "-sfv",
-            "surreal-graph",
-            "surreal-search-0",
-            "surreal-search-1",
-        ]);
+        let mut args = vec!["compose", "--profile", "graph", "rm", "-sfv"];
+        args.extend_from_slice(&service_names());
+        let _ = docker(&args);
         for volume in &self.volumes {
             let _ = docker(&["volume", "rm", volume]);
         }
@@ -265,16 +327,12 @@ fn health_ok(port: u16) {
     );
 }
 
-/// :28730, :28731, and :28732 are healthy, 1g each.
+/// :28730 through :28735 are healthy, 1g each, as the image user.
 #[test]
 fn three_processes() {
     let _guard = live_lock();
     let _profile = GraphProfile::start();
-    for (service, port) in [
-        ("surreal-graph", 28730u16),
-        ("surreal-search-0", 28731),
-        ("surreal-search-1", 28732),
-    ] {
+    for (service, port, _) in SERVICES {
         let status = compose(&[
             "--profile",
             "graph",
@@ -294,7 +352,7 @@ fn three_processes() {
         ]);
         assert_eq!(
             String::from_utf8_lossy(&user.stdout).trim(),
-            "65532",
+            IMAGE_USER,
             "{service} must run as the image user, not root"
         );
         let init = compose(&[
@@ -308,7 +366,7 @@ fn three_processes() {
         ]);
         assert!(
             init.contains("Exited (0)"),
-            "{service}-init must hand /data to 65532 and exit 0: {init}"
+            "{service}-init must hand /data to {IMAGE_USER} and exit 0: {init}"
         );
     }
 }
@@ -382,5 +440,69 @@ fn independent_disk() {
     assert!(
         after.contains("\"status\":\"OK\"") && after.contains("probe:keep"),
         "row on :28731 did not survive recreate of :28732: {after}"
+    );
+}
+
+/// Every one of the six services mounts a volume of its own, distinct from the
+/// others' (scale-audit L20: before, only the two search nodes were compared),
+/// and the graph copy nodes keep their disks apart the same way: a row on
+/// :28734 is still there after :28735 is recreated, and :28735 never had it.
+#[test]
+fn six_distinct_volumes() {
+    let _guard = live_lock();
+    let _profile = GraphProfile::start();
+    // Docker names a compose volume `{project}_{volume}`.
+    let project: String = graph_config()["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!project.is_empty(), "compose config names no project");
+    let mut mounted: Vec<(String, String)> = Vec::new();
+    for (service, _, volume) in SERVICES {
+        let name = mount_volume(service);
+        assert_eq!(
+            name,
+            format!("{project}_{volume}"),
+            "{service} must mount its own volume"
+        );
+        mounted.push((name, service.to_string()));
+    }
+    mounted.sort();
+    let mut names: Vec<String> = mounted.iter().map(|(name, _)| name.clone()).collect();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        SERVICES.len(),
+        "the six volumes must be distinct: {mounted:?}"
+    );
+
+    let write = "USE NS probe DB disk; UPSERT probe:graph SET ok = true;";
+    let on_primary = sql(28734, write);
+    assert!(
+        on_primary.contains("\"status\":\"OK\"") && on_primary.contains("probe:graph"),
+        "row missing on :28734: {on_primary}"
+    );
+    let on_other = sql(28735, "USE NS probe DB disk; SELECT * FROM probe:graph;");
+    assert!(
+        !on_other.contains("probe:graph"),
+        ":28735 must not see :28734's row: {on_other}"
+    );
+
+    compose(&[
+        "--profile",
+        "graph",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "180",
+        "--force-recreate",
+        "surreal-graph-2",
+    ]);
+
+    let after = sql(28734, "USE NS probe DB disk; SELECT * FROM probe:graph;");
+    assert!(
+        after.contains("\"status\":\"OK\"") && after.contains("probe:graph"),
+        "row on :28734 did not survive recreate of :28735: {after}"
     );
 }
