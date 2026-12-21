@@ -193,6 +193,9 @@ async fn read_one(
     let conn = match tokio::time::timeout(crate::layout::PROBE_DIAL, cluster.conn(node, url)).await
     {
         Ok(Ok(conn)) => conn,
+        // The node did not answer its last dial, within a probe interval: the
+        // same pause as a dial that does not return here (scale-audit L8).
+        Ok(Err(err)) if crate::link::unanswered(&err) => return CopyRead::Miss(node.to_string()),
         Ok(Err(_)) => return CopyRead::Gone(node.to_string()),
         Err(_) => return CopyRead::Miss(node.to_string()),
     };
@@ -248,13 +251,15 @@ async fn read_one(
 
 /// The cached socket did not answer. A new dial that is refused is a stopped
 /// host. A dial that connects, or does not return, is a pause: the copy stays
-/// unseen so its lsn is not reused.
+/// unseen so its lsn is not reused. A dial the node did not answer within a
+/// probe interval is kept as that, and counts as the pause it was (scale-audit
+/// L8); a kept refusal is the stopped host.
 async fn refused_host(cluster: &Cluster, node: &str, url: &str) -> bool {
     cluster.disconnect(node).await;
-    matches!(
-        tokio::time::timeout(crate::layout::PROBE_DIAL, cluster.conn(node, url)).await,
-        Ok(Err(_))
-    )
+    match tokio::time::timeout(crate::layout::PROBE_DIAL, cluster.conn(node, url)).await {
+        Ok(Err(err)) => !crate::link::unanswered(&err),
+        Ok(Ok(_)) | Err(_) => false,
+    }
 }
 
 async fn fence_one(
@@ -683,10 +688,12 @@ struct CopyRt {
     applied: i64,
     state: String,
     /// A catch-up job is on this copy's lane. Live entries are queued behind it,
-    /// so the copy is a write target while its stored state is still `lagging`.
+    /// so the copy is a write target while its stored state is still `lagging`;
+    /// at most `lag_entries` of them, past which the copy goes `lagging`
+    /// (scale-audit L8: a catch-up hung on its node collects no more).
     catching: bool,
     behind_since: Option<Instant>,
-    tx: mpsc::UnboundedSender<Job>,
+    tx: LaneTx,
     /// Most entries ever in flight at once on this copy's lane.
     #[cfg_attr(not(feature = "fault"), allow(dead_code))]
     peak: Arc<AtomicU32>,
@@ -767,10 +774,59 @@ enum Job {
         /// The fence the guard checks. A live entry's own fence. A repair
         /// resend of an entry an earlier writer issued sends this writer's.
         writer_fence: i64,
+        /// A resend (the refusal ladder's rounds, a hole, the resend that
+        /// confirms a refusal): it wants the copy's real answer, so it dials
+        /// even while a dial that did not answer is kept for the node
+        /// (scale-audit L8). A first send is answered by that failure.
+        resend: bool,
         reply: oneshot::Sender<Result<ApplyReply, SendError>>,
     },
     /// Bring the copy to `to` from another copy's `_repl_log`.
     CatchUp(CatchUp),
+}
+
+/// The lane's receiving end is gone: the writer dropped it, or `close_lanes`.
+struct LaneClosed;
+
+/// A lane's sending end, with how many jobs stand in its queue unopened by
+/// the lane (scale-audit L8). The channel is unbounded, and a lane busy with
+/// a catch-up hung on its node would collect every entry issued meanwhile:
+/// the writer caps that queue at `lag_entries` by this count.
+#[derive(Clone)]
+struct LaneTx {
+    tx: mpsc::UnboundedSender<Job>,
+    queued: Arc<AtomicU64>,
+}
+
+impl LaneTx {
+    fn new() -> (Self, mpsc::UnboundedReceiver<Job>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                queued: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    /// Queue `job`. A lane that closed takes nothing, and counts nothing.
+    /// (No `SendError<Job>` back: a `Job` is large, and no caller reads it.)
+    fn send(&self, job: Job) -> Result<(), LaneClosed> {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        match self.tx.send(job) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.queued.fetch_sub(1, Ordering::Relaxed);
+                Err(LaneClosed)
+            }
+        }
+    }
+
+    /// Jobs sent and not yet taken off the queue by the lane.
+    fn queued(&self) -> u64 {
+        self.queued.load(Ordering::Relaxed)
+    }
 }
 
 struct CatchUp {
@@ -991,11 +1047,7 @@ pub struct Writer {
 }
 
 pub(crate) fn transport(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<SendError>()
-            .is_some_and(SendError::is_transport)
-    })
+    crate::link::transport(err)
 }
 
 /// A send that never reached its copy: the dial, the sign-in, the socket
@@ -1258,7 +1310,7 @@ impl Writer {
         if quorum_pending {
             let mut copy_rt = HashMap::new();
             for copy in &copies {
-                let (tx, rx) = mpsc::unbounded_channel();
+                let (tx, rx) = LaneTx::new();
                 let inflight = Arc::new(AtomicU32::new(0));
                 let peak = Arc::new(AtomicU32::new(0));
                 let database = Arc::new(std::sync::Mutex::new(copy.database.clone()));
@@ -1270,6 +1322,7 @@ impl Writer {
                     copy.url.clone(),
                     copy_slot(&set_id, &copy.node_id),
                     rx,
+                    Arc::clone(&tx.queued),
                     Arc::clone(&self.sends),
                     inflight,
                     Arc::clone(&peak),
@@ -1355,7 +1408,7 @@ impl Writer {
                 .get(&copy.node_id)
                 .copied()
                 .unwrap_or((copy.applied_lsn, 0));
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = LaneTx::new();
             let inflight = Arc::new(AtomicU32::new(0));
             let peak = Arc::new(AtomicU32::new(0));
             let database = Arc::new(std::sync::Mutex::new(copy.database.clone()));
@@ -1367,6 +1420,7 @@ impl Writer {
                 copy.url.clone(),
                 copy_slot(&set_id, &copy.node_id),
                 rx,
+                Arc::clone(&tx.queued),
                 Arc::clone(&self.sends),
                 inflight,
                 Arc::clone(&peak),
@@ -3220,7 +3274,7 @@ impl Writer {
         if set.copies.contains_key(node) {
             return Ok(());
         }
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = LaneTx::new();
         let peak = Arc::new(AtomicU32::new(0));
         let database = Arc::new(std::sync::Mutex::new(set.row.database.clone()));
         spawn_lane(
@@ -3231,6 +3285,7 @@ impl Writer {
             url.to_string(),
             copy_slot(set_id, node),
             rx,
+            Arc::clone(&tx.queued),
             Arc::clone(&self.sends),
             Arc::new(AtomicU32::new(0)),
             Arc::clone(&peak),
@@ -3769,7 +3824,7 @@ impl Writer {
             return;
         };
         for copy in set.copies.values_mut() {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = LaneTx::new();
             drop(rx);
             copy.tx = tx;
         }
@@ -3784,7 +3839,7 @@ impl Writer {
         };
         let namespace = set.row.namespace.clone();
         for (node, copy) in &mut set.copies {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = LaneTx::new();
             spawn_lane(
                 self.cluster.clone(),
                 namespace.clone(),
@@ -3793,6 +3848,7 @@ impl Writer {
                 copy.url.clone(),
                 copy_slot(set_id, node),
                 rx,
+                Arc::clone(&tx.queued),
                 Arc::clone(&self.sends),
                 Arc::new(AtomicU32::new(0)),
                 Arc::clone(&copy.peak),
@@ -3970,6 +4026,16 @@ impl Writer {
                     // Behind on purpose: its catch-up is ahead of this entry
                     // on the lane. The lag limit does not apply, and a late
                     // `divergent` for this entry is for that catch-up to judge.
+                    // The queue behind the catch-up is capped at the lag limit
+                    // all the same: a catch-up hung on its node (a black-holed
+                    // address, a pause) would collect every entry issued
+                    // meanwhile. Past the cap the copy is `lagging`, caught up
+                    // later (scale-audit L8).
+                    if copy.tx.queued() >= lag_entries {
+                        copy.state = "lagging".to_string();
+                        lags.push(node.clone());
+                        continue;
+                    }
                     targets.push((node.clone(), copy.tx.clone()));
                     behind_on_purpose.insert(node.clone());
                     continue;
@@ -4016,6 +4082,7 @@ impl Writer {
                     .send(Job::Entry {
                         entry: Arc::clone(&entry),
                         writer_fence: entry.fence,
+                        resend: false,
                         reply: reply_tx,
                     })
                     .is_err()
@@ -5170,6 +5237,7 @@ impl Mover {
         tx.send(Job::Entry {
             entry: Arc::clone(entry),
             writer_fence: self.fence,
+            resend: true,
             reply: reply_tx,
         })
         .map_err(|_| SendError::Transport(anyhow::anyhow!("lane closed")))?;
@@ -5588,7 +5656,7 @@ impl Mover {
                 self.settle(set_id, lsn).await;
                 return;
             }
-            let lanes: Vec<(String, mpsc::UnboundedSender<Job>)> = {
+            let lanes: Vec<(String, LaneTx)> = {
                 let sets = self.sets.lock().await;
                 sets.get(set_id)
                     .map(|set| {
@@ -5609,6 +5677,7 @@ impl Mover {
                     .send(Job::Entry {
                         entry: Arc::clone(&hole),
                         writer_fence: hole.fence,
+                        resend: true,
                         reply: reply_tx,
                     })
                     .is_err()
@@ -5777,6 +5846,7 @@ impl Mover {
                     .send(Job::Entry {
                         entry: Arc::clone(&entry),
                         writer_fence: entry.fence,
+                        resend: true,
                         reply: reply_tx,
                     })
                     .is_err()
@@ -7187,6 +7257,8 @@ struct LaneCopy {
     url: String,
     #[cfg_attr(not(feature = "fault"), allow(dead_code))]
     slot: String,
+    /// Jobs in this lane's queue the lane has not taken yet (`LaneTx`).
+    queued: Arc<AtomicU64>,
     sends: Arc<AtomicU64>,
     inflight: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
@@ -7337,6 +7409,7 @@ pub(crate) fn drop_previous_later(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_lane(
     cluster: Cluster,
     namespace: String,
@@ -7345,6 +7418,7 @@ fn spawn_lane(
     url: String,
     slot: String,
     mut rx: mpsc::UnboundedReceiver<Job>,
+    queued: Arc<AtomicU64>,
     sends: Arc<AtomicU64>,
     inflight: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
@@ -7357,6 +7431,7 @@ fn spawn_lane(
         node_id,
         url,
         slot,
+        queued,
         sends,
         inflight,
         peak,
@@ -7364,13 +7439,16 @@ fn spawn_lane(
     };
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
+            // Taken off the queue (scale-audit L8).
+            lane.queued.fetch_sub(1, Ordering::Relaxed);
             match job {
                 Job::Entry {
                     entry,
                     writer_fence,
+                    resend,
                     reply,
                 } => {
-                    let result = lane.send(entry, writer_fence).await;
+                    let result = lane.send(entry, writer_fence, resend).await;
                     let _ = reply.send(result);
                 }
                 Job::CatchUp(job) => {
@@ -7389,8 +7467,14 @@ impl LaneCopy {
     }
 
     /// One guarded write, counted as in flight. `writer_fence` passes the
-    /// fence check; the entry keeps its own fence.
-    async fn send(&self, entry: Arc<Entry>, writer_fence: i64) -> Result<ApplyReply, SendError> {
+    /// fence check; the entry keeps its own fence. `fresh`: the send wants the
+    /// copy's real answer and dials past a kept dial failure (`Job::Entry`).
+    async fn send(
+        &self,
+        entry: Arc<Entry>,
+        writer_fence: i64,
+        fresh: bool,
+    ) -> Result<ApplyReply, SendError> {
         enter(&self.inflight, &self.peak);
         self.sends.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "fault")]
@@ -7471,13 +7555,16 @@ impl LaneCopy {
             let entry = Arc::clone(&entry);
             let sent = Arc::clone(&sent);
             async move {
-                // The dial and the sign-in: a failure here wrote nothing.
-                let conn = match tokio::time::timeout(
-                    Duration::from_secs(8),
-                    lane.cluster.conn(&lane.node_id, &lane.url),
-                )
-                .await
-                {
+                // The dial and the sign-in: a failure here wrote nothing. A
+                // resend dials even past the failure kept for the node.
+                let dial = async {
+                    if fresh {
+                        lane.cluster.conn_fresh(&lane.node_id, &lane.url).await
+                    } else {
+                        lane.cluster.conn(&lane.node_id, &lane.url).await
+                    }
+                };
+                let conn = match tokio::time::timeout(Duration::from_secs(8), dial).await {
                     Ok(Ok(conn)) => conn,
                     Ok(Err(err)) => return Err(unreached(err)),
                     Err(_) => return Err(unreached("timed out")),
@@ -7757,7 +7844,7 @@ impl LaneCopy {
                         break;
                     }
                     let entry = Arc::new(entry);
-                    match self.send(Arc::clone(&entry), job.writer_fence).await {
+                    match self.send(Arc::clone(&entry), job.writer_fence, true).await {
                         Ok(reply)
                             if matches!(reply.status, ApplyStatus::Ok | ApplyStatus::Already) =>
                         {
@@ -8196,11 +8283,25 @@ async fn report_lost(
     let Some(owner) = job.owner.clone() else {
         return Ok(());
     };
-    let conn = lane.cluster.maint_conn(&lane.node_id, &lane.url).await?;
+    // Every call on this copy bounded as the common point's reads are
+    // (scale-audit L8): the repair runs on the write path too (`repair`), and
+    // a paused copy must not hold it.
+    let conn = tokio::time::timeout(
+        COMMON_POINT_BOUND,
+        lane.cluster.maint_conn(&lane.node_id, &lane.url),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("the copy's socket did not answer within {COMMON_POINT_BOUND:?}")
+    })??;
     let database = lane.db();
-    let (applied, _) = crate::link::state_of(&conn, &lane.namespace, &database)
-        .await
-        .context("extra tail state")?;
+    let (applied, _) = tokio::time::timeout(
+        COMMON_POINT_BOUND,
+        crate::link::state_of(&conn, &lane.namespace, &database),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("extra tail state did not answer within {COMMON_POINT_BOUND:?}"))?
+    .context("extra tail state")?;
     let batch = i64::from(lane.cluster.config().catchup_batch.max(1));
     let common = common_point_with(
         &conn,
@@ -8226,24 +8327,38 @@ async fn report_lost(
     let mut from = common + 1;
     while from <= applied {
         let end = (from + batch - 1).min(applied);
-        let value = crate::link::query_logged(
-            &conn,
-            &lane.namespace,
-            &database,
-            &format!("SELECT tag, <string> id AS id FROM _repl_log:{from}..={end};"),
+        let value = tokio::time::timeout(
+            COMMON_POINT_BOUND,
+            crate::link::query_logged(
+                &conn,
+                &lane.namespace,
+                &database,
+                &format!("SELECT tag, <string> id AS id FROM _repl_log:{from}..={end};"),
+            ),
         )
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the extra tail's rows {from}..={end} did not answer within {COMMON_POINT_BOUND:?}"
+            )
+        })?
         .context("extra tail")?;
         let page = crate::layout::tags_from_log(&value)
             .with_context(|| format!("extra tail of {} on {}", job.set_id, lane.node_id))?;
         rows.extend(page);
-        let commits = crate::link::query_logged(
-            &conn,
-            &lane.namespace,
-            &database,
-            &format!("SELECT items, <string> id AS id FROM _layout_commit:{from}..={end};"),
+        let commits = tokio::time::timeout(
+            COMMON_POINT_BOUND,
+            crate::link::query_logged(
+                &conn,
+                &lane.namespace,
+                &database,
+                &format!("SELECT items, <string> id AS id FROM _layout_commit:{from}..={end};"),
+            ),
         )
         .await
+        .map_err(|_| {
+            anyhow::anyhow!("the extra tail's commits {from}..={end} did not answer within {COMMON_POINT_BOUND:?}")
+        })?
         .context("extra tail items")?;
         items.extend(
             items_from_commits(&commits)

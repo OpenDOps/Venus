@@ -53,6 +53,10 @@ struct Inner {
     maint_sql_log: std::sync::Mutex<HashMap<String, Vec<String>>>,
     /// WebSocket connections opened by this process, all nodes together.
     dials: std::sync::atomic::AtomicU64,
+    /// Per node: one dial in flight at a time per socket class, and the last
+    /// failed dial kept for a probe interval. Every socket of the process
+    /// goes through it (scale-audit L8).
+    dial_gate: crate::link::DialGate,
     /// Snapshots into each node, at most `REPL_MAX_BUILDS_PER_NODE` at once,
     /// across every set this process writes.
     builds: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
@@ -408,6 +412,7 @@ impl Cluster {
                 #[cfg(feature = "fault")]
                 maint_sql_log: std::sync::Mutex::new(HashMap::new()),
                 dials: std::sync::atomic::AtomicU64::new(0),
+                dial_gate: crate::link::DialGate::default(),
                 builds: std::sync::Mutex::new(HashMap::new()),
                 builds_running: std::sync::Mutex::new(HashMap::new()),
                 builds_peak: std::sync::Mutex::new(HashMap::new()),
@@ -1212,13 +1217,28 @@ impl Cluster {
             .remove(slot);
     }
 
+    /// The node's live socket. A dial that did not answer within the probe
+    /// interval is answered by that failure (scale-audit L8): for a first
+    /// send, which fails at once instead of waiting out one dial each.
     pub async fn conn(&self, node_id: &str, url: &str) -> anyhow::Result<Arc<Conn>> {
+        self.conn_with(node_id, url, false).await
+    }
+
+    /// [`Cluster::conn`] for a send that wants the copy's real answer (a
+    /// resend, a catch-up's replay): it dials, whatever was kept for the node.
+    pub(crate) async fn conn_fresh(&self, node_id: &str, url: &str) -> anyhow::Result<Arc<Conn>> {
+        self.conn_with(node_id, url, true).await
+    }
+
+    async fn conn_with(&self, node_id: &str, url: &str, fresh: bool) -> anyhow::Result<Arc<Conn>> {
         let conn = crate::link::cached(
             &self.inner.conns,
             node_id,
             url,
             &self.inner.config,
             &self.inner.dials,
+            &self.inner.dial_gate,
+            fresh,
         )
         .await?;
         #[cfg(feature = "fault")]
@@ -1234,12 +1254,22 @@ impl Cluster {
         Ok(conn)
     }
 
+    /// The process's dials per node: one at a time per socket class, and an
+    /// unanswered dial kept for a probe interval (scale-audit L8). The live
+    /// sockets and the monitor's probe socket dial through it; the pools feed
+    /// it and dial as they always did.
+    pub(crate) fn dial_gate(&self) -> &crate::link::DialGate {
+        &self.inner.dial_gate
+    }
+
     /// A socket from `node_id`'s maintenance pool (at most `MAINT_POOL_SIZE`
     /// sockets per node). Prefers an idle socket, dials lazily up to the cap,
-    /// and falls back to round-robin when all slots are busy (H10).
+    /// and falls back to round-robin when all slots are busy (H10). Its
+    /// unanswered dials are kept for the live sends (scale-audit L8).
     pub(crate) async fn maint_conn(&self, node_id: &str, url: &str) -> anyhow::Result<Arc<Conn>> {
         self.pooled(
             &self.inner.maint_conns,
+            node_id,
             node_id,
             url,
             crate::link::Signin::Root,
@@ -1260,19 +1290,30 @@ impl Cluster {
         self.pooled(
             &self.inner.read_conns,
             &read_pool_key(node_id, namespace),
+            node_id,
             url,
             crate::link::Signin::Reader { namespace },
         )
         .await
     }
 
+    /// The maintenance pool's unanswered dial is kept for the live sends
+    /// (scale-audit L8), and never answered to a pool caller: a pool caller
+    /// has its own bound, and the moment the node is back it must be dialed.
+    /// The router's read pools keep none: a read's own bound cancels its dial,
+    /// and the router ejects the node itself. A pool dials its sockets
+    /// concurrently, up to its cap, as it always did: one dial at a time here
+    /// made a burst's reads finish late on one node and the router's latency
+    /// ranking favour the other (`spread`, 667/333).
     async fn pooled(
         &self,
         map: &Mutex<HashMap<String, Arc<MaintPool>>>,
         key: &str,
+        node_id: &str,
         url: &str,
         who: crate::link::Signin<'_>,
     ) -> anyhow::Result<Arc<Conn>> {
+        let keep = matches!(who, crate::link::Signin::Root);
         let pool = {
             let mut map = map.lock().await;
             let replace = map.get(key).is_none_or(|p| p.url != url);
@@ -1299,9 +1340,22 @@ impl Cluster {
                 return Ok(Arc::clone(&conns[idx]));
             }
         }
-        let fresh =
-            crate::link::dial_conn_as(url, &self.inner.config, who, &self.inner.maint_dials)
-                .await?;
+        let fresh = {
+            let dialed =
+                crate::link::dial_conn_as(url, &self.inner.config, who, &self.inner.maint_dials)
+                    .await;
+            if keep {
+                self.inner.dial_gate.settled(
+                    node_id,
+                    url,
+                    dialed.as_ref().err(),
+                    std::time::Instant::now(),
+                    self.inner.config.probe,
+                );
+            }
+            dialed
+        };
+        let fresh = fresh?;
         let mut conns = pool.conns.lock().await;
         if conns.len() < MAINT_POOL_SIZE {
             conns.push(Arc::clone(&fresh));

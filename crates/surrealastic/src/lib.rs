@@ -26,7 +26,7 @@ pub use layout::{
     built_databases, log_tail_start, pack_items, remove_database, shard_for, shard_set_id,
     shards_for, Item, Layout, PartialShard, ReadOut, ShardLag,
 };
-pub use link::dial_wss;
+pub use link::{dial_wss, DIAL_TIMEOUT};
 pub use monitor::{Monitor, MONITOR_LEASE};
 pub use place::{homes, set_health, Health, Member, NodeState};
 pub use router::Router;

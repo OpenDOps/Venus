@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -8464,4 +8464,303 @@ async fn position_sweep_waits_on_the_first_copy_row_in_node_id_order() {
             (last.to_string(), 1)
         ]
     );
+}
+
+/// A node that never answers: a loopback listener that accepts every
+/// connection and holds it open without a byte, so the WebSocket handshake
+/// never completes. On loopback because a node off loopback on a plaintext
+/// url is refused before the dial (scale-audit L1); a closed port would reset
+/// the connection at once instead of hanging (scale-audit L8).
+struct Blackhole {
+    url: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Blackhole {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("blackhole bind");
+        let url = format!("http://{}", listener.local_addr().expect("blackhole addr"));
+        listener
+            .set_nonblocking(true)
+            .expect("blackhole nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => held.push(stream),
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+        Self {
+            url,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Blackhole {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// scale-audit L8 (E11): node :28732's url is a black hole. `Cluster::conn`
+/// to it returns within the dial bound (8 s, a send's bound; before: it did
+/// not return at all), five senders at once cost one dial between them and
+/// not one each (before: `dials()` grew by five), a catch-up on it ends
+/// within that bound instead of hanging its lane (before: it never ended),
+/// the four entries queued behind it cost no dial (the node's unanswered
+/// dial is kept for a probe interval), and the fifth entry finds the queue at
+/// `REPL_LAG_MAX` (4 here) and is not queued: the copy is `lagging`.
+// The test-wide lock is held across awaits, as in every test here.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_black_holed_node_costs_one_dial_and_the_dial_bound_not_eight_seconds_per_entry() {
+    let _guard = lock();
+    let hole = Blackhole::start();
+    let mut config = config();
+    // The claim does not wait the default `down` for a copy that cannot answer.
+    config.down = Duration::from_millis(300);
+    // A failed dial is kept for one probe interval: a second here.
+    config.probe = Duration::from_millis(1000);
+    // Five entries behind a hung catch-up: the fifth overflows.
+    config.lag_entries = 4;
+    let kept_for = config.probe;
+    let cluster = cluster_with(config).await;
+    let set_id = format!("r{}", uuid_ish());
+    let database = format!("recover_{}", uuid_ish());
+    cluster
+        .upsert_node(A.0, "search", A.1, "z1", 1, "up")
+        .await
+        .unwrap();
+    cluster
+        .upsert_node(B.0, "search", &hole.url, "z2", 1, "up")
+        .await
+        .unwrap();
+    cluster
+        .upsert_set(&SetRow {
+            set_id: set_id.clone(),
+            pool: "search".into(),
+            namespace: NS.into(),
+            database: database.clone(),
+            copies: 2,
+            ack: 1,
+            lease: format!("writer:{set_id}"),
+        })
+        .await
+        .unwrap();
+    for (node, _) in [A, B] {
+        cluster.upsert_copy(&set_id, node, "in_sync").await.unwrap();
+    }
+    cluster.ensure(&set_id).await.unwrap();
+
+    let mut failed: Vec<String> = Vec::new();
+    macro_rules! check {
+        ($ok:expr, $what:expr) => {{
+            let ok = $ok;
+            let what: String = $what;
+            eprintln!("L8: {} {what}", if ok { "ok:" } else { "FAILED:" });
+            if !ok {
+                failed.push(what);
+            }
+        }};
+    }
+    let answered = |text: &str| text.contains("did not answer");
+    let kept = |text: &str| text.contains("did not answer") && text.contains("kept");
+
+    // E11: one dial returns within the dial bound (2 s), unanswered.
+    let before = cluster.dials();
+    let started = Instant::now();
+    let bound = surrealastic::DIAL_TIMEOUT;
+    let first =
+        tokio::time::timeout(bound + Duration::from_secs(2), cluster.conn(B.0, &hole.url)).await;
+    let first_elapsed = started.elapsed();
+    check!(
+        matches!(&first, Ok(Err(err)) if answered(&format!("{err:#}")) && !kept(&format!("{err:#}")))
+            && first_elapsed >= bound
+            && first_elapsed < bound + Duration::from_secs(2),
+        format!(
+            "E11: conn to the black hole: {} after {first_elapsed:?}, dials() grew by {}",
+            match &first {
+                Ok(Err(err)) => format!("Err({err:#})"),
+                Ok(Ok(_)) => "Ok(a socket)".to_string(),
+                Err(_) => format!("did not return within {:?}", bound + Duration::from_secs(2)),
+            },
+            cluster.dials() - before
+        )
+    );
+
+    // Five senders at once: one dial between them at most, all answered within
+    // the bound.
+    let before = cluster.dials();
+    let started = Instant::now();
+    let mut senders = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let cluster = cluster.clone();
+        let url = hole.url.clone();
+        senders.spawn(async move {
+            cluster
+                .conn(B.0, &url)
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("{err:#}"))
+        });
+    }
+    let five = tokio::time::timeout(bound + Duration::from_secs(2), senders.join_all()).await;
+    let five_elapsed = started.elapsed();
+    let dials_for_five = cluster.dials() - before;
+    check!(
+        matches!(&five, Ok(all) if all.len() == 5
+            && all.iter().all(|r| matches!(r, Err(text) if answered(text)))),
+        format!(
+            "five senders at once: {} after {five_elapsed:?}, dials() grew by {dials_for_five}",
+            match &five {
+                Ok(all) => format!(
+                    "{} of 5 answered with an error ({} from a dial, {} kept), {} got a socket",
+                    all.iter()
+                        .filter(|r| matches!(r, Err(text) if answered(text)))
+                        .count(),
+                    all.iter()
+                        .filter(|r| matches!(r, Err(text) if answered(text) && !kept(text)))
+                        .count(),
+                    all.iter()
+                        .filter(|r| matches!(r, Err(text) if kept(text)))
+                        .count(),
+                    all.iter().filter(|r| r.is_ok()).count()
+                ),
+                Err(_) => format!("did not return within {:?}", bound + Duration::from_secs(2)),
+            }
+        )
+    );
+    check!(
+        five_elapsed < Duration::from_secs(3) && dials_for_five <= 1,
+        format!(
+            "five senders at once cost {dials_for_five} dial(s) in {five_elapsed:?} (one at most)"
+        )
+    );
+
+    // The kept failure stands for one probe interval; the catch-up below is
+    // to dial for real, so it is waited out here.
+    tokio::time::sleep(kept_for).await;
+
+    // The writer: :28732 is unseen at the claim and, `down` past, left out.
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match writer.write(&set_id, doc(1), "t").await {
+            Ok(lsn) => {
+                assert_eq!(lsn, 1);
+                break;
+            }
+            Err(err) if format!("{err:#}").contains("unseen") => {
+                assert!(Instant::now() < deadline, "the copy stayed unseen: {err:#}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("write 1: {err:#}"),
+        }
+    }
+    assert_eq!(state(&cluster, &set_id, B.0).await, "lagging");
+
+    // A catch-up on the black hole hangs in its dial; five writes are issued
+    // meanwhile. :28731 acks each.
+    let before = cluster.dials();
+    let maint_before = cluster.maint_dials();
+    // Timed from before the job is queued: the dial starts inside the job,
+    // before the five writes below.
+    let catch_up_started = Instant::now();
+    let catch_up = tokio::spawn({
+        let (writer, set_id) = (Arc::clone(&writer), set_id.clone());
+        async move { writer.catch_up(&set_id).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !writer.is_catching(&set_id, B.0).await || cluster.maint_dials() == maint_before {
+        assert!(
+            Instant::now() < deadline,
+            "the catch-up did not reach its dial"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for n in 2..=6 {
+        timeout_write(&writer, &set_id, n).await.expect("write");
+    }
+    let catching_after_writes = writer.is_catching(&set_id, B.0).await;
+    let outcome = tokio::time::timeout(bound + Duration::from_secs(5), catch_up).await;
+    let catch_up_elapsed = catch_up_started.elapsed();
+    check!(
+        matches!(&outcome, Ok(Ok(Err(_))))
+            && catch_up_elapsed >= bound
+            && catch_up_elapsed < bound + Duration::from_secs(3),
+        format!(
+            "catch-up on the black hole: {} after {catch_up_elapsed:?}",
+            match &outcome {
+                Ok(Ok(Err(err))) => format!("Err({err:#})"),
+                Ok(Ok(Ok(()))) => "Ok".to_string(),
+                Ok(Err(_)) => "the task panicked".to_string(),
+                Err(_) => "did not end within 10 s".to_string(),
+            }
+        )
+    );
+    let catching_after = writer.is_catching(&set_id, B.0).await;
+    check!(
+        catching_after_writes && !catching_after,
+        format!(
+            "the copy was {} catching after the five writes and is {} after the catch-up",
+            if catching_after_writes {
+                "still"
+            } else {
+                "not"
+            },
+            if catching_after { "still" } else { "not" }
+        )
+    );
+    check!(
+        state(&cluster, &set_id, B.0).await == "lagging",
+        format!(
+            "the copy is {} after the catch-up",
+            state(&cluster, &set_id, B.0).await
+        )
+    );
+    let dials_for_queue = cluster.dials() - before;
+    let maint_dials = cluster.maint_dials() - maint_before;
+    check!(
+        dials_for_queue == 0 && maint_dials == 1,
+        format!(
+            "the catch-up's dial and the four entries queued behind it: dials() grew by {dials_for_queue}, maint_dials() by {maint_dials}"
+        )
+    );
+    // The queue behind the catch-up was capped: four entries reached the lane,
+    // the fifth was never queued.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cluster.sends_to(&set_id, B.0) < 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sends = cluster.sends_to(&set_id, B.0);
+    check!(
+        sends == 4,
+        format!(
+            "{sends} of the 5 entries issued behind the catch-up reached the copy's lane (REPL_LAG_MAX 4)"
+        )
+    );
+    check!(
+        state(&cluster, &set_id, A.0).await == "in_sync",
+        format!(":28731 is {}", state(&cluster, &set_id, A.0).await)
+    );
+    assert_eq!(
+        applied(&cluster, A, &database).await,
+        6,
+        ":28731 holds every entry"
+    );
+    drop_set(&cluster, &database).await;
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

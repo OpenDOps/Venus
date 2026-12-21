@@ -294,7 +294,15 @@ async fn probe_node(cluster: &Cluster, conns: &Conns, node: &str, url: &str) -> 
     let dials = AtomicU64::new(0);
     let conn = match tokio::time::timeout(
         PROBE_CONNECT,
-        crate::link::cached_reader(conns, node, &namespace, url, cluster.config(), &dials),
+        crate::link::cached_reader(
+            conns,
+            node,
+            &namespace,
+            url,
+            cluster.config(),
+            &dials,
+            cluster.dial_gate(),
+        ),
     )
     .await
     {
