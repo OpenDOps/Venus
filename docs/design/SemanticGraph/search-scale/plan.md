@@ -7,18 +7,18 @@
 | **Milestone** | [M5](../../M5/README.md). Board 1 of the [semantic graph](../README.md#boards). Search design: [README](./README.md). |
 | **Duration**  | About 6 weeks. The replication layer and the layout (steps 4, 5, 10, and 11) are about half of it. |
 | **Board**     | [SS.state.yaml](./SS.state.yaml)                                                    |
-| **Audit**     | [scale-audit.md](./scale-audit.md) (2026-12-04–06): the shipped steps 1–13 read as one system. 69 open issues; decisions D1–D16 taken (D7 and D13 on 2026-12-13) and written into [scale.md](../scale.md). Its fix order runs before step 14. |
+| **Audit**     | [scale-audit.md](./scale-audit.md) (2026-12-04–06): the shipped steps 1–13 read as one system. decisions D1–D19 taken (D7 and D13 on 2026-12-13, D17–D19 on 2026-12-21) and written into [scale.md](../scale.md). Its fix order runs before step 14. [Step 16](#16-step-security-audit) reruns `security-audit-review` on the code. |
 
 
 Graph role, replication, and write order: [scale.md](../scale.md). Graph schema: [store.md](../store.md). Flush queue this must not join: [LiveSnapshot HA](../../LiveSnapshot/high-availability.md).
 
 This board builds everything [scale.md](../scale.md) designs: **surrealastic** (`crates/surrealastic`, replication and layout), the search cluster on it, three graph copies, recovery, failure detection, backups, and shard splits. Each search node is a full SurrealDB server with the **search schema only**. Every search shard and every wiki graph is a replica set of equal copies, written with a fence, a contiguous `lsn`, and a per-copy `_repl_log`. HA default is three search nodes and `replica_count = 1` ([README — high availability](./README.md#high-availability)).
 
-Steps 4–11 run on two search nodes and one graph node, so a search copy can be lost while writes and reads continue. Step 12 adds the third search node, so a replacement copy can land while the dead node is still gone. Step 13 gives the graph three copies acked on two. Step 14 adds backups and the log archive. Step 15 splits shards online.
+Steps 4–11 run on two search nodes and one graph node, so a search copy can be lost while writes and reads continue. Step 12 adds the third search node, so a replacement copy can land while the dead node is still gone. Step 13 gives the graph three copies acked on two. Step 14 adds backups and the log archive. Step 15 splits shards online. Step 16 reruns the security audit: one run over the shipped writer, then a separate run each for the archive, the split, and deploy.
 
 ## Where the board is
 
-Steps 1–13 are done (step 9 on 2026-11-01, step 10 on 2026-11-30, step 11 on 2026-12-03, steps 12 and 13 on 2026-12-04). Steps 14 and 15 are not started. [M4](../../M4/README.md) is closed. Detail per step is the [summary](#steps-summary) below.
+Steps 1–13 are done (step 9 on 2026-11-01, step 10 on 2026-11-30, step 11 on 2026-12-03, steps 12 and 13 on 2026-12-04). Steps 14, 15, and 16 are not started. [M4](../../M4/README.md) is closed. Detail per step is the [summary](#steps-summary) below.
 
 **Shipped.** Compose profile `graph` runs SurrealDB `v2.7.0`: one graph node (`:28730`, namespace `graph`, no `SEARCH` index) and two search nodes (`:28731`, `:28732`, namespace `search` only), one volume and a 1 GB cap each. Both search nodes have the BM25 indexes. Postgres holds the fixture wiki in `layout_db` (`shard_count` 2, `replica_count` 1); `search_cluster`, `search_node`, and `search_allocation` are gone. `crates/surrealastic` replicates any SurrealDB database and lays one out: the `repl_*` map, `layout_db`, a fenced writer lease, a guarded `_repl_log` in the same transaction as the data, fan-out with ack, rendezvous placement, and TLS. A layout write commits on one set, records each item in `_layout_item` and the commit’s item list in `_layout_commit`, then applies by `key % shard_count`, including a cursor entry on a shard with no items. A shard that cannot ack stays queued and is rebuilt from `_layout_commit` after its cursor. Refill reads the item table, not a sibling shard. The crate has no page, doc, or field hash. `venus-graph` projects one job with one `layout.write`: `hkey` is the item key, `doc_id` is the item, and `serve` holds `writer:{ws}`. After `last_flushed` commits, the sidecar upserts `graph_jobs`. `serve` claims that row with `SKIP LOCKED` and, with no fixture, records the sha. `serve` also starts the search router. `venus_graph::search` and `venus_graph::exact` read through it: a named doc is one shard, and a query does not read Postgres.
 
@@ -46,6 +46,7 @@ Steps 1–13 are done (step 9 on 2026-11-01, step 10 on 2026-11-30, step 11 on 2
 | [13](#13-step-graph-copies) | Three graph copies, acked on two. Losing one does not stop graph writes. |
 | [14](#14-step-backup) | The graph log is archived before trim. A graph restores to any archived `lsn`. |
 | [15](#15-step-split) | The fixture wiki goes from 2 shards to 4 while writes and reads continue. A shrink is a new `epoch`. |
+| [16](#16-step-security-audit) | Security audit of the shipped writer, then of the archive, the split, and deploy, each its own run. |
 
 ## Shape
 
@@ -63,7 +64,7 @@ Postgres                 repl_lease, repl_node, repl_set, repl_copy, layout_db
 REPL_ARCHIVE_URL         file:// in dev and tests, s3:// in production   step 14
 ```
 
-In dev, `node_id` is the port minus 28730, and the zone is the `node_id`. `node_id`s are never reused. Tests read homes from `repl_copy`. They do not hardcode which nodes a set lands on.
+In dev, `node_id` is the port minus 28730, and the zone is the `node_id`. `node_id`s are never reused. Tests read homes from `repl_copy`. They do not hardcode which nodes a set lands on. The dev shape seeds only under `VENUS_GRAPH_DEV_SHAPE`, when `repl_node` is empty, or when pool `graph` holds no node but the dev shape's. Join the first graph node before the first `serve` start (audit D19, taken 2026-12-21).
 
 Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endian, shifted right by 1. The layout applies `shard = key % shard_count` ([scale.md](../scale.md#shards)). The board’s fixture wiki uses `shard_count = 2`; a new wiki gets 1. With two copies per shard on two search nodes, both shards are on both nodes. Step 15 doubles the fixture wiki to 4 shards.
 
@@ -72,7 +73,7 @@ Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endia
 
 | Steps    | When                                                                                          |
 | -------- | --------------------------------------------------------------------------------------------- |
-| **1–15** | When `dependsOn` is done. Step 7 hooks after `last_flushed`. [M4](../../M4/README.md) is closed. |
+| **1–16** | When `dependsOn` is done. Step 7 hooks after `last_flushed`. [M4](../../M4/README.md) is closed. Step 16’s shipped run starts once steps 1–13 are done. Its archive run waits for step 14, and its split run waits for step 15. |
 
 
 
@@ -91,6 +92,7 @@ Venus passes `key = hkey`, `hkey` = first 8 bytes of `sha256(doc_id)`, big-endia
 10. Graph sets archive their log before trimming it and have a nightly export. A graph restores to any `lsn` in the archive. Losing every graph copy restores the graph from backup.
 11. A split takes the fixture wiki from 2 shards to 4 while writes and reads continue. A shrink is a rebuild under a new `epoch`.
 12. No LLM, no tree-sitter, no glossary scan, no graph UI. M1–M4 tests stay green.
+13. The security audit of the shipped writer is closed, and so are the archive, split, and deploy runs once those steps exist. Every coverage row is `covered` or `not_applicable`.
 
 
 
@@ -153,6 +155,7 @@ Every section of [scale.md](../scale.md) and the step that builds it.
 | Failure detection, health                       | 11; health levels from 4 |
 | Node ids from `repl_node_seq`, state `removed`  | 12   |
 | Restore, case by case                           | 10, 11, 12, 13, 14 |
+| Security audit of the shipped writer, then archive, split, and deploy | 16 |
 | Postgres tables, lease statement                | 4 (`repl_*`), 5 (`layout_db`) |
 | Compared with Elasticsearch; Tantivy upgrade    | [Tantivy](../tantivy/plan.md), optional board 4. This board keeps SurrealDB `SEARCH`. |
 
@@ -180,6 +183,7 @@ What each step **adds** to the product (not how to test it — that is under eac
 | [13](#13-step-graph-copies) | [`step-graph-copies`](#13-step-graph-copies) | ✅ **done.** Three graph copies, ack 2 of 3, quorum takeover, graph `lost`.               |
 | [14](#14-step-backup)     | [`step-backup`](#14-step-backup)            | **pending.** Log archive, nightly export, point-in-time restore, graph `rebuild`.            |
 | [15](#15-step-split)      | [`step-split`](#15-step-split)              | **pending.** Split by doubling, epoch rebuild, trigger, cap.                                 |
+| [16](#16-step-security-audit) | [`step-security-audit`](#16-step-security-audit) | **pending.** One `deep` run over the shipped writer. Separate runs for the archive, the split, and deploy. |
 
 
 
@@ -194,7 +198,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 1. step-recon
 
-[Back to overall summary](#steps-summary). Steps: **1** · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: **1** · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                                  |
@@ -245,7 +249,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 2. step-compose
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · **2** · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · **2** · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -265,6 +269,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 - `surreal-search-0`: `127.0.0.1:28731`, volume `surreal-search-0-data`, `rocksdb:/data/search.db`, same cap and cache.
 - `surreal-search-1`: `127.0.0.1:28732`, volume `surreal-search-1-data`, same command and cap.
 - User and pass from Compose env. Healthcheck per port. `pids_limit` and dropped capabilities, same posture as `hub`. Each node runs as the image user 65532, not root. A one-shot `surreal-*-init` service (busybox, `CHOWN` only, no network) gives that node’s `/data` to 65532 before it starts; files already owned by 65532 are left alone.
+- **After the audit (2026-12-21; audit D18).** Each of the six SurrealDB services starts with `--strict`, so a read of a missing database answers `The database '…' does not exist` and the router fails over. The `-init` services and a copy's build create the database before any statement names it. The compose change is [audit M33](./scale-audit.md#m33-the-compose-nodes-run-without-strict-mode-and-a-read-of-a-dropped-database-answers-empty).
 
 
 
@@ -296,7 +301,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 3. step-schema
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · **3** · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · **3** · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -344,7 +349,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 4. step-repl-core
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · **4** · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · **4** · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -422,7 +427,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 5. step-layout
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · **5** · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · **5** · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -502,7 +507,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 6. step-project
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · **6** · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · **6** · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -573,7 +578,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 7. step-enqueue
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · **7** · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · **7** · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                              |
@@ -620,7 +625,7 @@ Fault injection in live tests: `docker stop`, `docker start`, `docker pause` (a 
 
 ### 8. step-query
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · **8** · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · **8** · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -695,7 +700,7 @@ Venus search on it:
 
 ### 9. step-heading-keys
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · **9** · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · **9** · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -749,7 +754,7 @@ Venus search on it:
 
 ### 10. step-recover
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · **10** · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · **10** · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -823,7 +828,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 
 ### 11. step-monitor
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · **11** · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · **11** · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -879,7 +884,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 
 ### 12. step-third-node
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · **12** · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · **12** · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -941,7 +946,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 
 ### 13. step-graph-copies
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · **13** · [14](#14-step-backup) · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · **13** · [14](#14-step-backup) · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -970,7 +975,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
   - **Repair from the wrong copy.** `repair` compared with and rebuilt from the first other copy in map order; with three copies that could be a stopped one. It now uses an `in_sync` copy at or past the entry, not on a `down` node, and runs `ensure` on that copy and the refusing one only. Catch-up and rebuild sources skip `down` nodes and `joining` copies.
   - **Open follow-up.** In Divergent, the first rebuild of :28735 can stop part-way with `node 5 is down` (the monitor still had it `down` just after the pause). The copy then reached the reference in all three runs, but which path retries a `failed` copy inside the same writer was not traced. Confirm it, or add an explicit retry, before relying on it. Traced by the audit: nothing retries it in the same writer, and a copy switched to its rebuilt database is left `failed`; the fix is [scale-audit M8](./scale-audit.md#m8-repairs-have-no-retry-refused_again-is-never-repaired-or-replaced-and-a-rebuild-stopped-by-node-is-down-strands-the-copy-failed).
   - **Graph snapshots failed to import.** A `TYPE RELATION` table's `in` and `out` are defined by SurrealDB itself; the export writes them again and the import reported "already exists". Those two are tolerated like H10's `f[*]`.
-- **After the audit (2026-12-06; [scale-audit.md](./scale-audit.md)).** Decisions taken and written into scale.md, code still to change: the takeover read set counts only non-`joining` copies that hold a `_repl:state` row, an empty copy only when every copy answers empty, and a copy that shows up holding entries after a restart at 0 is `failed` as `survivor`, never rebuilt (D15 and D8, [C2](./scale-audit.md#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)); a set short of its majority gates its writes instead of blocking `Layout::open`, and `serve` starts the router and the monitor first (D11, [H9](./scale-audit.md#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)); `ack` is promoted to 2 once two copies are `in_sync` (D14, [H18](./scale-audit.md#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish)) and `lost` receives the item ids of the discarded tail (D16, [M22](./scale-audit.md#m22-lost-cannot-re-run-the-lost-docs-in-production)). Fix the takeover rules before enabling `GRAPH_COPIES=3` anywhere.
+- **After the audit (2026-12-06; [scale-audit.md](./scale-audit.md)).** Decisions taken and written into scale.md, code still to change: the takeover read set counts only non-`joining` copies that hold a `_repl:state` row, an empty copy only when every copy answers empty, and a copy that shows up holding entries after a restart at 0 is `failed` as `survivor`, never rebuilt (D15 and D8, [C2](./scale-audit.md#c2-empty-or-joining-copies-count-as-the-takeover-quorum-and-a-silent-survivor-of-a-wiped-majority-is-rebuilt-from-an-empty-reference)); a set short of its majority gates its writes instead of blocking `Layout::open`, and `serve` starts the router and the monitor first (D11, [H9](./scale-audit.md#h9-serve-never-reclaims-a-writer-lease-opens-layouts-before-the-router-and-monitor-and-one-wikis-quorum-wait-blocks-everything)); `ack` is promoted to 2 once two copies are `in_sync` (D14, [H18](./scale-audit.md#h18-new-and-replacement-copies-join-by-full-log-replay-instead-of-snapshot-and-ack-rises-before-they-finish)) and `lost` receives the item ids of the discarded tail (D16, [M22](./scale-audit.md#m22-lost-cannot-re-run-the-lost-docs-in-production)). Fix the takeover rules before enabling `GRAPH_COPIES=3` anywhere. Taken 2026-12-21 (audit D17): a copy stays `joining` until a fill gave it rows; `ack` counts only copies `in_sync` above lsn 0 that hold a `_repl:state` row; a claim does not conclude a restart while a live member's state read only timed out. The code change is [H20](./scale-audit.md#h20-a-claim-that-misses-the-only-data-holding-copys-read-restarts-an-ack-1-set-on-its-empty-joining-copies).
 
 
 
@@ -1007,7 +1012,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 
 ### 14. step-backup
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · **14** · [15](#15-step-split)
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · **14** · [15](#15-step-split) · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -1059,7 +1064,7 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 
 ### 15. step-split
 
-[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · **15**
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · **15** · [16](#16-step-security-audit)
 
 
 |               |                                                         |
@@ -1108,6 +1113,62 @@ Each row lives on its step in [recover.md](./recover.md). The step 10 suite is t
 
 
 - **How:** `cargo test -p venus-graph --test split` with profile `graph` up.
+
+
+
+
+<a id="16-step-security-audit"></a>
+
+### 16. step-security-audit
+
+[Back to overall summary](#steps-summary). Steps: [1](#1-step-recon) · [2](#2-step-compose) · [3](#3-step-schema) · [4](#4-step-repl-core) · [5](#5-step-layout) · [6](#6-step-project) · [7](#7-step-enqueue) · [8](#8-step-query) · [9](#9-step-heading-keys) · [10](#10-step-recover) · [11](#11-step-monitor) · [12](#12-step-third-node) · [13](#13-step-graph-copies) · [14](#14-step-backup) · [15](#15-step-split) · **16**
+
+
+|               |                                                         |
+| ------------- | ------------------------------------------------------- |
+| **n**         | 16                                                      |
+| **id**        | `step-security-audit`                                   |
+| **title**     | Rerun security-audit-review                             |
+| **dependsOn** | `step-graph-copies`                                     |
+| **kind**      | review                                                  |
+| **status**    | **pending** ([board](./SS.state.yaml); breakpoint `human`) |
+
+
+#### Work
+
+Rerun [security-audit-review](../../../../.claude/skills/security-audit-review/SKILL.md) on the code this board ships. The skill audits one target. A whole-codebase target, and any target that moved a trust boundary, runs `deep`: the parent maps the surface once, one hunter covers each ledger group, a fresh verifier takes each candidate, and a second verifier takes the confirmed set. The parent is the only writer of the shared files. Steps 14 and 15 have no code yet, and a design review of a step finishes before this skill runs on that step.
+
+Four runs. The first is one invocation over everything that is already one state machine. The other three are separate invocations, because each is a boundary the first run does not contain.
+
+1. **Shipped writer, one `deep` invocation, starts now.** Target: `crates/surrealastic` and `crates/venus-graph` (steps 4–13, and the Venus crossings in steps 6–9). These steps share `Writer`, `LaneCopy`, `Layout`, and `repl_copy.state`. One audit per step would hunt `classify`, `apply`, snapshot, and the fence again in each run. [scale-audit.md](./scale-audit.md) is the design review this run follows: same work directory `.review-work/scale-audit/`, extend `01-rules.md`, leave its ids as they are. `--known` is that file’s security findings. H1 and M5 are done, so the classifier under review is the variant one, which is the escalation that audit already asked for. Inside this one invocation the hunters stay separate, one per ledger group: peer replies into copy state (classification, unmarshalling, poisoning, state-wedge); operator strings and the Postgres map (injection, validation, authz); the body, `rids`, and the read path (injection, poisoning, secrets-logging); lease and membership writes (authz). That split is the skill’s Phase 2. It is not four more invocations.
+2. **Archive, its own `deep` invocation, after step 14.** The new boundary is `REPL_ARCHIVE_URL`, the export file, and restore import: filesystem, a poisoned body replayed from the archive, and who may read that URL. A design review of step 14 comes first. Own work directory, so the shipped register is read and not rewritten in the same files mid-run.
+3. **Split, its own `deep` invocation, after step 15.** The new boundary is a second database switched in while readers are live, and an epoch whose copies must not open `in_sync` on empty data. State-wedge and authz. A design review of step 15 comes first. Own work directory.
+4. **Build and deploy, a `quick` invocation, any time.** `--focus supply-chain,transport`. Compose, the image pin, default credentials, plaintext off loopback. The writer’s register is not required past the defaults in [scale.md](../scale.md#defaults).
+
+Steps 1–3 sit in runs 1 and 4: compose and the image are the deploy run, and the schema statements are the writer run. Step 9 is the record-id shape on the read path of run 1.
+
+
+#### Do not
+
+- Audit steps 1–15 as one target in one turn. Steps 14 and 15 are not in the tree, and one ledger over every boundary cannot be closed in that turn.
+- Run this skill on step 14 or step 15 before that step’s code exists and its design review is finished.
+- Run a design review of the same target in the same turn.
+- Renumber the scale-audit rule register.
+- Probe a live system. The skill is static.
+
+
+#### Test scenarios
+
+
+| Name | Pass |
+| --- | --- |
+| Shipped writer | One `deep` report, `writer-security-audit.md`, from work directory `.review-work/scale-audit/`. Every coverage row is `covered` or `not_applicable`. Every candidate is `confirmed`, `needs_validation`, or `rejected`. The report and `findings.json` agree. |
+| Archive | After step 14, the same close rule in that step’s own work directory and report. |
+| Split | After step 15, the same close rule in that step’s own work directory and report. |
+| Deploy | A `quick` report whose ledger rows are supply-chain and transport. |
+
+
+- **How:** the `security-audit-review` skill, mode `audit`, profile `deep` for the writer, the archive, and the split, and profile `quick` with `--focus supply-chain,transport` for deploy. There is no cargo test. The accept rule is a closed ledger.
 
 
 

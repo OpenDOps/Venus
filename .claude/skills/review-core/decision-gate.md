@@ -57,7 +57,7 @@ Let `o₁` be the recommended option of decision `D`; `Rules` the register; `Pla
 
 **C5 — Containment.** The change stays inside the components the level-1 `ownership` rules already assign to it. No new process, external dependency, store, or operator concept — a new status value or a log line is fine, a new knob an operator must understand is not.
 
-**C6 — Not an architectural choice.** Under `o₁` the layers, ownership split, data model, durability/availability model, and deployment shape are unchanged. If **any** option of `D` would change one of them, `D` is architectural and `needs-human` regardless of the recommendation. This is the only criterion that looks at `D`'s alternatives: an architectural alternative means the question itself is a design question, and auto-taking `o₁` would settle it by side effect.
+**C6 — Not an architectural choice.** Under `o₁` the layers, ownership split, data model, durability/availability model, and deployment shape are unchanged. If **any** option of `D` would change one of them, `D` is architectural and `needs-human` regardless of the recommendation. This is the only criterion that looks at `D`'s alternatives: an architectural alternative means the question itself is a design question, and auto-taking `o₁` would settle it by side effect. A reuse fix — merging two implementations of a rule into one — moves the rule's body into one package and adds import edges from the other sites to it: when the design already names that package as the rule's home, the layers are unchanged and the option passes; when the edge is new between packages the design keeps apart (a host binary that must not link a shared tree), the layering changes and the option is `needs-human (C6)`; an edge a level-1 `ownership` rule forbids is a `contradicts`, which drops the option before the gate.
 
 **C7 — Evidence.** `o₁`'s correctness is established — a confirmed experiment (`04-experiments.md`) or a rule it `restores` — and the alternative's cost is written down. No auto-take on a hypothesis.
 
@@ -78,7 +78,7 @@ inputs:  01-rules.md, 04-verification.md, 04-experiments.md, <earlier reviews' d
 D1 … Dn   (one-sentence choice, context, diagram, options, trade-offs, impact, invariant notes — as before)
 
 ## Option notes
-One row per option of every decision. Nothing is offered without its cost: name what each option touches, amends, contradicts, or pre-empts.
+One row per option of every decision. Nothing is offered without its cost: name what each option touches, amends, contradicts, or pre-empts — and, for a reuse decision (two implementations of one rule), the import edge each option adds or moves between packages, which C5 and C6 read against the `ownership` rules.
 | decision | option | restores | strengthens | adds | amends (level) | contradicts | conflicts / pre-empts | note |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | D1 | o1 | R3, R7 | R4 | — | — | — | — | handler exits on lease loss and re-acquires on a backoff, as R3 and the exit criterion say |

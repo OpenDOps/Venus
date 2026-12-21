@@ -29,6 +29,7 @@ The coverage grid (below) is `checklist item × locus`. Build the locus list fro
 - **Persisted data:** every table/collection/key, every record field that a peer, user, or operator can influence, every schema/migration.
 - **Configuration knobs:** every env var, flag, constant limit, timeout, threshold, retry count.
 - **Reply parsing sites:** every place a peer/network/file reply is decoded — including **error-text classification** (`contains("…")`, substring matchers, `Display`/text parsers) and custom binary/text decoders.
+- **Rule implementations:** every function that decides a register rule — a predicate, normaliser, classifier, rewrite, bound — and every constant that states one; so a second implementation is a visible row, and the register's `code locus` column can list every site with its `delegates` / `independent` tag.
 - **State transitions:** every transition of every stateful entity (who writes it, under what guard).
 - **Concurrency loci:** every lock/mutex/semaphore, every serialized connection, every spawned task, every `await` that crosses an I/O boundary.
 - **External I/O:** every outbound call (network, disk, database, subprocess), with its timeout/deadline status.
@@ -43,6 +44,7 @@ Each role agent fills one row per **(its checklist items) × (applicable loci)**
 | checklist item | locus (file::function) | verdict | note |
 | --- | --- | --- | --- |
 | Architect / spec conformance / R7 | store.rs::load_set | finding → M8 | code breaks R7 (ack unbounded) |
+| Architect / rule locality / R12 | engine::scanChunk, filters::assembleSSEBody | finding → L3 | both independent of sseclass::OpensAsJSONObject; diverge on "\n{…}" (space+tab trim vs JSON whitespace); no pin |
 | Security / numeric extremes | store.rs::load_set (ack) | finding → M8 | ack = 0 acks nothing |
 | Security / numeric extremes | writer.rs::fence_read_set (peer fence) | clean | raise_fence bounded (or: finding → H5) |
 | Architect / cardinality | router.rs::pick_pair | finding → H4 | pair truncated to 2 of 3 |
@@ -50,7 +52,7 @@ Each role agent fills one row per **(its checklist items) × (applicable loci)**
 | Performance / locks | link.rs::Conn::gate | finding → M9 | serialises all requests |
 ```
 
-Verdicts: `clean`, `finding → <id>`, or `n/a (why)`. Whole-system items (dev-vs-prod axes) are instantiated **per locus class**, not once in prose. **A role artifact with blank rows — or fewer rows than applicable loci × items — is `status: partial`** and the parent re-prompts only the blank rows.
+Verdicts: `clean`, `finding → <id>`, or `n/a (why)`. Whole-system items (dev-vs-prod axes) are instantiated **per locus class**, not once in prose. **Rule locality** is instantiated **per multi-locus rule** — one row for every rule whose `code locus` column has two or more entries, keyed by its id (or `unregistered:<name>` for duplicated logic the documents never registered), the locus cell listing every site — never per locus pair; a rule with a single site needs no row. **A role artifact with blank rows — or fewer rows than applicable loci × items — is `status: partial`** and the parent re-prompts only the blank rows.
 
 ---
 
@@ -65,13 +67,21 @@ Goal: verify the design, state machines, ownership, resource physics, and deploy
    - Rules from different subsystems or earlier steps still hold when running concurrently (e.g., background maintenance vs. foreground traffic, recovery vs. normal mutations, retries vs. idempotency).
    - Flag silent doc/code drift where implementation quietly takes a cheaper or narrower path than promised.
 
-2. **State machines, crash points, and ownership.**
+2. **Rule locality and reuse (one rule, one implementation).**
+   - Walk the register's `code locus` column and the Rule-implementation rows of the locus inventory — `02-context.md`'s multi-locus rule list is the input, handed over as fact. For every rule with two or more sites, verify each tag: `delegates → <locus>` (its body calls the one implementation, or both call a third — forwarding wrappers are this, and are not a finding) or `independent` (its body carries the rule's own comparison, trim, literal, rewrite, or bound — identical text counts as independent, and two named constants with one value and one meaning, a sampler universe and its validator bound, are two independent sites).
+   - An `independent` pair is a finding **unless** something keeps the copies apart: a layer or import rule (which binary may link which package — check it with the project's dependency tool and its guard tests, never from memory, and cite it), a build tag, a dependency direction, a performance reason a measurement names. A justified copy is `Accepted` with that reason — not dropped, not re-raised on `recheck`.
+   - Say which kind of finding it is. **Copies agree** on every input you tried: a style finding, `Latent (next edit to either copy)`. **Copies diverge** on a named input class: a correctness finding at the severity of its effect — run the Security lens's degenerate-input corpus through both (whitespace variants, empty, prefix collision, case, unicode) and name the input, the two results, and what the difference reaches (a count a signer and a verifier compare is High or Critical).
+   - Name the **pin** — the test that feeds both sites the same inputs and would fail if one copy changed — or say there is none, and propose the mutation a pin experiment applies (invert the predicate, drop one byte from the trim set, move the bound by one). Step 4c runs it in the mutation worktree, never in the checkout.
+   - **Drift:** a rule the documents say changed (a dated amendment, a plan step) shows the change at every site; a site left on the previous behaviour is a finding at any count.
+   - Duplicated logic that no register row names (a normaliser, a bareword rewrite, a parser) is still a finding: record it under `unregistered:<name>` and propose the register row it deserves (`rule` or `invariant`), so the fix and its one-definition rule land together.
+
+3. **State machines, crash points, and ownership.**
    - Enumerate every state and transition of every stateful entity from the Domain Context Profile.
    - Hunt for **dead states** (entered on a partial failure with no retry, timeout, or owner to move it out), **split states** (in-memory state disagreeing with persisted state), and **missing authority checks** (a stale or non-owning instance mutating shared state).
    - Trace crash/restart/abort between every pair of sequential steps `k` and `k+1`: what is left on disk, in shared metadata, and in flight?
    - Check ordering, freshness/monotonicity guarantees, out-of-order or late replies, and partial-failure semantics of multi-step operations.
 
-3. **End-to-End Resource & Amplification Accounting.**
+4. **End-to-End Resource & Amplification Accounting.**
    - Pick the **unit of work** from the Domain Context Profile and trace one unit from entry to exit across memory, network/IPC, storage, fan-out, and retention/cleanup.
    - Count **amplification factors**: how many times the unit is copied, serialized, written, or sent. Check whether alerts, caps, and batch sizes measure the **actual scarce resource** (e.g., bytes or latency) rather than an unreliable proxy (e.g., item count).
    - Trace **three scales**:
@@ -79,7 +89,7 @@ Goal: verify the design, state machines, ownership, resource physics, and deploy
      - **Single outlier (`10–100×` normal unit size):** what happens when one unit exceeds a chunk limit, timeout, or memory budget? Does it fail cleanly or wedge all subsequent work?
      - **Sustained scale (`1000×` volume / backlog / history):** what breaks once logs, queues, caches, or entity counts grow for weeks or months?
 
-4. **Dev-vs-Production Delta Audit.**
+5. **Dev-vs-Production Delta Audit.**
    Walk the profile's dev-vs-prod delta across six universal axes:
    - **Addressing & transport:** local literals vs. hostnames/DNS, IPv4 vs. IPv6, plaintext vs. TLS/mTLS, proxies/NAT.
    - **Resource caps & storage:** container memory/CPU/FD limits, ephemeral/tmpfs scratch dirs vs. persistent volumes, disk full.
@@ -88,14 +98,14 @@ Goal: verify the design, state machines, ownership, resource physics, and deploy
    - **Cardinality & ordering:** `1` vs. `N` instances/tenants/partitions, lexicographic vs. numeric ID sorting (`"10" < "2"`), fan-out cost at max configured cardinality, **and every "pick k of N" / "first N" / truncation site when N grows past k** (a pair chosen from 3 copies, a `LIMIT`, a top-k) — is the surplus ever consulted, or is it silently dropped?
    - **Imperfect networks & peers:** hung/black-holed peers (no reset), truncated streams/EOF mid-transfer, clock skew, partitions.
 
-5. **Test coverage audit.**
-   - Map each documented scenario or invariant to its test. Flag rules with no test, tests that only assert metadata rather than actual outcomes, and timing-dependent tests (fixed sleeps, wall-clock races).
+6. **Test coverage audit (final batch, after production findings are written).**
+   - Map each documented scenario or invariant to its test. Flag rules with no test, tests that only assert metadata rather than actual outcomes, timing-dependent tests (fixed sleeps, wall-clock races), and any test-only bypass helpers reachable from production builds.
 
 ---
 
 ## Role 2: Security lens (short form)
 
-Goal: find security, input-validation, marshalling, and state-wedging flaws across every trust boundary in the Domain Context Profile. (This is the step/design review lens; the full multi-phase attack-class audit lives in `security-audit-review/reference.md`. Escalate there when this lens turns up more than a couple of findings or the target changes a trust boundary.)
+Goal: find security, input-validation, marshalling, and state-wedging flaws across every trust boundary in the Domain Context Profile. **Read production code only:** rely on `02-context.md`'s enriched Coverage map to see which boundary inputs are untested, and inspect a specific test function via narrow lookup only when checking a concrete hypothesis or test-only bypass. (This is the step/design review lens; the full multi-phase attack-class audit lives in `security-audit-review/reference.md`. Escalate there when this lens turns up more than a couple of findings or the target changes a trust boundary.)
 
 ### Universal checklist
 
@@ -107,6 +117,7 @@ Goal: find security, input-validation, marshalling, and state-wedging flaws acro
    - **Failure handling & unmarshalling:** panics/assertions on external input; silent fallbacks to `0`/empty/`Ok` when parsing fails; custom parsers with missing escape or EOF checks; classifying errors or control flow by matching substrings inside untrusted/echoed text; **status-code checks that match a prefix (`HTTP`, `200 OK`) rather than the code**.
    - **State-machine traps & poisoning:** values persisted once and replayed/retried indefinitely (logs, queues, schemas, metadata); denylists where an allowlist is required; one bad input that wedges a shared queue, sequence number, lock, or crash-restart loop; **a single unit that exceeds a size/cap limit — is it refused, or emitted alone and allowed to stall the pipeline?**
    - **Numeric extremes on peer-supplied values:** apply `0`, negative, `MAX`, overflow-on-increment not only to config/map rows but to **every number a peer reports** (positions, fences, counters, lengths) — can one peer push a monotonic value to its ceiling and brick the mechanism?
+   - **Paired copies:** for every rule the register lists with two or more sites (`02-context.md`), run this matrix through **each** copy and report the input class where they diverge — the lenient copy is the one an attacker reaches. A divergence is a correctness finding at the severity of what it reaches, whatever the Architect says about the copies agreeing elsewhere.
 3. **Authority, isolation & exhaustion.**
    - Least privilege on read/probe paths vs. write/admin paths; missing ownership/fencing checks on control-plane or destructive operations; TOCTOU between check and act.
    - Unbounded reads/responses into memory, predictable temp paths (symlink/clobbering), missing overall deadlines on streaming I/O, secrets or sensitive payloads written to logs/errors.
@@ -124,6 +135,7 @@ Goal: read every related file end-to-end and find wasted cycles, avoidable memor
 1. **Algorithmic complexity and hot paths.**
    - Quadratic or super-linear loops (rebuilding/re-serializing growing batches per item, nested scans, repeated hashing/sorting inside loops).
    - Redundant serialization, cloning, formatting, or full-payload validation on hot paths and retry paths.
+   - A **specialisation copy** beside the general implementation of a rule (a hand-rolled fast path for the same decision) is a reuse finding unless a benchmark, a comment, or a README names the reason and a test pins it to the general path; propose the measurement when the reason is claimed but not shown.
    - **Reply amplification:** does each write's reply echo the written payload (framework default `RETURN`/echo semantics), and is each reply then rendered to text, lowercased, or re-parsed only to extract a status? Measure it when unsure (propose an experiment).
    - Query/RPC amplification: N+1 calls, broadcast storms triggered by routine cache/heartbeat/position updates (statement-level triggers/notifications on tables whose non-key columns change constantly), feedback loops where an action triggers its own re-run, DDL or connection-pool creation inside hot loops.
 
@@ -149,6 +161,7 @@ Goal: read every related file end-to-end and find wasted cycles, avoidable memor
 Performed by the parent after verifying all three role reports. Look specifically for links **between** roles:
 - **Performance → Correctness:** a slow bulk op or lock hold triggers a timeout → cancellation/retry leaves partial work running → state machine reuses an ID or corrupts state.
 - **Input/Security → Availability:** one degenerate or oversized input triggers a panic, infinite retry, or head-of-line queue block affecting unrelated tenants/work.
+- **Rule locality → Input/Money path:** two implementations of one rule (Architect, rule locality) → a degenerate input they classify differently (Security, paired copies) → the lenient copy is the one on the signing or paying path, so a count two parties compare disagrees. The chain carries the fix (one implementation); the issue carries the severity (by effect).
 - **Security/Parsing → Persistence:** an unchecked value or swallowed parse error lands in durable storage and poisons every subsequent replay, replica, or restart.
 - **Deployment delta → Correctness/Availability:** a non-dev setting (DNS, TLS, signal, cardinality, container cap) breaks a control mechanism (probes, fencing, cleanup, fail-closed checks).
 
@@ -164,6 +177,14 @@ When a finding hinges on an edge case that can be tested locally without changin
    - **Blocked:** requires unavailable live infra/hardware (keep the finding with `Latent` or exact precondition and record the ready-to-run test sketch).
 3. Remove temporary scratch tests after running unless `--keep-tests` was requested, so `review` mode leaves the source tree clean.
 
+**Pin (mutation) experiments for reuse findings.** A reuse finding whose copies agree today claims they *can* drift; the experiment measures whether anything would notice. It **never runs in the checkout — not even as a temporary edit**: the review's contract is that the checkout is left exactly as found, and an edit-and-revert interrupted between the two halves would break it. [SKILL.md](SKILL.md) Step 4c therefore cuts a detached **mutation worktree** ([../review-core/scripts/mutation-worktree.py](../review-core/scripts/mutation-worktree.py)) at the checkout's `HEAD` plus its uncommitted changes, records its base and baseline next to it, and runs every mutation there, writing each step to `04-experiments.md` before it happens so an interrupted experiment resumes from disk:
+
+- Choose one minimal mutation that produces exactly the drift the finding fears — invert a predicate, drop one byte from a trim set, move a bound by one, swap a literal — and the touched suites as the command.
+- **No test fails → Confirmed (unpinned):** the finding keeps its severity, and the fix leaves a **pin test** behind — a table-driven corpus through the one implementation via every former call site.
+- **A test fails → Disproved as a drift risk (pinned by that test):** downgrade to Low or drop; record which test pins the copies.
+- **Blocked** when the mutation would need a change outside the worktree (generated code, a vendored dependency, a toolchain); keep the sketch.
+- The proving test of an unpinned reuse issue is that pin test: it passes before and after the fix, and its proof is that it fails under the recorded mutation and passes once the mutation is reverted — `implement-fixes` runs that check in the fix's own worktree.
+
 ---
 
 ## Severity rubric
@@ -177,6 +198,18 @@ When a finding hinges on an edge case that can be tested locally without changin
 
 Mark **When:** `Live` (reproducible under current defaults) or `Latent (<exact precondition>)`.
 
+**Duplicated rule implementations (Kind `Reuse`) are placed by what pins the copies and whether they diverge — never by the fact of the copy alone:**
+
+| What the rule-locality walk found | When | Severity | Proving test |
+| --- | --- | --- | --- |
+| Every site delegates to one implementation (forwarding wrappers included) | — | clean | — |
+| Independent copies; one shared corpus runs the same inputs through each | Live, harmless today | Low — style | mutation: a test fails |
+| Independent copies; nothing feeds both the same input | Latent (next edit to either copy) | Medium | mutation: no test fails |
+| Independent copies that classify a named input differently | Live | the correctness severity of what the difference reaches — a count a signer and a verifier compare is High or Critical | the input, through both call sites |
+| Divergence the design records as accepted (a cited document anchor) | — | `Accepted`, with the anchor; not re-raised on `recheck` | — |
+
+The reviewer states which row is claimed. A copy reported as a misclassification without a diverging input is rewritten to rows 1–3; a diverging input reported as style is promoted to row 4.
+
 ---
 
 ## Decision rubric
@@ -186,7 +219,7 @@ Create a decision (`D1`, `D2`, …) **only** when:
 2. The design docs and earlier reviews do not already settle it.
 3. The choice changes a documented rule, operator-visible behavior, public API/format, or safety-vs-availability balance.
 
-**"Why does this exist?" invariant check:** Before proposing to remove, bypass, or relax an existing lock, guard, serialization gate, check, or workaround, trace its comments, callers, and underlying library/protocol semantics to prove *what invariant it currently protects*. Never recommend removing a protective mechanism without proving the invariant still holds or specifying the replacement mechanism that preserves it.
+**"Why does this exist?" invariant check:** Before proposing to remove, bypass, or relax an existing lock, guard, serialization gate, check, or workaround, trace its comments, callers, and underlying library/protocol semantics to prove *what invariant it currently protects*. Never recommend removing a protective mechanism without proving the invariant still holds or specifying the replacement mechanism that preserves it. The same check before **merging two implementations of a rule**: prove what keeps the copies apart — a layer or import rule (checked with the dependency tool and the guard tests), a build tag, a dependency direction, a measured performance reason — and recommend only the merge those rules allow. A merge that needs a new edge between packages the design keeps apart moves the layers, which is `needs-human (C6)` however clear the choice looks; one the design already assigns to the shared package is `auto-takeable`.
 
 Every decision includes: **In one sentence**, **Surrounding context & data flow** (with a Mermaid diagram when ≥ 2 components/actors interact, plus how the recommended option changes it), **Options** (recommended first, in bold), **Impact**, and — from the decision gate in Step 5b — an **Auto-take verdict** (`auto-takeable` or `needs-human (Cn)`) with the register and experiment ids it rests on. A decision whose recommended option rewrites a level-1 rule, pre-empts another decision's option, or moves the architecture is `needs-human` however clear the choice looks.
 
@@ -197,7 +230,7 @@ Every decision includes: **In one sentence**, **Surrounding context & data flow*
 - Place the review next to the reviewed document (`<topic>-review.md` or `--out`).
 - **Intermediate artifacts:** every step writes markdown to one work directory (`<review-dir>/.review-work/<review-stem>/`, or `--workdir`); `00-run.md` holds the status ledger; steps 4 and 5 read only the artifacts, never conversation memory, so an interrupted run resumes from disk with `resume <workdir>`. Each artifact starts with `step`, `role`, `status: complete|partial`, `date`, `inputs`.
 - Reference code by relative file link and function/type name (never line numbers).
-- Every role pass runs as a subagent named after its role — `review architect`, `review security`, `review performance` — as the Agent tool's `description`, never its `name` parameter or `isolation`; a fresh agent for a gap re-prompt is `review <role> #<n>` ([../review-core/README.md](../review-core/README.md), Subagent names).
+- Every role pass runs as a subagent named after its role — `review architect`, `review security`, `review performance` — as the Agent tool's `description`, never its `name` parameter or `isolation`; a gap re-prompt, stall continuation, or sharded pass is `review <role> #<n>` ([../review-core/README.md](../review-core/README.md), Subagent names; [../review-core/subagent-watch.md](../review-core/subagent-watch.md)).
 - Use stable GitHub-compatible anchors (`## C1. <Title>`, `### D1. <Title>`); never duplicate `### Dn.` headings inside issue bodies — link to the top-level decision.
 - Verify all internal and cross-file markdown anchors resolve cleanly before finishing.
 - Never speculate: every kept issue cites a verified code path (and, where tested in Step 4c, an empirical outcome).

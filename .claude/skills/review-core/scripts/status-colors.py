@@ -6,7 +6,7 @@ Decisions table, the Issues table and each issue read at a glance:
 
     🟢  finished      an issue `Done` or `Accepted`; a decision `Taken` (any form) or `Closed`
     🟡  in hand, or waiting on a choice
-                      an issue `In progress`, `Testing` or `Blocked`;
+                      an issue `In progress`, `Testing`, `Paused` or `Blocked`;
                       a decision `Open` or `Taken in part`
     🔴  to do         an issue `Open`
 
@@ -16,7 +16,7 @@ Decisions table, the Issues table and each issue read at a glance:
 
 Where the markers go: the last cell of every row of the Decisions table and of the Issues table,
 the `**Status:**` line of every issue, and the dated markers of the Fix order (`**Done on …**`,
-`**In progress** since …`, `**Testing** since …`, `**Blocked …**`). A status is the first word
+`**In progress** since …`, `**Testing** since …`, `**Paused** since …`, `**Blocked …**`). A status is the first word
 after the marker: readers match the word, never the marker, so a file written without markers
 reads the same. Needs python3 (3.6 or newer) and nothing else.
 """
@@ -33,17 +33,18 @@ DECISION_RULES = [
 ]
 ISSUE_RULES = [
     (("done", "accepted"), GREEN),
-    (("in progress", "testing", "blocked"), YELLOW),
+    (("in progress", "testing", "paused", "blocked"), YELLOW),
     (("open",), RED),
 ]
 FIX_ORDER_RULES = [  # (bold marker prefix, color)
     ("done", GREEN),
     ("in progress", YELLOW),
     ("testing", YELLOW),
+    ("paused", YELLOW),
     ("blocked", YELLOW),
 ]
 
-LEGEND = """**Status colors.** Every status in this file carries a marker: 🟢 finished — an issue `Done` or `Accepted`, a decision `Taken` or `Closed`; 🟡 in hand or waiting on a choice — an issue `In progress`, `Testing` or `Blocked`, a decision `Open` or `Taken in part`; 🔴 to do — an issue `Open`. The review skills write the markers when the review is assembled; `implement-fixes`, `spec-sync` and anyone who takes a decision by hand keep them current (`status-colors.py <review-file>` corrects them all; `--check` verifies)."""
+LEGEND = """**Status colors.** Every status in this file carries a marker: 🟢 finished — an issue `Done` or `Accepted`, a decision `Taken` or `Closed`; 🟡 in hand or waiting on a choice — an issue `In progress`, `Testing`, `Paused` or `Blocked`, a decision `Open` or `Taken in part`; 🔴 to do — an issue `Open`. The review skills write the markers when the review is assembled; `implement-fixes`, `spec-sync` and anyone who takes a decision by hand keep them current (`status-colors.py <review-file>` corrects them all; `--check` verifies)."""
 
 
 def color_for(cell, rules):
@@ -116,10 +117,13 @@ def process(text):
                 changes.append((i + 1, "table", line, "|" + "|".join(cells) + "|"))
                 lines[i] = "|" + "|".join(cells) + "|"
             continue
-        # 2. The status of an issue, inside its `**Severity:** … **Status:** <word> …` line.
+        # 2. The status of an issue, inside its `**Severity:** … **Status:** <word> …` line,
+        #    or of a decision when the line sits under a `### Dn.` heading (a decision reads
+        #    `Taken` / `Open`, which only the decision rules know).
         if "**Status:**" in line:
             head, _, rest = line.partition("**Status:**")
-            color = color_for(rest, ISSUE_RULES)
+            rules = DECISION_RULES if re.match(r"^D\d+\.", section) else ISSUE_RULES
+            color = color_for(rest, rules)
             if color is None:
                 if rest.strip():
                     changes.append((i + 1, "unknown status", line, None))

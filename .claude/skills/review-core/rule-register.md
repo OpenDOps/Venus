@@ -16,10 +16,13 @@ A review is a multi-step job that can be long and can be interrupted (context li
 | `00-run.md` | 0 | every skill | the ledger |
 | `01-scope.md` | 1 | every skill | roadmap scope (shipped vs. deferred), documents read by authority level |
 | `01-rules.md` | 1 | every skill | the **rule register** (§1) |
-| `02-context.md` | 2 | the skill's code read | code map, Domain Context Profile or attack-surface map, locus inventory, coverage map; the register's `code locus` column filled |
+| `02-context.md` | 2 | the skill's code read | code map (dedicated core files + scoped function/line spans for large multi-feature glue files), Domain Context Profile or attack-surface map, locus inventory, per-rule & per-boundary coverage map (flagging any test-only bypass helpers reachable from production builds); the register's `code locus` column filled |
+| `agents.watch` | 3 / fixes | the parent | transient tab-separated manifest of spawned subagents (`label`, `agent_id`, `output_jsonl`, `artifact_path`, `state`) polled by [scripts/watch-agents.py](scripts/watch-agents.py) ([subagent-watch.md](subagent-watch.md)) |
 | `03-*.md` | 3 | each role pass or phase | findings in the shared finding format, the coverage grid or ledger of that pass, proposed experiments |
-| `04-verification.md`, `04-experiments.md` | 4 | the parent | verified findings with a verdict per candidate, merges, `--known` table, chains; experiments with outcomes. A skill adds its own `04-<name>.md` (rules, scanner output) |
+| `04-verification.md`, `04-experiments.md` | 4 | the parent | verified findings with a verdict per candidate, merges, `--known` table, chains; experiments with outcomes — a pin (mutation) experiment with a write-ahead `state` row, its mutation and command written before they run. A skill adds its own `04-<name>.md` (rules, scanner output) |
+| `mutation-wt/` + `mutation-wt.state`, `mutation-wt.baseline.*` | 4c | [scripts/mutation-worktree.py](scripts/mutation-worktree.py) | the design review's isolated git worktree for pin experiments (detached at the recorded base sha, the checkout's uncommitted changes applied), with the base, the baseline patch, the untracked list and the per-file manifest that let `resume` recreate the code under review and tell a mutation from the baseline. The checkout is never edited for an experiment ([design-code-review-v2](../design-code-review-v2/SKILL.md), Step 4c) |
 | `05-decisions.md` | 5 | every skill | decisions, option notes, the two matrices, verdicts ([decision-gate.md](decision-gate.md)) |
+| `review-part*.md` | 6 | the parent | **transient** chunks of the review, one per template block (`review-part1.md` header→decisions, `review-part2.md` issues — `2a`, `2b` when split —, `review-part3.md` extensions + verification material), merged by `scripts/merge-review.py`, which removes them once every anchor resolves ([report.md](report.md) §1a). On `resume`, parts that exist are complete by construction: keep them and continue with the next chunk |
 | `06-spec-sync.md` | 7 | spec sync | [spec-sync.md](spec-sync.md) |
 | `07-fixes/` | fixes | implement-fixes | [implement-fixes](../implement-fixes/SKILL.md) |
 
@@ -47,6 +50,7 @@ levels present: design, subplan, plan, readme        (list what exists; "none fo
 | R2 | design | design.md#interfaces | hooks: `on_lost(set, tags)` — owner redoes discarded work | interface | owner.rs::on_lost |
 | R3 | plan | plan.md#12-step-join | Do not remove a copy before its successor is `in_sync`. | do-not | layout.rs::place_set |
 | R4 | plan | plan.md#gate | Exit: two processes, one dies, the other writes within one lease. | exit | tests/ha.rs |
+| R5 | design | design.md#framing | "A data payload that opens as a JSON object is a content event." | rule | `sseclass::OpensAsJSONObject` (the implementation); `engine::scanChunk` (delegates → OpensAsJSONObject); `filters::assembleSSEBody` (independent: trims space and tab only) |
 ```
 
    - **Stable ids.** Numbered once per review and never renumbered; a rule added later (a recheck, a spec sync) gets the next number. The `source` column carries the exact heading anchor, so an id can be re-derived from a later revision. Later steps cite ids, never prose.
@@ -56,8 +60,8 @@ levels present: design, subplan, plan, readme        (list what exists; "none fo
 
 ## 2. What the later steps owe the register
 
-- **Step 2 (code read):** fill the `code locus` column — the function that implements each rule, or `not found` (a rule with no locus is either unimplemented or not found yet; both are findings) — and key the coverage map by rule id (rule id → test, what it proves, what it misses).
-- **Findings** carry a `rules` field: the ids the code breaks and the ids the fix touches.
+- **Step 2 (code read):** fill the `code locus` column — **one tagged entry per implementation of each rule**, or `not found` (a rule with no locus is either unimplemented or not found yet; both are findings). The tags: `delegates → <locus>` when the site's body calls the one implementation (or both call a third; forwarding wrappers are this) and `independent` when the site's body carries the rule's own comparison, trim, literal, rewrite or bound — identical text counts as independent, and two named constants with one value and one meaning are two independent sites. **Two `independent` entries are a reuse finding** (the design review's Architect checks each pair against the layer rules; [../design-code-review-v2/reference.md](../design-code-review-v2/reference.md), Architect item 2), and sites that classify some input differently are a correctness finding; a rule with no register row whose logic is duplicated is recorded as `unregistered:<name>` until a review proposes the row. Also record scoped function/line spans for large multi-feature glue files (>500 lines where only a small slice touches the target) so Step 3 subagents do not bloat context on unrelated subsystems, and key the coverage map by rule id and trust boundary (rule/boundary → test functions, actual input shapes exercised, untested boundary/degenerate classes, and any test-only bypass helpers reachable from production builds).
+- **Findings** carry a `rules` field: the ids the code breaks and the ids the fix touches. A reuse finding's `where` lists every site, and its `proving_test` is the mutation a pin experiment applies (Step 4c, in the mutation worktree).
 - **Decisions** cite rules per option in the option notes ([decision-gate.md](decision-gate.md)).
 - **Spec sync** edits the documents through the register's anchors and keeps it current.
 

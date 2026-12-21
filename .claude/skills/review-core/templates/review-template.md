@@ -1,3 +1,14 @@
+<!--
+Write the review in chunks, then merge (report.md §1a):
+  review-part1.md = from here through the end of the Decisions block (first CHUNK marker below)
+  review-part2.md = the Issues block: summary table, fix order, issue sections (second CHUNK marker;
+                    split into review-part2a/2b by severity band when it outgrows ~250 lines)
+  review-part3.md = the skill extensions and the verification material to the end
+Keep each chunk to roughly ≤ 250 lines and write it from the artifacts, not from memory. Merge with
+  python3 .claude/skills/review-core/scripts/merge-review.py <workdir> --out <review-file>
+which also checks every anchor and removes the parts. Delete these comments and the markers from the chunks.
+-->
+
 # <Topic> review
 
 This review checks [<doc>](<relative-path>) (<scope>) against its implementation (<YYYY-MM-DD>) using `<design-code-review-v2 | security-audit-review>`. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <…>).
@@ -14,7 +25,7 @@ Code is referenced by file and function name, because line numbers move. **Live*
 
 **Progress (<YYYY-MM-DD>).** Open: C1–C…, H1–H…, M1–M…, L1–L…. Open decisions: D1–D…. Verification experiments: <confirmed> confirmed, <disproved> disproved, <blocked> blocked.
 
-**Status colors.** Every status in this file carries a marker: 🟢 finished — an issue `Done` or `Accepted`, a decision `Taken` or `Closed`; 🟡 in hand or waiting on a choice — an issue `In progress`, `Testing` or `Blocked`, a decision `Open` or `Taken in part`; 🔴 to do — an issue `Open`. The review skills write the markers when the review is assembled; `implement-fixes`, `spec-sync` and anyone who takes a decision by hand keep them current (`status-colors.py <review-file>` corrects them all; `--check` verifies).
+**Status colors.** Every status in this file carries a marker: 🟢 finished — an issue `Done` or `Accepted`, a decision `Taken` or `Closed`; 🟡 in hand or waiting on a choice — an issue `In progress`, `Testing`, `Paused` or `Blocked`, a decision `Open` or `Taken in part`; 🔴 to do — an issue `Open`. The review skills write the markers when the review is assembled; `implement-fixes`, `spec-sync` and anyone who takes a decision by hand keep them current (`status-colors.py <review-file>` corrects them all; `--check` verifies).
 
 ## Context
 
@@ -67,6 +78,8 @@ sequenceDiagram
 
 ---
 
+<!-- CHUNK 1 ENDS — review-part1.md stops here. review-part2.md starts at "## Issues". -->
+
 ## Issues
 
 Ordered by severity. Role tags: `Architect`, `Security`, `Performance`, `Cross-role`.
@@ -77,6 +90,7 @@ Ordered by severity. Role tags: `Architect`, `Security`, `Performance`, `Cross-r
 | [H1](#h1-<slug>) | High | <Short issue title> | Architect / Scale | Live | — | 🔴 Open |
 | [M1](#m1-<slug>) | Medium | <Short issue title> | Security / Input | Latent (<precondition>) | — | 🔴 Open |
 | [L1](#l1-<slug>) | Low | <Short issue title> | Performance | Live | — | 🔴 Open |
+| [L2](#l2-<slug>) | Low | <Short issue title> | Architect / Reuse | Latent (next edit to either copy) | — | 🔴 Open |
 
 ## Fix order
 
@@ -92,7 +106,7 @@ The order is the reviewer's, by risk and dependency. It is the tie-break between
 
 **Severity:** Critical. **Role:** Cross-role. **When:** Live. **Status:** 🔴 Open. [Back to summary](#<topic>-review)
 
-**Where:** [<spec section>](<relative-path>) (<quoted rule>); rules <R7>, <R12> from the register. Code: `<fn_a>`, `<fn_b>` in [<file>](<relative-path>).
+**Where:** [<spec section>](<relative-path>) (<quoted rule>); rules <R7>, <R12> from the register. Code: `<fn_a>`, `<fn_b>` in [<file>](<relative-path>). <A reuse issue lists every copy here, each tagged `delegates` or `independent`, and names the one implementation or says there is none.>
 
 **Affects.** <What breaks for users, operators, durability, or availability.>
 
@@ -122,6 +136,8 @@ sequenceDiagram
 
 ---
 
+<!-- CHUNK 2 ENDS — review-part2.md (or 2a/2b) stops here. review-part3.md starts at "## <Skill extensions>". -->
+
 ## <Skill extensions>
 
 Between the issues and the verification material, the sections a skill adds: a design review its **Cross-role failure chains** (each chain verified in source, the linked issues carry the fix); a security review its **Needs validation** (candidates without a severity, and what blocks each), **Rejected** (one line each, with the reason), and **Coverage ledger** (per trust boundary × attack class: status, who covered it, the register rules it protects). `findings.json`, when written, is the machine-readable twin of the issues block.
@@ -133,6 +149,9 @@ A design review: edge-case tests derived from the Domain Context Profile and exe
 | # | Target / Issue | Edge-case test | Outcome | Observed result |
 | --- | --- | --- | --- | --- |
 | E1 | C1 | <Minimal input / scenario tested> | Confirmed / Disproved / Blocked | <Exact observed failure, pass reason, or blocker> |
+| E2 | L2 | Pin experiment, mutation worktree at base `<sha>`: <one-line mutation — file, function, old → new>; `<command>` | Confirmed | Unpinned: no test failed under the mutation; the fix leaves a pin test |
+
+<One line after the table when pin experiments ran: the mutation worktree was removed (or kept by `--keep-tests` at `<path>`); the checkout was not edited.>
 
 ## Coverage map
 
