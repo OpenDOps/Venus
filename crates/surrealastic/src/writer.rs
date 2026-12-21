@@ -7449,7 +7449,13 @@ impl LaneCopy {
                     "no space left on device (fault)"
                 )));
             }
-            Some(Fault::DropReplyOnce | Fault::StateFence(_) | Fault::StateMovingLsn) | None => {}
+            Some(
+                Fault::DropReplyOnce
+                | Fault::StateFence(_)
+                | Fault::StateMovingLsn
+                | Fault::TruncateExport,
+            )
+            | None => {}
             Some(Fault::HoldSend) => {
                 self.cluster.note_hold(&self.slot);
                 while self.cluster.peek_fault(&self.slot) == Some(Fault::HoldSend) {
@@ -7885,14 +7891,42 @@ impl LaneCopy {
         if job.cancelled.load(Ordering::Relaxed) {
             anyhow::bail!("{CATCH_UP_CANCELLED}");
         }
+        // Test hook (scale-audit M16): a source that dies mid-export. The
+        // export must fail here, before anything is imported, so the copy
+        // keeps its database.
+        #[cfg(feature = "fault")]
+        let truncated = matches!(
+            self.cluster.peek_fault(&self.slot),
+            Some(crate::cluster::Fault::TruncateExport)
+        );
+        #[cfg(feature = "fault")]
+        let dump = if truncated {
+            crate::http::export_truncated(
+                self.cluster.config(),
+                source_url,
+                &self.namespace,
+                source_db,
+                32,
+            )
+            .await
+        } else {
+            crate::http::export(
+                self.cluster.config(),
+                source_url,
+                &self.namespace,
+                source_db,
+            )
+            .await
+        };
+        #[cfg(not(feature = "fault"))]
         let dump = crate::http::export(
             self.cluster.config(),
             source_url,
             &self.namespace,
             source_db,
         )
-        .await
-        .context("snapshot export")?;
+        .await;
+        let dump = dump.context("snapshot export")?;
         self.cluster.note_dump(dump.len());
         // The extra tail is still on the live database. `lost` reads it here,
         // and that database is removed only after the switch. The common

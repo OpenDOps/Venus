@@ -1185,6 +1185,70 @@ async fn empty_database() {
     drop_set(&cluster, &database).await;
 }
 
+/// scale-audit M16: a source that dies mid-export must fail the rebuild. The
+/// dump would be a prefix of the export; the import of it would succeed, and
+/// the copy would be switched in at `L0` without the rows of the export's
+/// tail. The fault ends the export after its first bytes: the rebuild fails
+/// before the target is recreated, the copy keeps its database, and the
+/// rebuild succeeds once the source answers whole again.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_truncated_export_fails_the_rebuild() {
+    let _guard = lock();
+    let cluster = cluster().await;
+    let (set_id, database) = plain_set(&cluster, 1).await;
+    let writer = std::sync::Arc::new(cluster.claim(&set_id, "w").await.unwrap().unwrap());
+    trimmed_and_wiped(&cluster, &writer, &set_id, &database).await;
+    cluster.set_fault(&set_id, B.0, Some(Fault::TruncateExport));
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging");
+    // A job the 1 s probe started first is waited for, not reported, so the
+    // error is checked when this call made it and the state either way.
+    if let Err(err) = writer.catch_up(&set_id).await {
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("snapshot export") && text.contains("truncat"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        cluster.live_database(B.0, &database).await,
+        database,
+        "the copy was switched in from a truncated export"
+    );
+    assert!(
+        built_databases(&cluster, B.0, B.1, NS, &database)
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "a database was built from the truncated export"
+    );
+    assert_eq!(
+        applied(&cluster, B, &database).await,
+        0,
+        ":28732 was filled"
+    );
+    assert_ne!(
+        state(&cluster, &set_id, B.0).await,
+        "in_sync",
+        "the copy came in sync from a truncated export"
+    );
+    cluster.set_fault(&set_id, B.0, None);
+    writer
+        .force_lagging(&set_id, B.0)
+        .await
+        .expect("mark lagging again");
+    writer
+        .catch_up(&set_id)
+        .await
+        .expect("the rebuild succeeds against a whole export");
+    until_in_sync(&cluster, &set_id, &database, 10).await;
+    copies_agree(&cluster, &set_id, &database, 10).await;
+    drop_set(&cluster, &database).await;
+}
+
 /// A holder that has lost the lease cannot publish a new database name.
 /// The copy keeps serving the database it already has. The holder that owns
 /// the fence can publish.
