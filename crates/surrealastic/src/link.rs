@@ -70,6 +70,14 @@ impl SendError {
         matches!(self, Self::Resource(_))
     }
 
+    /// The error this one carries. Its text is this one's `Display`; it is no
+    /// source of it, so a marker it holds is read through here.
+    fn cause(&self) -> Option<&anyhow::Error> {
+        match self {
+            Self::Transport(err) | Self::Resource(err) | Self::Body(err) => Some(err),
+        }
+    }
+
     fn from_query(msg: impl std::fmt::Display) -> Self {
         let msg = msg.to_string();
         if resource_message(&msg) || transient_message(&msg) {
@@ -216,6 +224,67 @@ fn socket_config() -> anyhow::Result<SdConfig> {
         .map_err(|err| transport_context(err, "websocket config"))
 }
 
+/// Bound on connecting and signing in to a node: one budget for both, on
+/// every socket this process dials (scale-audit L8). The same as a send's
+/// bound (`LaneCopy::send`): a node that would answer a send in time is never
+/// declared unanswered, and one that drops packets costs this once per probe
+/// interval instead of once per queued entry (the negative cache answers the
+/// rest). The SDK's `query_timeout` does not reach the WebSocket engine
+/// (surrealdb 2.7 reads it in the local engines only), so without this a dial
+/// to an address that drops packets waits for the kernel's connect timeout.
+/// Not the read's 400 ms (`PROBE_DIAL`) nor the monitor's 2 s: under load a
+/// loopback container took 0.9–1.9 s to accept a connection and more than 2 s
+/// right after a restart, and a 2 s bound marked such copies `refused`
+/// (`L8.md`, 2026-12-21). On loopback a paused container drops the SYN and is
+/// [`Unanswered`] here; a stopped one resets it and is refused at once.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long an unanswered dial is kept for at most, whatever the probe
+/// interval: a `REPL_PROBE_MS` of a minute (tests slow resends with it) must
+/// not keep a node undialed for a minute after it came back.
+pub(crate) const KEPT_MAX: Duration = Duration::from_secs(2);
+
+/// The node did not finish connecting or signing in within [`DIAL_TIMEOUT`]:
+/// it dropped the packets (a pause, a partition) rather than refusing the
+/// connection. A transport error, so the copy counts as not reached and the
+/// router ejects the node; and one a claim read tells from a refusal: a
+/// paused copy stays unseen, a stopped host is gone (`read_one`,
+/// `refused_host`). Its text says the dial timed out, as the writer's resend
+/// ladder reads a send that did not answer (`is_timeout`, review H2).
+#[derive(Debug)]
+pub(crate) struct Unanswered;
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the node did not answer within {DIAL_TIMEOUT:?}: the dial timed out"
+        )
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
+pub(crate) fn unanswered(err: &anyhow::Error) -> bool {
+    // A `SendError` carries its cause as text, not as a source: look inside it.
+    err.chain().any(|cause| {
+        cause.is::<Unanswered>()
+            || cause
+                .downcast_ref::<SendError>()
+                .and_then(SendError::cause)
+                .is_some_and(unanswered)
+    })
+}
+
+/// A send to a copy that failed on the way: a transport error in the chain.
+pub(crate) fn transport(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<SendError>()
+            .is_some_and(SendError::is_transport)
+    })
+}
+
 /// Who a socket signs in as (scale-audit M18). The live write socket, the
 /// maintenance pool and the snapshot connections are `Root`: they write. The
 /// router's and the monitor's sockets are `Reader`: the namespace's `Viewer`
@@ -261,6 +330,61 @@ pub(crate) async fn dial_as(
         .check_node_url(url)
         .map_err(|err| transport_context(err, "refused node url"))?;
     let sd = socket_config()?;
+    // The connect and the sign-in share one budget (scale-audit L8): past it
+    // the node dropped the packets, and the dial is `Unanswered`.
+    tokio::time::timeout(DIAL_TIMEOUT, connect_and_sign_in(url, config, sd, who))
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::Error::from(SendError::Transport(
+                anyhow::Error::new(Unanswered).context(format!("dial {url}")),
+            )))
+        })
+}
+
+/// A phase of a dial that took this long is logged: an operator who sees a
+/// copy `refused` for unanswered dials wants to know which phase was slow.
+const SLOW_DIAL: Duration = Duration::from_millis(500);
+
+/// Logs one phase of a dial of `url` when it ends or is abandoned past
+/// [`SLOW_DIAL`].
+struct DialTrace<'a> {
+    url: &'a str,
+    phase: &'static str,
+    started: std::time::Instant,
+    done: bool,
+}
+
+impl Drop for DialTrace<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        if elapsed >= SLOW_DIAL {
+            eprintln!(
+                "surrealastic: dial {}: {} {}",
+                self.url,
+                self.phase,
+                if self.done {
+                    format!("took {elapsed:?}")
+                } else {
+                    format!("not done after {elapsed:?}")
+                }
+            );
+        }
+    }
+}
+
+/// The connect and the sign-in of one socket, with no bound of their own.
+async fn connect_and_sign_in(
+    url: &str,
+    config: &Config,
+    sd: SdConfig,
+    who: Signin<'_>,
+) -> anyhow::Result<Surreal<Client>> {
+    let mut connect = DialTrace {
+        url,
+        phase: "connect",
+        started: std::time::Instant::now(),
+        done: false,
+    };
     let db = if let Some(rest) = url.strip_prefix("wss://") {
         let addr = rest.trim_end_matches('/');
         let tls = tls_config(&config.tls_ca)?;
@@ -288,6 +412,14 @@ pub(crate) async fn dial_as(
             .await
             .map_err(|err| transport_context(err, &format!("ws {addr}")))?
     };
+    connect.done = true;
+    drop(connect);
+    let mut sign_in = DialTrace {
+        url,
+        phase: "sign-in",
+        started: std::time::Instant::now(),
+        done: false,
+    };
     let signed_in = match who {
         Signin::Root => {
             db.signin(Root {
@@ -305,6 +437,8 @@ pub(crate) async fn dial_as(
             .await
         }
     };
+    sign_in.done = true;
+    drop(sign_in);
     if let Err(err) = signed_in {
         // A node starting or stopping refuses nothing: its sign-in fails the
         // way any other query on it does, and the next dial tries again.
@@ -409,12 +543,130 @@ pub(crate) async fn dial_conn_as(
     }))
 }
 
+/// The dials of one process, per node (scale-audit L8). One dial in flight at
+/// a time per socket class ([`DialGate::lock`]): every lane of a node used to
+/// dial it concurrently after a `disconnect`, each connecting and signing in
+/// on its own. And the negative cache of the write path
+/// ([`DialGate::withheld`]): a dial that did not answer is kept for one probe
+/// interval, so a node that drops packets is not dialed again per send
+/// meanwhile. The live sends are answered by it; the live sockets and the
+/// maintenance pool feed it. A pool caller is never answered by it (its own
+/// bound stands, and the node must be dialed the moment it is back), nor are
+/// the router's and the monitor's sockets (their own bounds decide, and they
+/// eject on their own). A `tokio::sync::OnceCell` per node would make every
+/// waiter after a failure redial it in turn; the lock plus the kept verdict
+/// makes them share it.
+#[derive(Default)]
+pub(crate) struct DialGate {
+    /// Per class and node (or pool key): the dial lock.
+    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per node: the dial that did not answer last, and until when that stands.
+    negative: std::sync::Mutex<HashMap<String, Negative>>,
+}
+
+/// The single-flight key of one socket class on one node (or pool key). A node
+/// id is `[0-9]+` and the reader pools' key is `node \u{1f} namespace`, so the
+/// separator cannot be in the class.
+fn dial_key(class: &str, key: &str) -> String {
+    format!("{class}\u{1f}{key}")
+}
+
+/// One node's last dial that did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Negative {
+    /// The url it was to. A node whose url changed is dialed.
+    url: String,
+    /// The dial ended at `at`; it is kept until here.
+    until: std::time::Instant,
+}
+
+/// Whether a dial to `url` on a node whose last unanswered dial is `negative`
+/// is answered by that at `now` instead of going out.
+fn withheld(negative: Option<&Negative>, url: &str, now: std::time::Instant) -> bool {
+    negative.is_some_and(|kept| kept.url == url && now < kept.until)
+}
+
+/// The error a caller gets instead of a dial that is kept: a transport error,
+/// and `Unanswered`, so a claim read still tells a pause from a stopped host.
+pub(crate) fn kept_error(node: &str) -> anyhow::Error {
+    anyhow::Error::from(SendError::Transport(
+        anyhow::Error::new(Unanswered).context(format!(
+            "dial {node}: its last dial did not answer; kept for a probe interval"
+        )),
+    ))
+}
+
+impl DialGate {
+    /// Take the dial lock of `class` on `key`: one dial at a time. Held
+    /// across the dial, so the next caller finds the socket in the map, or
+    /// the failure kept.
+    pub(crate) async fn lock(&self, class: &str, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(|err| err.into_inner());
+            Arc::clone(
+                locks
+                    .entry(dial_key(class, key))
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        lock.lock_owned().await
+    }
+
+    /// Whether the dial of `node` to `url` at `now` is answered by the one
+    /// kept: the node did not answer within the probe interval.
+    pub(crate) fn withheld(&self, node: &str, url: &str, now: std::time::Instant) -> bool {
+        let negative = self.negative.lock().unwrap_or_else(|err| err.into_inner());
+        withheld(negative.get(node), url, now)
+    }
+
+    /// How the dial of `node` to `url` that ended at `at` went. A dial that
+    /// did not answer is kept for `life`, one probe interval and at most
+    /// [`KEPT_MAX`]; anything else, a refusal included (a millisecond, and
+    /// stale the moment the node restarts), forgets what was kept for the
+    /// node.
+    pub(crate) fn settled(
+        &self,
+        node: &str,
+        url: &str,
+        failure: Option<&anyhow::Error>,
+        at: std::time::Instant,
+        life: Duration,
+    ) {
+        let mut negative = self.negative.lock().unwrap_or_else(|err| err.into_inner());
+        if failure.is_some_and(unanswered) {
+            negative.insert(
+                node.to_string(),
+                Negative {
+                    url: url.to_string(),
+                    until: at + life.min(KEPT_MAX),
+                },
+            );
+        } else {
+            negative.remove(node);
+        }
+    }
+}
+
+/// The live write socket's class in a [`DialGate`].
+const LIVE: &str = "live";
+/// The monitor's probe socket's class. The probe keeps no failure: its own
+/// connect bound decides a miss, and its state machine counts them.
+const PROBE: &str = "probe";
+
+/// The node's live write socket, dialed once at a time per node
+/// (scale-audit L8). `fresh` is a send that wants the copy's real answer (a
+/// resend of the refusal ladder, a catch-up's replay): it is never answered by
+/// the failure kept for the node, it dials. A first send is: the entries
+/// queued behind a dial that did not answer fail at once instead of one dial
+/// each.
 pub async fn cached(
     map: &Mutex<HashMap<String, Arc<Conn>>>,
     node_id: &str,
     url: &str,
     config: &Config,
     dials: &std::sync::atomic::AtomicU64,
+    gate: &DialGate,
+    fresh: bool,
 ) -> anyhow::Result<Arc<Conn>> {
     {
         let guard = map.lock().await;
@@ -424,7 +676,29 @@ pub async fn cached(
             }
         }
     }
-    let conn = dial_conn(url, config, dials).await?;
+    // One dial at a time per node (scale-audit L8): whoever holds the lock
+    // dials, or hands back the failure kept from the last one.
+    let _one = gate.lock(LIVE, node_id).await;
+    {
+        let guard = map.lock().await;
+        if let Some(conn) = guard.get(node_id) {
+            if conn.url == url {
+                return Ok(Arc::clone(conn));
+            }
+        }
+    }
+    if !fresh && gate.withheld(node_id, url, std::time::Instant::now()) {
+        return Err(kept_error(node_id));
+    }
+    let dialed = dial_conn(url, config, dials).await;
+    gate.settled(
+        node_id,
+        url,
+        dialed.as_ref().err(),
+        std::time::Instant::now(),
+        config.probe,
+    );
+    let conn = dialed?;
     let mut guard = map.lock().await;
     if let Some(existing) = guard.get(node_id) {
         if existing.url == url {
@@ -437,7 +711,8 @@ pub async fn cached(
 
 /// [`cached`] for the node's read-only socket of `namespace` (scale-audit M18):
 /// the monitor's probe socket. A socket cached for another namespace, or for
-/// another URL, is replaced.
+/// another URL, is replaced. One dial at a time; no failure kept, the probe's
+/// own connect bound decides a miss.
 pub(crate) async fn cached_reader(
     map: &Mutex<HashMap<String, Arc<Conn>>>,
     node_id: &str,
@@ -445,7 +720,17 @@ pub(crate) async fn cached_reader(
     url: &str,
     config: &Config,
     dials: &std::sync::atomic::AtomicU64,
+    gate: &DialGate,
 ) -> anyhow::Result<Arc<Conn>> {
+    {
+        let guard = map.lock().await;
+        if let Some(conn) = guard.get(node_id) {
+            if conn.url == url && conn.namespace.as_deref() == Some(namespace) {
+                return Ok(Arc::clone(conn));
+            }
+        }
+    }
+    let _one = gate.lock(PROBE, node_id).await;
     {
         let guard = map.lock().await;
         if let Some(conn) = guard.get(node_id) {
@@ -2209,5 +2494,174 @@ mod tests {
         assert!(!super::signin_refused(&anyhow::anyhow!(
             "ws 127.0.0.1:1: refused"
         )));
+    }
+
+    /// scale-audit L8: a dial that did not answer is kept for one probe
+    /// interval and only for the url it was to; past the interval, and for a
+    /// node whose url changed, the dial goes out.
+    #[test]
+    fn an_unanswered_dial_is_kept_for_one_probe_interval_for_its_url() {
+        use super::{withheld, Negative};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let life = Duration::from_secs(1);
+        assert!(!withheld(None, "ws://127.0.0.1:1", now));
+        let kept = Negative {
+            url: "ws://127.0.0.1:1".to_string(),
+            until: now + life,
+        };
+        assert!(withheld(Some(&kept), "ws://127.0.0.1:1", now));
+        assert!(
+            !withheld(Some(&kept), "ws://127.0.0.1:1", now + life),
+            "kept for one interval, not longer"
+        );
+        assert!(
+            !withheld(Some(&kept), "ws://127.0.0.1:2", now),
+            "a node whose url changed is dialed"
+        );
+    }
+
+    /// scale-audit L8: the single-flight key is the socket class and the
+    /// node, so the live socket, the probe and each pool of one node dial
+    /// each on its own, and every caller of one class shares one dial.
+    #[test]
+    fn the_dial_lock_is_per_class_and_node() {
+        let key = super::dial_key;
+        assert_eq!(key(super::LIVE, "3"), key(super::LIVE, "3"));
+        assert_eq!(key(super::PROBE, "3"), key(super::PROBE, "3"));
+        assert_ne!(key(super::LIVE, "3"), key(super::PROBE, "3"));
+        assert_ne!(key(super::LIVE, "3"), key("maint", "3"));
+        assert_ne!(key("read", "3\u{1f}search"), key("read", "3\u{1f}graph"));
+        assert_ne!(key("read", "3\u{1f}search"), key(super::LIVE, "3"));
+    }
+
+    /// scale-audit L8: a dial that timed out reads as `Unanswered` through
+    /// the `SendError` that carries it; a dial the node refused and a sign-in
+    /// the node refused do not. The error handed back for a kept dial is a
+    /// transport error that still tells a pause from a stopped host.
+    #[test]
+    fn a_kept_dial_failure_still_tells_a_pause_from_a_stopped_host() {
+        use super::{kept_error, transport, unanswered, SendError, Unanswered, DIAL_TIMEOUT};
+        let paused = anyhow::Error::from(SendError::Transport(
+            anyhow::Error::new(Unanswered).context("dial ws://127.0.0.1:1"),
+        ));
+        assert!(unanswered(&paused) && transport(&paused));
+        let wrapped = paused.context("read_one");
+        assert!(unanswered(&wrapped), "{wrapped:#}");
+        let stopped = anyhow::Error::from(SendError::Transport(anyhow::anyhow!(
+            "ws 127.0.0.1:1: Connection refused"
+        )));
+        assert!(!unanswered(&stopped) && transport(&stopped));
+        let refused_signin = anyhow::Error::new(super::SigninRefused {
+            text: "There was a problem with authentication".to_string(),
+        });
+        assert!(!unanswered(&refused_signin) && !transport(&refused_signin));
+
+        let handed_back = kept_error("3");
+        assert!(
+            unanswered(&handed_back) && transport(&handed_back),
+            "{handed_back:#}"
+        );
+        assert!(
+            format!("{handed_back:#}").contains(&format!("{DIAL_TIMEOUT:?}")),
+            "{handed_back:#}"
+        );
+    }
+
+    /// scale-audit L8: `DialGate` keeps a node's unanswered dial for the
+    /// interval it is given (at most the dial bound), forgets it on a dial
+    /// that goes through, and keeps nothing for a refusal or a sign-in the
+    /// node answered.
+    #[test]
+    fn the_gate_keeps_a_failure_until_it_is_forgotten() {
+        use super::{DialGate, SendError, Unanswered, KEPT_MAX};
+        use std::time::{Duration, Instant};
+        let gate = DialGate::default();
+        let now = Instant::now();
+        let url = "ws://127.0.0.1:1";
+        assert!(!gate.withheld("3", url, now));
+        let paused = anyhow::Error::from(SendError::Transport(
+            anyhow::Error::new(Unanswered).context("dial"),
+        ));
+        gate.settled("3", url, Some(&paused), now, Duration::from_secs(1));
+        assert!(gate.withheld("3", url, now + Duration::from_millis(500)));
+        assert!(
+            !gate.withheld("3", "ws://127.0.0.1:2", now),
+            "another url of the node is dialed"
+        );
+        assert!(!gate.withheld("4", url, now), "per node");
+        gate.settled("3", url, None, now, Duration::from_secs(1));
+        assert!(!gate.withheld("3", url, now), "a dial through");
+        // A long probe interval keeps the node undialed for at most
+        // `KEPT_MAX`: it may have come back.
+        gate.settled("3", url, Some(&paused), now, Duration::from_secs(60));
+        assert!(gate.withheld("3", url, now + KEPT_MAX - Duration::from_millis(1)));
+        assert!(!gate.withheld("3", url, now + KEPT_MAX));
+        let stopped = anyhow::Error::from(SendError::Transport(anyhow::anyhow!(
+            "ws 127.0.0.1:1: Connection refused"
+        )));
+        gate.settled("3", url, Some(&stopped), now, Duration::from_secs(1));
+        assert!(!gate.withheld("3", url, now), "a refusal is not kept");
+        let refused_signin = anyhow::Error::new(super::SigninRefused {
+            text: "no".to_string(),
+        });
+        gate.settled("3", url, Some(&paused), now, Duration::from_secs(1));
+        gate.settled("3", url, Some(&refused_signin), now, Duration::from_secs(1));
+        assert!(
+            !gate.withheld("3", url, now),
+            "a node that answered is not kept"
+        );
+    }
+
+    /// scale-audit L8: a dial to an address that accepts the connection and
+    /// never completes the handshake ends at `DIAL_TIMEOUT` as `Unanswered`,
+    /// a transport error; a dial to a closed port is refused at once and is
+    /// not `Unanswered`. The two are told apart on loopback.
+    #[tokio::test]
+    async fn a_dial_to_a_black_hole_ends_at_the_bound_unanswered() {
+        use super::{transport, unanswered, DIAL_TIMEOUT};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("blackhole bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let held = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => held.push(stream),
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+        let cfg = crate::config::Config::from_lookup(|_| None);
+        let started = Instant::now();
+        let err = super::dial_as(&url, &cfg, super::Signin::Root)
+            .await
+            .expect_err("a black hole is not dialed through");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        held.join().unwrap();
+        assert!(unanswered(&err) && transport(&err), "{err:#}");
+        assert!(
+            elapsed >= DIAL_TIMEOUT && elapsed < DIAL_TIMEOUT + Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+        // A closed port resets the connection: refused at once, not a pause.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let started = Instant::now();
+        let err = super::dial_as(&url, &cfg, super::Signin::Root)
+            .await
+            .expect_err("a closed port refuses");
+        assert!(transport(&err), "{err:#}");
+        assert!(!unanswered(&err), "a refusal is not a pause: {err:#}");
+        assert!(started.elapsed() < DIAL_TIMEOUT, "{:?}", started.elapsed());
     }
 }
