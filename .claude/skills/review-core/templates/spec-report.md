@@ -6,7 +6,7 @@ date:    <YYYY-MM-DD HH:MM>
 inputs:  00-change.md, 01-spec-sources.md, 01-spec-problem.md, 01-spec-inventory.md, 01-spec-matrix.md, 01-spec-findings.md, 06-spec-changes.md, 01-spec-gate.md
 -->
 Write the specification report from the artifacts, not from memory (spec-audit.md §10), in one file:
-<workdir>/spec-report.md for a PR or a diff, <document-stem>-spec-audit.md beside the document in `docs` mode.
+<workdir>/spec-report.md, in every mode. It is the evidence by id; the readable file is spec-brief.md (templates/spec-brief.md).
 The review file carries only a short summary that links here (templates/review-template.md, "Specification audit").
 Delete these comments. Run status-colors.py on the report: the SD table and the approval table carry the markers.
 
@@ -14,7 +14,7 @@ Delete these comments. Run status-colors.py on the report: the SD table and the 
 
 <One line: what the change is, `base → head` (or the document set in `docs` mode), the author and their membership, whether the change is `private`, the mode.>
 
-**Gate:** <pass | pass-with-proposals | limited | stop> — <the reasons on one line>. **Problem:** <PB1 spec `addressed` / code `solved`; PB2 spec `partly` / code `pending (review)`>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Risky and undesirable changes named here, one line each.> **Spec changes:** open <n>, approved <n>, rejected <n>, applied <n> (`06-spec-changes.md`, branch `spec/…`). **Report used by:** <review paths, or "no review yet">.
+**Gate:** <pass | pass-with-proposals | limited | redesign | stop> — <the reasons on one line>. **Problem:** <PB1 spec `addressed` / code `solved`; PB2 spec `partly` / code `pending (review)`>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Risky and undesirable changes named here, one line each.> **Spec changes:** open <n>, approved <n>, rejected <n>, applied <n> (`06-spec-changes.md`, branch `spec/…`). **Report used by:** <review paths, or "no review yet">.
 
 ## Problem scope
 
@@ -78,9 +78,11 @@ Each row is gated by A1–A5 (decision-gate.md §9): it only adds; it contradict
 
 ## Specification gate
 
-**Result:** <pass | pass-with-proposals | limited | stop>. <The reasons.> Unread sources: <P-ids, or none>.
+**Result:** <pass | pass-with-proposals | limited | redesign | stop>. <The reasons.> Unread sources: <P-ids, or none>.
 
-**Questions for the author.** <One per stopping row: the two quotes, what each would mean for the code, the answer that settles it — approving the Open contradiction row is one form of it. Or "None".>
+<The *Solution scores* table of `01-spec-gate.md`; the partial scores and their evidence are in `01-spec-alternatives.md`.>
+
+**Questions for the author.** <One per stopping row: the two quotes, what each would mean for the code, the answer that settles it — approving the Open contradiction row is one form of it. After `redesign`: switch to the better design, or keep this one. Or "None".>
 
 ## Used by
 

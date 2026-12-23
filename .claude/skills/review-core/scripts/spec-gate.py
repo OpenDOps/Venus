@@ -8,14 +8,23 @@
         the verdicts on the problem, the audited specifications. --specs names the audited documents in
         `docs` mode, so that a later review can tell whether they changed. In `pr` and `diff` mode a
         missing problem row makes the gate incomplete; `none stated`, `partly`, `not addressed` and
-        `unclear` are proposals, named in the report. Anything below the marker line of an existing
-        01-spec-gate.md (the questions and the answers) is kept.
+        `unclear` are proposals, named in the report. When a source states the problem, the solution
+        scores of 01-spec-alternatives.md are required too. Anything below the marker line of an
+        existing 01-spec-gate.md (the questions and the answers) is kept.
+    spec-gate.py <workdir> scores
+        print the solution scores of 01-spec-alternatives.md as they are now, for spec-brief.md. It
+        never touches the gate: after the review, a late redesign is reported and cancels nothing.
+    spec-gate.py <workdir> brief
+        check spec-brief.json, the data of the brief page, against the scores as they are now, then copy
+        templates/spec-brief.html to <workdir>/spec-brief.html and write spec-brief-data.js from the
+        JSON. A page opened from disk cannot read a .json file, only a script.
     spec-gate.py <workdir> stale
         was the specification audited, and has it changed since?
 
-The gate is computed, never asserted:
+The gate is computed, never asserted. The first that applies:
 
     stop                  a significant contradiction, or an important touched rule nobody can decide
+    redesign              an alternative scores REDESIGN_DELTA or more above the change completely landed
     limited               no changed code is covered by a stated rule: intent is only inferred
     pass-with-proposals   gaps, stale lines, insignificant contradictions, unread sources, open side effects
     pass                  nothing to report
@@ -30,12 +39,18 @@ its conclusion is derived from it:
     Desirable            low risk, benefit shown            accept
     Neutral / unproven   low risk, benefit not shown        accept, but say so
 
-A conclusion never stops the review: stop means the intent is unknown; a clear but bad idea can
-still be reviewed. A change read only from the code is marked `(unconfirmed)`.
+A conclusion on one change never stops the review. The design as a whole does, through `redesign`,
+until a person switches it or keeps it with this line under `## Answers`:
 
-Exit codes of `compute`: 0 the review may start (pass, pass-with-proposals, limited), 1 stop,
-2 the tables are incomplete. Exit codes of `stale`: 0 audited and unchanged, 1 changed since, 2 not
-audited. The table format is in ../spec-audit.md. Needs python3 (3.7+) and nothing else.
+    Design decision: keep over ALT1 — <who>, <YYYY-MM-DD>: <reason>
+
+A change read only from the code is marked `(unconfirmed)`.
+
+Exit codes of `compute`: 0 the review may start (pass, pass-with-proposals, limited), 1 it may not
+(stop, redesign), 2 the tables are incomplete. Exit codes of `scores` and `brief`: 0, or 2 incomplete
+or, for `brief`, not matching. Exit codes of `stale`: 0 audited and unchanged, 1 changed since, 2 not
+audited. The table formats are in
+../spec-audit.md. Needs python3 (3.7+) and nothing else.
 """
 
 import argparse
@@ -70,6 +85,16 @@ PROBLEM = ("id", "problem", "spec verdict", "code verdict")
 LEDGER = ("id", "from")
 SPEC_VERDICTS = {"addressed", "partly", "not addressed", "unclear", "pending", "—"}
 CODE_VERDICTS = {"solved", "partly", "not solved", "pending", "not verified", "—"}
+BENEFIT_PARTS = (("solved", 5), ("coverage", 3), ("completeness", 2))
+RISK_PARTS = (("compatibility", 4), ("regression", 3), ("rollout", 3))
+PARTS = BENEFIT_PARTS + RISK_PARTS
+SOLUTIONS = ("id", "solution") + tuple(name for name, _ in PARTS) + ("complexity", "status", "evidence")
+LANDED, HEAD = "LANDED", "HEAD"
+REDESIGN_DELTA = 1.0
+MIN_SOLVED = 3
+STRONG = 6.0
+SHOWN = 3
+KEEP = re.compile(r"^keep over (ALT\d+(?:, ALT\d+)*) — ([^,<]+), (\d{4}-\d\d-\d\d): ([^<\s].*)$")
 CHANGE_ID = re.compile(r"V\d+|SD\d+")
 MUST_COVER = ("code", "interface", "config")
 MARKER = "<!-- computed above by spec-gate.py; write below this line -->"
@@ -139,9 +164,114 @@ def conclude(benefit, risk, open_effects):
     return "Neutral / unproven"
 
 
-def evaluate(sources, matrix, coverage, assessment, effects, problems, ledger_rows, state):
+def number(value):
+    try:
+        return float(word(value))
+    except ValueError:
+        return None
+
+
+def show(value):
+    return ("%.2f" % value).rstrip("0").rstrip(".")
+
+
+def score(rows):
+    """(errors, solutions): benefit, risk and overall of every solution that is not dropped, best first."""
+    errors, solutions, seen = [], [], set()
+    for row in rows:
+        sid, status = row["id"], word(row["status"])
+        label = "solution %s (%s)" % (sid, row["solution"])
+        if not re.match(r"^(%s|%s|ALT\d+)$" % (LANDED, HEAD), sid) or sid in seen:
+            errors.append("%s: ids are %s, %s, ALT1, ALT2, …, each once" % (label, LANDED, HEAD))
+            continue
+        seen.add(sid)
+        if status.startswith("dropped"):
+            if not sid.startswith("ALT"):
+                errors.append("%s: only an alternative can be dropped" % label)
+            elif not re.match(r"^dropped \(.+\)$", status):
+                errors.append("%s: status is `kept` or `dropped (<why>)`" % label)
+            continue
+        if status != "kept":
+            errors.append("%s: status is `kept` or `dropped (<why>)`, not `%s`" % (label, row["status"]))
+        if not is_set(row["evidence"]):
+            errors.append("%s: scores without evidence" % label)
+        parts, valid = {}, True
+        for name, top in PARTS:
+            value = number(row[name])
+            if value is None or not 0 <= value <= top or value * 2 % 1:
+                errors.append("%s: %s is 0–%d in steps of 0.5, not `%s`" % (label, name, top, row[name]))
+                valid = False
+            parts[name] = value
+        complexity = number(row["complexity"])
+        if complexity not in (1, 2, 3, 4, 5):
+            errors.append("%s: complexity is 1–5, not `%s`" % (label, row["complexity"]))
+            valid = False
+        if not valid:
+            continue
+        if sid.startswith("ALT") and parts["solved"] < MIN_SOLVED:
+            errors.append("%s: solved is below %d, so it does not solve the problem: drop it" % (label, MIN_SOLVED))
+        benefit = sum(parts[name] for name, _ in BENEFIT_PARTS)
+        risk = sum(parts[name] for name, _ in RISK_PARTS)
+        solutions.append({"id": sid, "solution": row["solution"], "benefit": benefit, "risk": risk,
+                          "complexity": int(complexity), "overall": (benefit + 10 - risk) / 2})
+    if LANDED not in seen:
+        errors.append("01-spec-alternatives.md has no %s row, the change completely landed" % LANDED)
+    solutions.sort(key=lambda s: (s["id"] != LANDED, s["id"] != HEAD, -s["overall"], s["risk"], s["complexity"]))
+    landed = next((s["overall"] for s in solutions if s["id"] == LANDED), None)
+    room = SHOWN
+    for s in solutions:
+        s["delta"] = None if landed is None or not s["id"].startswith("ALT") else s["overall"] - landed
+        s["redesign"] = s["delta"] is not None and s["delta"] >= REDESIGN_DELTA
+        s["shown"] = not s["id"].startswith("ALT") or (room > 0 and (s["redesign"] or s["overall"] >= STRONG))
+        room -= s["shown"] and s["id"].startswith("ALT")
+    return errors, solutions
+
+
+def load_scores(workdir):
+    """(errors, solutions) of 01-spec-alternatives.md."""
+    text = read(workdir, "01-spec-alternatives.md")
+    if text is None:
+        return ["missing 01-spec-alternatives.md: the change and its alternatives are scored before the gate"], []
+    rows = pick(tables(text), SOLUTIONS)
+    if not rows:
+        return ["01-spec-alternatives.md has no solution rows with the columns %s" % ", ".join(SOLUTIONS)], []
+    errors, solutions = score(rows)
+    if not re.search(r"^## Search[ \t]*\n+(?!#)\S", text, re.M):
+        errors.append("01-spec-alternatives.md has no `## Search` text: say where alternatives were looked for")
+    return errors, solutions
+
+
+def score_table(solutions):
+    out = ["| id | solution | overall | benefit | risk | complexity | against landed | in the brief |",
+           "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for s in solutions:
+        delta = "—" if s["delta"] is None else ("+" if s["delta"] > 0 else "") + show(s["delta"])
+        out.append("| %s | %s | **%s** | %s | %s | %d / 5 | %s | %s |" % (
+            s["id"], s["solution"], show(s["overall"]), show(s["benefit"]), show(s["risk"]), s["complexity"], delta,
+            "yes" if s["shown"] else "no"))
+    return out
+
+
+def design_answers(tail):
+    """(errors, {ALT id: the recorded answer}) from the `## Answers` section."""
+    errors, kept = [], {}
+    answers = tail.split("## Answers", 1)[1] if "## Answers" in tail else ""
+    for line in answers.splitlines():
+        text = line.strip().lstrip("-* ").replace("**", "")
+        if not text.startswith("Design decision:"):
+            continue
+        match = KEEP.match(text[len("Design decision:"):].strip())
+        if not match:
+            errors.append("answer `%s` is not `Design decision: keep over ALT<n> — <who>, <YYYY-MM-DD>: <reason>`" % text)
+            continue
+        for sid in match.group(1).split(", "):
+            kept[sid] = "%s, %s: %s" % match.group(2, 3, 4)
+    return errors, kept
+
+
+def evaluate(sources, matrix, coverage, assessment, effects, problems, ledger_rows, state, redesigns=(), overruled=()):
     """(errors, stops, proposals, notes, conclusions, verdicts, result)."""
-    errors, stops, proposals, notes, conclusions, verdicts = [], [], [], [], [], []
+    errors, stops, proposals, notes, conclusions, verdicts = [], [], list(overruled), [], [], []
     basis_of = {}
 
     # Side effects: what a change does to a rule, a component or a user that it does not name.
@@ -290,6 +420,8 @@ def evaluate(sources, matrix, coverage, assessment, effects, problems, ledger_ro
         result = "incomplete"
     elif stops:
         result = "stop"
+    elif redesigns:
+        result = "redesign"
     elif state and code_rows and not stated_rows:
         result = "limited"
     elif proposals:
@@ -331,8 +463,22 @@ def cmd_compute(workdir, args):
         pre.append("01-spec-problem.md has no problem row (a change needs a problem scope: an issue, the description, or `none stated`)")
     if not state and not args.specs:
         pre.append("`docs` mode needs --specs, the audited documents")
+    old = read(workdir, "01-spec-gate.md") or ""
+    tail = old.split(MARKER, 1)[1] if MARKER in old else "\n\n## Questions for the author\n\nNone yet.\n\n## Answers\n\nNone yet.\n"
+    solutions, redesigns, overruled = [], [], []
+    if state and any(word(row["problem"]) != "none stated" for row in problems):
+        score_errors, solutions = load_scores(workdir)
+        answer_errors, kept = design_answers(tail)
+        pre += score_errors + answer_errors
+        for s in solutions:
+            line = "%s (%s): overall %s, %s above the change completely landed" % (
+                s["id"], s["solution"], show(s["overall"]), show(s["delta"] or 0))
+            if s["redesign"] and s["id"] in kept:
+                overruled.append("%s; the design is kept — %s" % (line, kept[s["id"]]))
+            elif s["redesign"]:
+                redesigns.append(line)
     errors, stops, proposals, notes, conclusions, verdicts, result = evaluate(
-        sources or [], matrix or [], coverage or [], assessment, effects, problems, ledger_rows, state)
+        sources or [], matrix or [], coverage or [], assessment, effects, problems, ledger_rows, state, redesigns, overruled)
     errors = pre + errors
     if errors:
         print("incomplete")
@@ -347,11 +493,14 @@ def cmd_compute(workdir, args):
         specs = [(os.path.abspath(p), digest(p)) for p in args.specs]
     out = ["<!--", "step:    1h", "role:    parent", "status:  complete",
            "date:    %s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-           "inputs:  01-spec-sources.md, 01-spec-problem.md, 01-spec-matrix.md, 06-spec-changes.md", "-->", "",
-           "# Specification gate", "", "**Result:** %s" % result, ""]
-    for title, lines in (("Stops the review", stops), ("Proposals and gaps", proposals), ("Notes", notes)):
+           "inputs:  01-spec-sources.md, 01-spec-problem.md, 01-spec-matrix.md, 01-spec-alternatives.md, 06-spec-changes.md",
+           "-->", "", "# Specification gate", "", "**Result:** %s" % result, ""]
+    for title, lines in (("Stops the review", stops), ("Better design first", redesigns),
+                         ("Proposals and gaps", proposals), ("Notes", notes)):
         if lines:
             out += ["## " + title, ""] + ["- " + line for line in lines] + [""]
+    if solutions:
+        out += ["## Solution scores", ""] + score_table(solutions) + [""]
     if conclusions:
         out += ["## Change conclusions", "",
                 "| change | rule | problem | benefit | risk | side effects | conclusion | what follows |",
@@ -368,15 +517,109 @@ def cmd_compute(workdir, args):
         out += ["| %s | %s | %s | %s | %s | %s |" % tuple(v) for v in verdicts] + [""]
     out += ["## Audited specifications", "", "| Specification | sha1 |", "| --- | --- |"]
     out += ["| `%s` | %s |" % row for row in specs] + ["", MARKER]
-    old = read(workdir, "01-spec-gate.md") or ""
-    tail = old.split(MARKER, 1)[1] if MARKER in old else "\n\n## Questions for the author\n\nNone yet.\n\n## Answers\n\nNone yet.\n"
     with open(os.path.join(workdir, "01-spec-gate.md"), "w", encoding="utf-8") as handle:
         handle.write("\n".join(out) + tail)
-    print("result=%s stops=%d proposals=%d notes=%d conclusions=%d problems=%d" % (
-        result, len(stops), len(proposals), len(notes), len(conclusions), len(verdicts)))
-    for line in stops:
-        print("  stop: " + line)
-    return 1 if result == "stop" else 0
+    print("result=%s stops=%d redesigns=%d proposals=%d notes=%d conclusions=%d problems=%d" % (
+        result, len(stops), len(redesigns), len(proposals), len(notes), len(conclusions), len(verdicts)))
+    for kind, lines in (("stop", stops), ("redesign", redesigns)):
+        for line in lines:
+            print("  %s: %s" % (kind, line))
+    return 1 if result in ("stop", "redesign") else 0
+
+
+def cmd_scores(workdir, _args):
+    errors, solutions = load_scores(workdir)
+    if errors:
+        print("incomplete")
+        for line in errors:
+            print("  " + line)
+        return 2
+    print("\n".join(score_table(solutions)))
+    for s in solutions:
+        if s["redesign"]:
+            print("redesign: %s is %s above the change completely landed" % (s["id"], show(s["delta"])))
+    return 0
+
+
+BRIEF_KEYS = ("title", "about", "verdict", "verdictText", "gate", "estimate", "problem", "solutions", "design",
+              "alternatives", "noAlternatives", "conclusion", "evidence")
+VERDICTS = ("take", "hold", "not needed", "choose alternative")
+DATA_PREFIX = "window.BRIEF = "
+
+
+def cmd_brief(workdir, _args):
+    errors, solutions = load_scores(workdir)
+    raw = read(workdir, "spec-brief.json")
+    brief = None
+    if raw is None:
+        errors.append("missing spec-brief.json: the data of the brief page (spec-audit.md §11)")
+    else:
+        try:
+            brief = json.loads(raw)
+        except ValueError as failure:
+            errors.append("spec-brief.json is not valid JSON: %s" % failure)
+    if brief is not None and not errors:
+        errors += brief_errors(brief, solutions)
+    if errors:
+        print("incomplete")
+        for line in errors:
+            print("  " + line)
+        return 2
+    template = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "templates", "spec-brief.html")
+    with open(template, encoding="utf-8") as handle:
+        page = handle.read()
+    with open(os.path.join(workdir, "spec-brief.html"), "w", encoding="utf-8") as handle:
+        handle.write(page)
+    data = json.dumps(brief, ensure_ascii=False, indent=1).replace("</", "<\\/")
+    with open(os.path.join(workdir, "spec-brief-data.js"), "w", encoding="utf-8") as handle:
+        handle.write(DATA_PREFIX + data + ";\n")
+    print("brief page: %s" % os.path.join(workdir, "spec-brief.html"))
+    return 0
+
+
+def brief_errors(brief, solutions):
+    """What keeps spec-brief.json from matching the scores and the shape the page reads."""
+    errors = ["spec-brief.json has no `%s`" % key for key in BRIEF_KEYS if key not in brief]
+    if errors:
+        return errors
+    if not str(brief["verdict"]).startswith(VERDICTS):
+        errors.append("verdict is one of %s, not `%s`" % (", ".join(VERDICTS), brief["verdict"]))
+    scored = {s["id"]: s for s in solutions}
+    given = {}
+    if not isinstance(brief["solutions"], list) or not isinstance(brief["alternatives"], list):
+        return ["`solutions` and `alternatives` are lists"]
+    for row in brief["solutions"]:
+        sid = row.get("id")
+        given[sid] = row
+        if sid not in scored:
+            errors.append("solution %s is not a kept solution of 01-spec-alternatives.md" % sid)
+            continue
+        if not row.get("label"):
+            errors.append("solution %s has no `label`, the name the page shows" % sid)
+        for key in ("overall", "benefit", "risk", "complexity"):
+            if number(str(row.get(key, ""))) != scored[sid][key]:
+                errors.append("solution %s: %s is %s in the scores, `%s` in spec-brief.json" % (
+                    sid, key, show(scored[sid][key]), row.get(key)))
+    for sid, s in scored.items():
+        if s["shown"] and sid not in given:
+            errors.append("solution %s belongs in the brief and is missing from spec-brief.json" % sid)
+        if not s["shown"] and sid in given:
+            errors.append("solution %s is not shown in the brief" % sid)
+    shown = [s["id"] for s in solutions if s["shown"] and s["id"].startswith("ALT")]
+    listed = [a.get("id") for a in brief["alternatives"]]
+    if listed != shown:
+        errors.append("alternatives are %s, in this order; spec-brief.json lists %s" % (
+            ", ".join(shown) or "none", ", ".join(map(str, listed)) or "none"))
+    for alt in brief["alternatives"]:
+        if alt.get("id") in scored and bool(alt.get("preferable")) != scored[alt["id"]]["redesign"]:
+            errors.append("alternative %s: `preferable` is %s" % (alt["id"], str(scored[alt["id"]]["redesign"]).lower()))
+    if not shown and not brief["noAlternatives"]:
+        errors.append("no alternative is shown: `noAlternatives` says where they were looked for")
+    estimated = any(row.get("estimate") for row in brief["solutions"])
+    if bool(brief["estimate"]) != estimated:
+        errors.append("`estimate` is %s: a solution row %s marked estimate" % (
+            str(estimated).lower(), "is" if estimated else "is not"))
+    return errors
 
 
 def cmd_stale(workdir, _args):
@@ -403,9 +646,12 @@ def main(argv):
     parser.add_argument("workdir")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("compute").add_argument("--specs", nargs="+")
+    sub.add_parser("scores")
+    sub.add_parser("brief")
     sub.add_parser("stale")
     args = parser.parse_args(argv)
-    return {"compute": cmd_compute, "stale": cmd_stale}[args.command](args.workdir, args)
+    return {"compute": cmd_compute, "scores": cmd_scores, "brief": cmd_brief,
+            "stale": cmd_stale}[args.command](args.workdir, args)
 
 
 if __name__ == "__main__":

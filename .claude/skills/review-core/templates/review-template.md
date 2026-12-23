@@ -12,11 +12,11 @@ which also checks every anchor and removes the parts. Delete these comments and 
 
 # <Topic> review
 
-<Only when the specification was audited (PR, diff, or `--spec-audit`), before everything else. The audit itself is in its own file; after a `stop` no review is written (../spec-audit.md §10).
+<Only when the specification was audited (PR, diff, or `--spec-audit`), before everything else. The audit itself is in its own file; when the gate does not let the review start, none is written (../spec-audit.md §8).
 
 ## Specification audit
 
-**Gate:** <pass | pass-with-proposals | limited> — <the reasons on one line>. **Problem:** <PB1 — spec `addressed`, code `solved` (E2); PB2 — spec `unclear`, code `not solved` → issue M3>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Each `Risky` or `Undesirable` change, one line: `V3` R4 retry — **Risky**: mitigations in the report.> **Spec changes:** open <n>, approved <n>, rejected <n> — `<workdir>/06-spec-changes.md`; next: `spec-apply approve <workdir> <ids>`. **Side effects verified here:** <S1 on R9 — verified in Step 4a: <result>; or "none open">. Report: `<workdir>/spec-report.md`.
+**Gate:** <pass | pass-with-proposals | limited> — <the reasons on one line>. **Problem:** <PB1 — spec `addressed`, code `solved` (E2); PB2 — spec `unclear`, code `not solved` → issue M3>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Each `Risky` or `Undesirable` change, one line: `V3` R4 retry — **Risky**: mitigations in the report.> **Spec changes:** open <n>, approved <n>, rejected <n> — `<workdir>/06-spec-changes.md`; next: `spec-apply approve <workdir> <ids>`. **Side effects verified here:** <S1 on R9 — verified in Step 4a: <result>; or "none open">. Brief: `<workdir>/spec-brief.md`, page `<workdir>/spec-brief.html`. Report: `<workdir>/spec-report.md`.
 
 This review checks [<doc>](<relative-path>) (<scope>) against its implementation (<YYYY-MM-DD>) using `<design-code-review-v2 | security-audit-review>`. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <…>). Specification: <audited on YYYY-MM-DD, result … | assumed audited | audited on YYYY-MM-DD, changed since: … | limited: intent inferred from code>.
 

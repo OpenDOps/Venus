@@ -2,7 +2,7 @@
 
 Used by the [`spec-audit`](../spec-audit/SKILL.md) skill, and by every review skill before its own Step 1 when §1 says so. A code review compares code with rules. This module answers the question before that one: do the rules agree with each other, are they complete, and do we know what the author meant? When we do not, the code cannot be reviewed.
 
-A missing or stale specification is **not a failure**. It is written up as a proposed update. Only a contradiction that hides the intent stops the review.
+A missing or stale specification is **not a failure**. It is written up as a proposed update. Two things stop the review: a contradiction that hides the intent, and a clearly better design, because code that should be conceived differently is not worth reviewing yet (§8).
 
 ## 1. When it runs
 
@@ -54,10 +54,10 @@ All in the review's work directory ([rule-register.md](rule-register.md) §0), e
 | 1d Rules | extend the rule register with the touched rules, their source and their basis; each *expected after* of the problem scope becomes an `acceptance` rule | `01-rules.md` |
 | 1e Divergence | rule × source matrix, then coverage of the change, then the side effects and the assessment of every change (§6) | `01-spec-matrix.md` |
 | 1f Checks | logic, completeness, damage to the original (§7); then the **spec verdict** of each problem | `01-spec-findings.md`, `01-spec-problem.md` |
-| 1g Proposal | the updates the specification needs (§9): each one commit in `<workdir>/spec-wt/` and one row `SD` of the ledger, gated by A1–A5 | `spec-wt/`, `06-spec-changes.md` |
-| 1h Gate | `scripts/spec-gate.py <workdir> compute` (§8): the gate, the conclusions of the changes, the problem verdicts; then the questions for the author and the specification report (§10) | `01-spec-gate.md`, `spec-report.md` |
+| 1g Proposal | the updates the specification needs (§9): each one commit in `<workdir>/spec-wt/` and one row `SD` of the ledger, gated by A1–A5. Then the search for alternatives and the scores of every solution (§6a) | `spec-wt/`, `06-spec-changes.md`, `01-spec-alternatives.md` |
+| 1h Gate | `scripts/spec-gate.py <workdir> compute` (§8): the gate, the solution scores, the conclusions of the changes, the problem verdicts; then the questions for the author, the specification report (§10) and the brief (§11) | `01-spec-gate.md`, `spec-report.md`, `spec-brief.md`, `spec-brief.json`, `spec-brief.html`, `spec-brief-data.js` |
 
-`docs` mode has no change: 1a and 1c are skipped, the coverage, side-effects and assessment tables are left out (nothing changed to assess), and the gate names the documents: `compute --specs <file>…`.
+`docs` mode has no change: 1a and 1c are skipped, the coverage, side-effects and assessment tables, the alternatives and the brief are left out (nothing changed to assess), and the gate names the documents: `compute --specs <file>…`.
 
 These steps run on the parent. For a large document set the reading of 1b may be split over read-only agents named `spec read <source>`; the matrix, the checks and the gate stay on the parent.
 
@@ -152,6 +152,44 @@ One row per rule, not per file: `| id | file | section | change | before | after
 
 The script derives the conclusion from these cells (§8) and refuses a change without a row. A change read only from the code gets `(unconfirmed)` after its conclusion.
 
+## 6a. Alternatives and their scores
+
+The assessment of §6 looks at one rule at a time. This step asks about the design as a whole: is there a clearly better way to solve the same problem? Done in `pr` and `diff` mode when a source states the problem. With `none stated` there is nothing to score against, and the step is skipped.
+
+`01-spec-alternatives.md` has two sections. `## Search` says where alternatives were looked for, at least: the issue and its comments, the PR discussion, how upstream or a similar module solves it, a fix at another layer (caller, boundary, configuration), and a smaller change. `## Solutions` is one table; the script reads it, so the headers are fixed:
+
+```
+## Solutions
+| id | solution | solved | coverage | completeness | compatibility | regression | rollout | complexity | status | evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| LANDED | answer 429 when the queue is full | 5 | 2 | 1.5 | 1 | 1 | 0 | 2 | kept | solved: E1; coverage: `api.rs` only, the batch route is not limited; … |
+| HEAD | the same, the config default is missing | 2 | 2 | 0 | 1 | 1 | 0 | 2 | kept | … |
+| ALT1 | limit at the listener, before the body is read | 5 | 3 | 2 | 1 | 1 | 1 | 3 | kept | … |
+| ALT2 | a larger queue | — | — | — | — | — | — | — | dropped (delays the overload, does not end it) | — |
+```
+
+- **`LANDED`** is the change completely landed: everything the PR names as its own remaining steps is done. It is always there, and every comparison is with it. **`HEAD`** is what the current head really does; add it only when it differs.
+- **`ALT<n>`** solves the same problem another way. The change's own design with a detail finished is not an alternative, it is `LANDED`. Ids are never reused.
+- **Drop** an alternative that does not solve the problem (`solved` below 3) or that breaks an `important` stated rule on what must hold. A rule that only describes the change's own mechanism does not count: replacing it is what an alternative is. The reason stays in this file and goes nowhere else.
+- **All rows are scored in the same way**, by the partial scores below, in steps of 0.5. Never score a total directly, and never lower or raise a score to reach a result.
+- **Evidence** covers every partial score: a source, a function that was read, an experiment. A number that rests only on reading is marked `(estimate)`.
+
+| Benefit | Points | Anchors |
+| --- | --- | --- |
+| `solved` | 0–5 | 5: every *expected after* of the problem scope holds · 3: it holds for the main trigger · 1: the harm is only smaller · 0: no effect |
+| `coverage` | 0–3 | 3: every input and path that reaches the problem · 2: every one an untrusted actor can reach · 1: only the reported one · 0: not even that |
+| `completeness` | 0–2 | 2: nothing is left over · 1: a bounded leftover · 0: a follow-up change is needed |
+
+| Risk | Points | Anchors |
+| --- | --- | --- |
+| `compatibility` | 0–4 | 0: every input, stored value and interface accepted today still is · 1: only what nobody produces changes · 2: a known caller or operator must adapt · 3: valid input or data accepted today is refused · 4: existing data or agreement between nodes breaks |
+| `regression` | 0–3 | 0: isolated and tested · 1: shared code, tested · 2: shared code not tested, or new state or concurrency · 3: a path for authority, money, durability or consensus without a test that pins it |
+| `rollout` | 0–3 | 0: an ordinary deploy, reverted the same way · 1: one ordered step · 2: a coordinated upgrade or a migration that can be undone · 3: it cannot be undone |
+
+`complexity` is 1–5: 1 one function, 2 one module, 3 several modules, 4 several modules and a release or dependency step, 5 a new component or a rule that has to be kept true by hand. It is shown and never counted.
+
+`spec-gate.py` computes Benefit, Risk, **Overall = (Benefit + (10 − Risk)) / 2**, the difference from `LANDED`, and which alternatives the brief shows: at most 3, best first, each with an overall of 6 or more or at least 1 above `LANDED`. A change that does nothing and risks nothing scores 5, so a score near 5 is not half a solution; the brief says so when it shows one.
+
 ## 7. Checks on the specification
 
 On the original, the changed and the proposed text together. Each finding is `F1`, `F2`, … in `01-spec-findings.md`, with the rules, the quotes, a scenario that shows it, and the matrix row it became.
@@ -172,9 +210,12 @@ Computed by `spec-gate.py`, never asserted. Incomplete tables (exit 2) are finis
 | `pass` | nothing to report | the review runs |
 | `pass-with-proposals` | gaps, stale lines, inferred rules, unread sources, an open side effect, a contradiction on a rule that is neither touched nor important, or a problem the sources do not state (`none stated`) or the specification `partly` / `not addressed` / `unclear` solves | the review runs; the proposals are reported |
 | `limited` | no changed code is covered by a stated rule | the review runs, limited (below) |
+| `redesign` | an alternative scores at least 1.0 above the change completely landed (§6a), and no person decided to keep the design | the review does not start |
 | `stop` | an undeclared contradiction on a touched or an important rule; or an `undecidable` rule that is both | the review does not start |
 
-**Conclusions never stop.** `stop` means the intent is unknown; a clear but bad idea can still be reviewed. `01-spec-gate.md` carries a *Change conclusions* table, one line per assessed change, derived by the script from its assessment — the first matching row:
+`stop` wins over `redesign`, and `redesign` over the results above it. **This section is the only definition of what follows a result.** Every review skill starts its own analysis only when `compute` exits 0, and keeps no copy of these rules.
+
+**The conclusion on one change never stops the review**; only the design as a whole does, through `redesign`. `01-spec-gate.md` carries a *Change conclusions* table, one line per assessed change, derived by the script from its assessment — the first matching row:
 
 | Conclusion | When | What follows |
 | --- | --- | --- |
@@ -188,9 +229,18 @@ A `Risky` or `Undesirable` change is named in the specification report's header 
 
 **Limited review.** Intent is only inferred, so report only what is wrong whatever the author meant: crashes, races, lost or corrupted data, security holes, resource leaks, unbounded work. Do not report a conformance finding. Put a doubt about behaviour under *Questions for the author*. The review header says *limited: intent inferred from code*. In every other result the same limit holds **for the loci covered only by inferred rules**.
 
-**Stop.** Write the specification report (§10) and **no review**, and one question per stopping row in `01-spec-gate.md`: the two quotes, what each would mean for the code, and the answer that settles it. No role pass and no hunter is started. No partial code review is offered as a substitute.
+**Stop and redesign.** Write the specification report (§10), the brief (§11) and **no review**. No role pass and no hunter is started. No partial code review is offered as a substitute. Then ask, in `01-spec-gate.md` and to the user:
 
-**After the answers.** Record each under `## Answers` with who, when and where. Then change the matrix row: a confirmed change becomes `amends` with the answer as its `declared` cell; a corrected document is collected again. Run the gate again. `collect-change.py <workdir> status` tells whether the PR moved in the meantime; when it did, collect again and re-read only the rows whose sources or files changed.
+- `stop`: one question per stopping row: the two quotes, what each would mean for the code, and the answer that settles it.
+- `redesign`: one question: switch to the better design, or keep this one? With both tables of scores and the partial scores that make the difference.
+
+**After a `redesign` answer.** *Switch:* the change is reworked first; then collect it again and run the audit on the new head. *Keep:* write one line under `## Answers`, run the gate again, and `resume` continues to the review; the kept design is reported as a proposal:
+
+`Design decision: keep over ALT1 — <who>, <YYYY-MM-DD>: <reason>`
+
+Only a person decides this. No flag covers it, `--auto-approve-specs` included, and the line is never written without their answer. It covers the alternatives it names; another one that scores 1.0 above asks again.
+
+**After a `stop` answer.** Record each under `## Answers` with who, when and where. Then change the matrix row: a confirmed change becomes `amends` with the answer as its `declared` cell; a corrected document is collected again. Run the gate again. `collect-change.py <workdir> status` tells whether the PR moved in the meantime; when it did, collect again and re-read only the rows whose sources or files changed.
 
 **Worked examples**
 
@@ -198,6 +248,7 @@ A `Risky` or `Undesirable` change is named in the specification report's header 
 - *`pass-with-proposals`.* The same PR leaves `README.md` saying 503: a `stale` row. It also logs the queue length, which no document mentions: `uncovered`, with an inferred rule assessed `none` / `low` — **Neutral / unproven (unconfirmed)**, taken as `SD`, `unconfirmed`. Both go into the patch.
 - *`limited`.* A branch with commits "wip" and "fix" changes a scheduler. No document or comment describes the behaviour. Every rule is inferred. The review reports a lost wake-up. It does not say that the new order is wrong; it asks.
 - *`stop`.* `design.md` says "a write is acknowledged after two copies". The PR changes the code and that sentence to one copy, and the description says "small cleanup". The change is important, touched and undeclared; assessed `claimed` / `high` — **Undesirable** — and the report names it.
+- *`redesign`.* A PR adds a retry loop to nine callers of a client. The same retry inside the client covers all callers, the two the PR missed included, and touches one function: 8.5 against 7.0. The nine loops are not reviewed; the user is asked whether to move the retry first.
 
 ## 9. The proposed specification
 
@@ -215,7 +266,7 @@ A `Risky` or `Undesirable` change is named in the specification report's header 
 
 ## 10. The specification report, and what the review says
 
-The audit is written to its **own file**, from the artifacts, as [templates/spec-report.md](templates/spec-report.md) says: `<workdir>/spec-report.md` in `pr` and `diff` mode, `<document-stem>-spec-audit.md` beside the document in `docs` mode. It has a different reader from a code review — the person who owns the documents — and one audit can serve several reviews. In order:
+The audit is written to its **own file**, from the artifacts, as [templates/spec-report.md](templates/spec-report.md) says: `<workdir>/spec-report.md`, a review artifact in every mode. It is the evidence: complete, by id, for the person who owns the documents and for the next steps. The file a person reads first is the brief (§11). One audit can serve several reviews. In order:
 
 1. **Header**: the change, the pinned commits, the author's membership, whether it is `private`, the gate result, the problem verdicts in one line, the changes by conclusion, the risky and undesirable ones named, and the spec changes by approval status.
 2. **Problem scope**: the table from `01-spec-problem.md` with both verdicts and the evidence; a problem that is `none stated`, `partly`, `not addressed` or `unclear` is named.
@@ -224,9 +275,47 @@ The audit is written to its **own file**, from the artifacts, as [templates/spec
 5. **Change conclusions**: the table from `01-spec-gate.md`, then the side effects, the open ones first with what closes them.
 6. **Proposed specification updates**: the ledger `06-spec-changes.md` as the **approval table** — `SD`, what it changes, relation, basis, auto-approvable, status — with the worktree branch, and `01-spec-approved.patch` once `build` ran. An `Undesirable` change has its alternative here. The next command is written at the end: `spec-apply approve <workdir> <ids>` while rows are `Open`, `spec-apply build <workdir>` once they are decided, `spec-apply apply <workdir> --to checkout` once built.
 7. **Specification decisions**: `SD1…`, each with its A1–A5 verdict, its status, and under it the one-sentence choice and the rows it rests on (§9; [decision-gate.md](decision-gate.md) §9).
-8. **Specification gate**: the result, the reasons, the questions for the author, the unread sources.
+8. **Specification gate**: the result, the reasons, the solution scores, the questions for the author, the unread sources.
 9. **Used by**: the reviews written against this audit, with their paths.
 
-After `stop` the run ends with the report: **no review is written.** `resume <workdir>` continues after the author answered; approving the Open contradiction is one form of the answer.
+After `stop` or `redesign` the run ends with the report and the brief: **no review is written.** `resume <workdir>` continues after the author answered; approving the Open contradiction is one form of the answer.
 
-**In the review**, right after the title, one short section as `review-part0.md` ([report.md](report.md) §1a): the gate and its reasons on one line; the problem verdicts (`PB1 addressed / solved`, …); the changes by conclusion; every `Risky` or `Undesirable` change named with its conclusion; the spec changes by approval status and the path of `06-spec-changes.md`; each `check in code` side effect with the result of its verification; and the path of the report. Nothing else of the audit is copied into the review — a reader follows the link. A PR's or a diff's review is written to `<workdir>/review.md` unless `--out` says otherwise, so the reviewed branch gains no file.
+**In the review**, right after the title, one short section as `review-part0.md` ([report.md](report.md) §1a): the gate and its reasons on one line; the problem verdicts (`PB1 addressed / solved`, …); the changes by conclusion; every `Risky` or `Undesirable` change named with its conclusion; the spec changes by approval status, the path of `06-spec-changes.md` and the next `spec-apply` command; each `check in code` side effect with the result of its verification; and the paths of the brief and the report. Nothing else of the audit is copied into the review — a reader follows the link. A PR's or a diff's review is written to `<workdir>/review.md` unless `--out` says otherwise, so the reviewed branch gains no file.
+
+## 11. The brief
+
+`<workdir>/spec-brief.md`, from [templates/spec-brief.md](templates/spec-brief.md), in `pr` and `diff` mode. It is the file a person reads to decide: is the problem real, does the change solve it, is there a better way, take it or hold it. The template fixes the order and the format; nothing in it is new, every statement comes from an artifact:
+
+| Part of the brief | Comes from |
+| --- | --- |
+| The bug; how the bad state is reached; is it important | `01-spec-problem.md` and the sources it cites; the code path as it was read |
+| The PR design and its table | the change; the `LANDED` and `HEAD` rows of `spec-gate.py <workdir> scores` |
+| The alternatives and their tables | the `ALT` rows marked `yes` by the same command, with the evidence of `01-spec-alternatives.md` |
+| What was confirmed, what is left over | before the review, the sources only; after it, `04-verification.md` and `04-experiments.md` |
+| The conclusion | the problem verdicts, the scores, and the gate |
+
+When no source states the problem, the brief says so, leaves out the tables, and its verdict is `hold` until the author answers.
+
+**Written twice.** At 1h from the audit, with `(estimate)` where nothing was measured. Then at the end of the review ([report.md](report.md) §1): correct the partial scores and the evidence in `01-spec-alternatives.md` with what the review measured, run `spec-gate.py <workdir> scores`, and write the brief again. `compute` is not run for this. When an alternative reaches 1.0 above `LANDED` only now, the brief and the close report say so and recommend it; the finished review stays.
+
+**The page.** The same brief is also a page that opens in a browser: `<workdir>/spec-brief.html`. The page is [templates/spec-brief.html](templates/spec-brief.html), copied unchanged; a run never edits it. What a run writes is `<workdir>/spec-brief.json`, the brief as data, with the same content as `spec-brief.md` and nothing new. Then `spec-gate.py <workdir> brief` checks the data against the scores and writes the page and `spec-brief-data.js`. A page opened from disk cannot read a `.json` file, so the page reads that script. Text in the data may use `` `code` ``, `**bold**` and `[links](https://…)`; everything else is shown as written. The fields:
+
+```
+{ "title":    "<Change>: brief",
+  "about":    "<the opening paragraph of the brief>",
+  "verdict":  "take | hold | not needed | choose alternative <n>",
+  "verdictText": "<the sentences after the verdict>",
+  "gate":     "<the gate result>",
+  "estimate": true,
+  "problem":  { "bug": ["<paragraph>", …], "steps": ["<step>", …], "measurements": "<text>", "important": "<text>" },
+  "solutions": [ { "id": "LANDED", "label": "PR completely landed", "overall": 0, "benefit": 0, "risk": 0, "complexity": 0, "estimate": false },
+                 { "id": "HEAD", "label": "Current PR", … },
+                 { "id": "ALT1", "label": "This alternative", … } ],
+  "design":   { "missing": "<what the head lacks, or empty>", "paragraphs": ["<text>", …] },
+  "alternatives": [ { "id": "ALT1", "title": "<title>", "preferable": false, "paragraphs": ["<text>", …] } ],
+  "noAlternatives": "<where alternatives were looked for, when none is shown; else empty>",
+  "conclusion": { "problem": "<text>", "design": "<text>", "take": "<text>", "steps": ["<step>", …] },
+  "evidence": ["spec-brief.md", "spec-report.md", "review.md"] }
+```
+
+`solutions` holds exactly the rows the `scores` command marks `yes`, with its numbers. `alternatives` lists the shown alternatives in its order. `HEAD` is left out when the head is the landed change. `estimate` is true when any solution row is marked `estimate`. The page is written again whenever the brief is.

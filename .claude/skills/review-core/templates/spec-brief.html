@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Brief</title>
+<style>
+  :root { --ink: #1d1d1f; --muted: #5f6368; --line: #e3e3e6; --bg: #fafafa; --card: #fff;
+          --good: #1e7d3c; --warn: #9a6700; --bad: #b42318; --info: #175cd3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #e8e8ea; --muted: #a0a4ab; --line: #33363b; --bg: #161719; --card: #1e2023;
+            --good: #5cc77f; --warn: #e3b341; --bad: #f2776b; --info: #6ea8fe; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 8px; }
+  h2 { font-size: 20px; margin: 36px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 16px; margin: 22px 0 8px; }
+  p { margin: 8px 0; }
+  a { color: var(--info); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+  .muted { color: var(--muted); }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  .pill { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 13px; background: var(--card); }
+  .pill.good { color: var(--good); border-color: var(--good); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.bad { color: var(--bad); border-color: var(--bad); }
+  .callout { border-left: 4px solid var(--warn); background: var(--card); padding: 10px 14px; margin: 14px 0; border-radius: 4px; }
+  .callout.bad { border-color: var(--bad); }
+  .callout.good { border-color: var(--good); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 14px 0; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 22px; }
+  .stat span { color: var(--muted); font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0 12px; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  tr.landed td { font-weight: 600; }
+  ol { padding-left: 22px; }
+  .error { color: var(--bad); }
+  footer { margin-top: 40px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main id="page"><p class="muted">Loading the brief…</p></main>
+<script src="spec-brief-data.js"></script>
+<script>
+(function () {
+  "use strict";
+  var page = document.getElementById("page");
+
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (key) {
+      if (key === "class") node.className = attrs[key]; else node.setAttribute(key, attrs[key]);
+    });
+    (children || []).forEach(function (child) { node.appendChild(typeof child === "string" ? inline(child) : child); });
+    return node;
+  }
+
+  // Text is shown as text. Only `code`, **bold** and [links](https://…) are rendered.
+  function inline(text) {
+    var span = document.createElement("span");
+    var pattern = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
+    var last = 0, match;
+    while ((match = pattern.exec(text)) !== null) {
+      span.appendChild(document.createTextNode(text.slice(last, match.index)));
+      if (match[1] !== undefined) span.appendChild(el("code", {}, [match[1]]));
+      else if (match[2] !== undefined) span.appendChild(el("strong", {}, [match[2]]));
+      else span.appendChild(el("a", { href: match[4], rel: "noopener noreferrer" }, [match[3]]));
+      last = pattern.lastIndex;
+    }
+    span.appendChild(document.createTextNode(text.slice(last)));
+    return span;
+  }
+
+  function paragraphs(list) { return (list || []).map(function (text) { return el("p", {}, [text]); }); }
+  function num(value) { return String(Math.round(value * 100) / 100); }
+
+  function scoreTable(rows) {
+    var head = el("tr", {}, ["Solution", "Overall", "Benefit", "Risk", "Complexity"].map(function (name) {
+      return el("th", {}, [name]);
+    }));
+    var body = rows.map(function (row) {
+      var label = row.label + (row.estimate ? " (estimate)" : "");
+      return el("tr", { "class": row.id === "LANDED" ? "landed" : "" }, [
+        el("td", {}, [label]), el("td", {}, [num(row.overall)]), el("td", {}, [num(row.benefit)]),
+        el("td", {}, [num(row.risk)]), el("td", {}, [row.complexity + " / 5"])
+      ]);
+    });
+    return el("table", {}, [el("thead", {}, [head]), el("tbody", {}, body)]);
+  }
+
+  function fail(message) {
+    page.textContent = "";
+    page.appendChild(el("p", { "class": "error" }, [message]));
+  }
+
+  var brief = window.BRIEF;
+  if (!brief) { fail("spec-brief-data.js is missing or did not load. It must sit next to this file."); return; }
+  document.title = brief.title || "Brief";
+  page.textContent = "";
+
+  var solutions = {};
+  (brief.solutions || []).forEach(function (s) { solutions[s.id] = s; });
+  var landed = solutions.LANDED, head = solutions.HEAD;
+  var best = (brief.alternatives || []).map(function (a) { return solutions[a.id]; }).filter(Boolean)[0];
+
+  page.appendChild(el("h1", {}, [brief.title || "Brief"]));
+  if (brief.about) page.appendChild(el("p", { "class": "muted" }, [brief.about]));
+  var tone = { take: "good", hold: "warn", "not needed": "bad" }[brief.verdict] || "warn";
+  page.appendChild(el("div", { "class": "pills" }, [
+    el("span", { "class": "pill " + tone }, ["Verdict: " + brief.verdict]),
+    brief.gate ? el("span", { "class": "pill" }, ["Gate: " + brief.gate]) : el("span"),
+    brief.estimate ? el("span", { "class": "pill warn" }, ["Some scores are estimates"]) : el("span")
+  ]));
+  if (brief.verdictText) page.appendChild(el("div", { "class": "callout" + (tone === "good" ? " good" : "") }, [brief.verdictText]));
+
+  var stats = [];
+  if (landed) stats.push([num(landed.overall), "Overall, change completely landed"]);
+  if (head) stats.push([num(head.overall), "Overall, current head"]);
+  if (best) stats.push([num(best.overall), "Overall, best alternative"]);
+  if (landed && best) stats.push([(best.overall - landed.overall > 0 ? "+" : "") + num(best.overall - landed.overall), "Best alternative against landed"]);
+  if (stats.length) page.appendChild(el("div", { "class": "stats" }, stats.map(function (s) {
+    return el("div", { "class": "stat" }, [el("b", {}, [s[0]]), el("span", {}, [s[1]])]);
+  })));
+
+  var problem = brief.problem || {};
+  page.appendChild(el("h2", {}, ["1. What problem is being solved"]));
+  page.appendChild(el("h3", {}, ["The bug"]));
+  paragraphs(problem.bug).forEach(function (p) { page.appendChild(p); });
+  if ((problem.steps || []).length) {
+    page.appendChild(el("h3", {}, ["How the bad state is reached"]));
+    page.appendChild(el("ol", {}, problem.steps.map(function (step) { return el("li", {}, [step]); })));
+  }
+  if (problem.measurements) page.appendChild(el("p", {}, [problem.measurements]));
+  page.appendChild(el("h3", {}, ["Is it important?"]));
+  if (problem.important) page.appendChild(el("p", {}, [problem.important]));
+
+  page.appendChild(el("h2", {}, ["2. How the implementation solves it"]));
+  page.appendChild(el("p", { "class": "muted" }, [
+    "Benefit and Risk are 0–10, Complexity is 1–5 and is not part of Overall. Higher benefit and overall are better; higher risk and complexity are worse. Overall = (Benefit + (10 − Risk)) / 2."]));
+  var design = brief.design || {};
+  if (landed) {
+    page.appendChild(el("h3", {}, ["The PR design"]));
+    page.appendChild(scoreTable(head ? [landed, head] : [landed]));
+    if (head && Math.abs(head.overall - 5) <= 0.5) page.appendChild(el("p", { "class": "muted" }, [
+      "A change that does nothing and risks nothing scores 5 on this scale."]));
+    if (design.missing) page.appendChild(el("p", {}, [design.missing]));
+    paragraphs(design.paragraphs).forEach(function (p) { page.appendChild(p); });
+  }
+
+  page.appendChild(el("h3", {}, ["Alternatives, most preferable first"]));
+  if ((brief.alternatives || []).length && landed) {
+    brief.alternatives.forEach(function (alt, index) {
+      var row = solutions[alt.id];
+      if (!row) return;
+      page.appendChild(el("h3", {}, [(index + 1) + ". " + alt.title]));
+      page.appendChild(scoreTable([row, landed]));
+      if (alt.preferable) page.appendChild(el("p", {}, ["**Preferable to the PR.**"]));
+      paragraphs(alt.paragraphs).forEach(function (p) { page.appendChild(p); });
+    });
+  } else {
+    page.appendChild(el("p", {}, [brief.noAlternatives || "No alternative came close."]));
+  }
+
+  var conclusion = brief.conclusion || {};
+  page.appendChild(el("h2", {}, ["3. Conclusion"]));
+  [conclusion.problem, conclusion.design, conclusion.take].forEach(function (text) {
+    if (text) page.appendChild(el("p", {}, [text]));
+  });
+  if ((conclusion.steps || []).length) {
+    page.appendChild(el("ol", {}, conclusion.steps.map(function (step) { return el("li", {}, [step]); })));
+  }
+
+  page.appendChild(el("footer", {}, ["Evidence: " + (brief.evidence || []).join(", ") + ". Written text: spec-brief.md."]));
+})();
+</script>
+</body>
+</html>
