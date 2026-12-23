@@ -36,20 +36,25 @@ from pathlib import Path
 PART_RE = re.compile(r"^review-part(\d+)([a-z]?)\.md$")
 ATX_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+HTML_ID_RE = re.compile(r"<a\s+(?:id|name)=[\"']([^\"']+)[\"']", re.I)
 
 
 def strip_markup(text: str) -> str:
     """Reduce a heading to the plain text GitHub renders before slugging."""
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)  # [text](url) -> text
     text = re.sub(r"<[^>]+>", "", text)  # html tags
-    text = re.sub(r"[*_`~]", "", text)  # emphasis / code fences
+    # Underscores are emphasis only around a word (`_word_`), never inside one and never in a
+    # code span: `rebuild_waiting` keeps its underscore in GitHub's slug.
+    parts = re.split(r"(`[^`]*`)", text)
+    parts = [p if p.startswith("`") else re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", p) for p in parts]
+    text = re.sub(r"[*`~]", "", "".join(parts))  # emphasis / code fences
     return text.strip()
 
 
 def slugify(heading: str) -> str:
     h = strip_markup(heading).lower()
     h = re.sub(r"[^\w\s-]", "", h)
-    return re.sub(r"\s+", "-", h)
+    return re.sub(r"\s", "-", h)  # one hyphen per space: "a = b" slugs to "a--b"
 
 
 def headings_of(path: Path) -> set[str]:
@@ -62,6 +67,7 @@ def headings_of(path: Path) -> set[str]:
             continue
         if in_fence:
             continue
+        slugs.update(HTML_ID_RE.findall(line))  # explicit anchors: <a id="rf1">
         m = ATX_RE.match(line)
         if not m:
             continue

@@ -129,7 +129,7 @@ Under each option in the review, one line of **what it touches**: the rules it r
 
 The matrices themselves live in the artifact (and in the review only when there are few decisions); the review never states a verdict without the rule ids it rests on.
 
-In `resolve` mode, `auto-takeable` decisions are taken with their recommended option by default; `needs-human` decisions are asked for. A person can still override any auto-take with `--decision Dn=k`.
+After the gate, every `auto-takeable` decision is autotaken (§8). Remaining `auto-takeable` decisions in `resolve` are taken with their recommended option by default; `needs-human` decisions are asked for. A person can still override any auto-take with `--decision Dn=k`. Spec sync runs for every decision that take records.
 
 ## 7. Worked example (generic)
 
@@ -139,3 +139,15 @@ Design (level 1): "A request whose outcome is unknown after a transport error ke
 - **D2: how `on_discard` names the discarded work.** o1 pass the record ids read from the journal (`adds` to R2: one optional parameter); o2 encode ids into the opaque tag (`strengthens` nothing, `conflicts` with nothing, bloats the tag — documented cost). Verdict: **auto-takeable** (o1; evidence R2, E3).
 - **D3: compact the cold table before the archive exists.** o1 compact by its own floor now (`amends` R5 at level 2, which already contradicts the level-1 rule that the cold table is rebuildable from the journal — cite it); o2 keep both until the archive (`—`). Verdict: **auto-takeable with amendment** (o1; amendment: the subplan line R5).
 - **D4: copy state into a new worker by snapshot or by replaying the journal.** o1 snapshot above a threshold (`amends` R4 at level 1, which says "copying state" but the restore table says "replay while the first record is retained"). Verdict: **needs-human (C1)** — the design says two things; a person chooses which line changes.
+
+## 8. Autotake
+
+A verdict of `auto-takeable` is not the take. **Autotake** is the act that follows, on every path that takes decisions: `review`, `audit`, `resolve`, `recheck` when a re-gated decision becomes auto-takeable, and a rereview beside `implement-fixes`.
+
+1. Take every decision whose verdict is `auto-takeable`, with its recommended option. Write `Taken (auto)`, the option, the date, and the verdict into the review's Decisions block (and into `05-decisions.md`).
+2. Leave every `needs-human` decision `Open`. A person takes those.
+3. Run [spec-sync.md](spec-sync.md) for every decision just taken. Autotake is incomplete until that module has written `06-spec-sync.md` and marked the review's Doc updates lines as landed. `--autofix-specs` is not required: taking an auto-takeable decision always lands it in the documents.
+
+**In a PR or diff review** ([spec-audit.md](spec-audit.md) §1, modes `pr` and `diff`) the same decisions are taken, and spec sync writes them into the proposed patch instead of the documents ([spec-sync.md](spec-sync.md) §2). An option that touches a rule whose basis is `inferred` fails C7: nobody has confirmed that rule.
+
+A rereview of refindings, or of issues a review held for a follow-up review, runs this same gate and this same autotake. Every auto-takeable decision is taken and spec-synced. Every issue that needs no remaining `needs-human` decision is written into the review file that `implement-fixes` is running, with a Fix the run can brief, and placed on a related wave. Needs-human decisions, and the issues that follow them, stay in the rereview file. The fix run does not stop.

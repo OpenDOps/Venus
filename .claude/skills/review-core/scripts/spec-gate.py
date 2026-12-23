@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""spec-gate.py: compute the gate of a specification audit from its tables.
+
+    spec-gate.py <workdir> compute [--specs <file>...]
+        read 01-spec-sources.md and 01-spec-matrix.md, check that they are complete, and write the
+        result into 01-spec-gate.md. --specs names the audited documents in `docs` mode, so that a
+        later review can tell whether they changed. Anything below the marker line of an existing
+        01-spec-gate.md (the questions and the answers) is kept.
+    spec-gate.py <workdir> stale
+        was the specification audited, and has it changed since?
+
+The result is computed, never asserted:
+
+    stop                  a significant contradiction, or an important touched rule nobody can decide
+    limited               no changed code is covered by a stated rule: intent is only inferred
+    pass-with-proposals   gaps, stale lines, insignificant contradictions, unread sources
+    pass                  nothing to report
+
+Exit codes of `compute`: 0 the review may start (pass, pass-with-proposals, limited), 1 stop,
+2 the tables are incomplete. Exit codes of `stale`: 0 audited and unchanged, 1 changed since, 2 not
+audited. The table format is in ../spec-audit.md. Needs python3 (3.7+) and nothing else.
+"""
+
+import argparse
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+
+RELATIONS = {"same", "refines", "adds", "amends", "contradicts", "stale", "undecidable"}
+BASES = {"stated", "inferred"}
+STATUSES = {"covered", "contradicted", "uncovered", "unimplemented", "n/a"}
+KINDS = {"code", "claim", "spec"}
+SOURCE_STATES = {"read", "unread", "not a spec"}
+MATRIX = ("id", "rule", "relation", "basis", "touched", "important", "declared")
+COVERAGE = ("id", "item", "kind", "files", "rule", "status")
+MUST_COVER = ("code", "interface", "config")
+MARKER = "<!-- computed above by spec-gate.py; write below this line -->"
+EMPTY = ("", "—", "-", "–", "no", "none")
+
+
+def tables(text):
+    """Every markdown table as a list of {lower-case header: cell}."""
+    found, header, rows, fenced = [], None, [], False
+    for line in text.splitlines() + [""]:
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        s = line.strip()
+        if fenced or not (s.startswith("|") and s.endswith("|") and len(s) > 1):
+            if header:
+                found.append((header, rows))
+            header, rows = None, []
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", s)[1:-1]]
+        if header is None:
+            header = [c.lower() for c in cells]
+        elif not all(re.match(r"^:?-+:?$", c) for c in cells):
+            rows.append(dict(zip(header, cells + [""] * (len(header) - len(cells)))))
+    return found
+
+
+def pick(found, columns):
+    """The rows of every table that has all of these columns, or None when there is no such table."""
+    hits = [rows for header, rows in found if set(columns) <= set(header)]
+    return [row for rows in hits for row in rows] if hits else None
+
+
+def word(value):
+    return value.strip().strip("*`").lower()
+
+
+def is_set(value):
+    return word(value) not in EMPTY
+
+
+def read(workdir, name):
+    path = os.path.join(workdir, name)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def change_state(workdir):
+    raw = read(workdir, os.path.join("change", "state.json"))
+    return json.loads(raw) if raw else None
+
+
+def evaluate(sources, matrix, coverage, state):
+    """(errors, stops, proposals, notes, result)."""
+    errors, stops, proposals, notes = [], [], [], []
+    basis_of = {}
+    for row in matrix:
+        rid, relation, basis = row["id"], word(row["relation"]), word(row["basis"])
+        touched, important, declared = (is_set(row[k]) for k in ("touched", "important", "declared"))
+        label = "%s (%s)" % (rid, row["rule"])
+        if relation not in RELATIONS:
+            errors.append("%s: relation `%s` is not one of %s" % (label, relation, ", ".join(sorted(RELATIONS))))
+            continue
+        if basis not in BASES:
+            errors.append("%s: basis is `stated` or `inferred`, not `%s`" % (label, basis))
+            continue
+        for rule in re.findall(r"R\d+", row["rule"]):
+            if basis_of.get(rule) != "stated":
+                basis_of[rule] = basis
+        if basis == "inferred" and relation != "adds":
+            errors.append("%s: an inferred rule can only be `adds`; code that breaks a source is a coverage row `contradicted`" % label)
+        elif relation == "amends" and not declared:
+            errors.append("%s: `amends` needs the place that declares it; an undeclared change is `contradicts`" % label)
+        elif relation == "contradicts" and declared:
+            errors.append("%s: a declared change is `amends`, not `contradicts`" % label)
+        elif relation == "contradicts" and (touched or important):
+            stops.append("%s: undeclared contradiction on %s" % (
+                label, "a rule the change implements" if touched else "an important original rule"))
+        elif relation == "undecidable" and touched and important:
+            stops.append("%s: an important rule the change implements cannot be decided from its text" % label)
+        elif relation in ("contradicts", "undecidable", "stale"):
+            proposals.append("%s: %s" % (label, relation))
+        elif basis == "inferred":
+            proposals.append("%s: inferred from code only, `unconfirmed`" % label)
+        elif relation == "amends":
+            notes.append("%s: declared amendment (%s)" % (label, row["declared"]))
+
+    patterns, code_rows, stated_rows = [], 0, 0
+    for row in coverage:
+        cid, kind, status = row["id"], word(row["kind"]), word(row["status"])
+        label = "%s (%s)" % (cid, row["item"])
+        if kind not in KINDS or status not in STATUSES:
+            errors.append("%s: kind `%s` / status `%s` is not known" % (label, kind, status))
+            continue
+        rules = re.findall(r"R\d+", row["rule"])
+        for rule in rules:
+            if rule not in basis_of:
+                errors.append("%s: cites %s, which has no matrix row" % (label, rule))
+        if status in ("covered", "contradicted") and not rules:
+            errors.append("%s: `%s` names no rule" % (label, status))
+        if kind == "code":
+            patterns += re.findall(r"`([^`]+)`", row["files"]) or [p.strip() for p in row["files"].split(",")]
+            if status != "n/a":
+                code_rows += 1
+                stated_rows += any(basis_of.get(r) == "stated" for r in rules)
+        if status in ("uncovered", "unimplemented"):
+            proposals.append("%s: %s" % (label, "no rule describes it" if status == "uncovered" else "no code implements it"))
+        elif status == "contradicted":
+            notes.append("%s: the code breaks %s; a candidate finding for the review" % (label, ", ".join(rules)))
+
+    for row in sources:
+        status = word(row["state"])
+        if status not in SOURCE_STATES:
+            errors.append("source %s: state is `read`, `unread` or `not a spec`, not `%s`" % (row["id"], status))
+        elif status == "unread":
+            proposals.append("source %s (%s): could not be read, so nothing was compared with it" % (row["id"], row["source"]))
+
+    if state:
+        for item in state["files"]:
+            if item["class"] in MUST_COVER and not any(
+                    item["path"] == p or fnmatch.fnmatch(item["path"], p) for p in patterns):
+                errors.append("changed file `%s` has no coverage row" % item["path"])
+
+    if errors:
+        result = "incomplete"
+    elif stops:
+        result = "stop"
+    elif state and code_rows and not stated_rows:
+        result = "limited"
+    elif proposals:
+        result = "pass-with-proposals"
+    else:
+        result = "pass"
+    return errors, stops, proposals, notes, result
+
+
+def digest(path):
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha1(handle.read()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def cmd_compute(workdir, args):
+    state = change_state(workdir)
+    texts = {name: read(workdir, name) for name in ("01-spec-sources.md", "01-spec-matrix.md")}
+    missing = [name for name, text in texts.items() if text is None]
+    if missing:
+        print("incomplete: missing %s" % ", ".join(missing))
+        return 2
+    sources = pick(tables(texts["01-spec-sources.md"]), ("id", "source", "state"))
+    found = tables(texts["01-spec-matrix.md"])
+    matrix, coverage = pick(found, MATRIX), pick(found, COVERAGE)
+    errors = []
+    if not sources:
+        errors.append("01-spec-sources.md has no source rows")
+    if matrix is None or (not matrix and not state):
+        errors.append("01-spec-matrix.md has no divergence rows")
+    if state and not coverage:
+        errors.append("01-spec-matrix.md has no coverage rows")
+    if not state and not args.specs:
+        errors.append("`docs` mode needs --specs, the audited documents")
+    more, stops, proposals, notes, result = evaluate(sources or [], matrix or [], coverage or [], state)
+    errors += more
+    if errors:
+        print("incomplete")
+        for line in errors:
+            print("  " + line)
+        return 2
+
+    if state:
+        root = os.path.join("change", "specs", "head")
+        specs = [(p, digest(os.path.join(workdir, root, p))) for p in state["specs"]]
+    else:
+        specs = [(os.path.abspath(p), digest(p)) for p in args.specs]
+    out = ["<!--", "step:    1h", "role:    parent", "status:  complete",
+           "date:    %s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+           "inputs:  01-spec-sources.md, 01-spec-matrix.md", "-->", "", "# Specification gate", "",
+           "**Result:** %s" % result, ""]
+    for title, lines in (("Stops the review", stops), ("Proposals and gaps", proposals), ("Notes", notes)):
+        if lines:
+            out += ["## " + title, ""] + ["- " + line for line in lines] + [""]
+    out += ["## Audited specifications", "", "| Specification | sha1 |", "| --- | --- |"]
+    out += ["| `%s` | %s |" % row for row in specs] + ["", MARKER]
+    old = read(workdir, "01-spec-gate.md") or ""
+    tail = old.split(MARKER, 1)[1] if MARKER in old else "\n\n## Questions for the author\n\nNone yet.\n\n## Answers\n\nNone yet.\n"
+    with open(os.path.join(workdir, "01-spec-gate.md"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out) + tail)
+    print("result=%s stops=%d proposals=%d notes=%d" % (result, len(stops), len(proposals), len(notes)))
+    for line in stops:
+        print("  stop: " + line)
+    return 1 if result == "stop" else 0
+
+
+def cmd_stale(workdir, _args):
+    text = read(workdir, "01-spec-gate.md")
+    if text is None:
+        print("not audited")
+        return 2
+    result = re.search(r"^\*\*Result:\*\* (\S+)", text, re.M)
+    date = re.search(r"^date:\s+(.+)$", text, re.M)
+    state = change_state(workdir)
+    changed = []
+    for row in pick(tables(text), ("specification", "sha1")) or []:
+        path = row["specification"].strip("`")
+        full = os.path.join(state["code"], path) if state else path
+        if digest(full) != row["sha1"]:
+            changed.append(path)
+    print("audited %s result=%s%s" % (date.group(1) if date else "?", result.group(1) if result else "?",
+                                      " changed since: " + ", ".join(changed) if changed else " unchanged"))
+    return 1 if changed else 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="Compute the gate of a specification audit.")
+    parser.add_argument("workdir")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("compute").add_argument("--specs", nargs="+")
+    sub.add_parser("stale")
+    args = parser.parse_args(argv)
+    return {"compute": cmd_compute, "stale": cmd_stale}[args.command](args.workdir, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

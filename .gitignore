@@ -21,6 +21,7 @@ playwright/.cache
 
 # review skill intermediate artifacts
 .review-work/
+__pycache__/
 
 # implement-fixes worktrees
 .worktrees/

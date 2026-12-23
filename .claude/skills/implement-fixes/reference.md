@@ -6,13 +6,13 @@ The review's artifacts live in the work directory [../review-core/rule-register.
 
 ## 1. Reading the review
 
-From the review file take, per issue: id, severity, status, the **Where** line (files and functions), **Fix** (numbered steps; the ones marked "follows Dn, taken" are written for the taken option), **Test** (the proving test, often a scratch experiment recorded in `.review-work/<review-stem>/04-experiments.md`), and the **Decision** pointer. Per decision: id, status (`Open`, `Taken (auto)`, `Taken: <option>`, `Taken in part`), the taken option's text. From the **Fix order** section take the review's sequence: it is the reviewer's idea of risk and dependency and it breaks ties (§2.3); it is not the schedule.
+From the review file take, per issue: id, severity, status, the **Where** line (files and functions), **Fix** (numbered steps; the ones marked "follows Dn, taken" are written for the taken option), **Test** (the oracle: kind, input, the assertion that fails on the reviewed code, the observed failure, and a link to `.review-work/<review-stem>/tests/<issue-id>/` when a scratch proof ran; the experiment is also in `04-experiments.md`), and the **Decision** pointer. An older review whose **Test** line has no kind is read as a sketch: `implement-fixes` writes the first real test, and that test still fails before the change. Per decision: id, status (`Open`, `Taken (auto)`, `Taken: <option>`, `Taken in part`), the taken option's text. From the **Fix order** section take the review's sequence: it is the reviewer's idea of risk and dependency and it breaks ties (§2.3); it is not the schedule.
 
 Sort every issue into one bucket:
 
 | Bucket | Test | What happens |
 | --- | --- | --- |
-| **Done** | status `Done`, or `Accepted` (🟢) | skipped |
+| **Done** | status `Done`, `Accepted`, or `Overstated` (🟢) | skipped. `Overstated` stays in the review with the note that says why |
 | **Started** | status `In progress` or `Testing` (🟡; an earlier run of this skill) | kept: its worktree, branch and `07-fixes/<fix-id>.md` stay; `Testing` is verified and merged when its artifact says `passed`, `In progress` gets a fresh agent (`fix <id> #<n>`) on the same worktree when the old one is gone (§2.8) |
 | **Eligible** | status `Open` (🔴), and every decision its Fix follows is taken — for the whole issue, or for the step | a fix unit (§2.1) |
 | **Waiting** | a decision it follows is still `Open` | listed as *waiting for Dn*, skipped, never guessed at |
@@ -193,7 +193,7 @@ Every fix runs the unit tests of the modules it touched; after each merge the pa
 
 ## 6. The agent brief
 
-**The label is the unit's name.** Spawn each agent with the Agent tool's `description` set to `fix <id>` — `fix C2`, `fix M6`, `fix H3` — and nothing else in it: the title, the severity and the worker are in the brief. That label is the agent's name wherever the run is watched: the transcript row (`general-purpose(fix C2)`: the type is only the prefix, the label is what tells the rows apart), the task list, and every notice the parent gets back (`Agent "fix C2" completed`, `failed`), which it matches against the watcher's `STALL C2-unit-3` and the artifact `07-fixes/C2.md`. The type alone is no name: four workers spawned as `general-purpose(…)` with a label that says nothing are four rows nobody can tell apart. A later attempt on the same unit — a resume, an agent stopped after a stall — is `fix <id> #<n>`, the `n` of its artifact's attempt; a fresh verifier is `verify <id>`. Never the Agent tool's `name` parameter, and never `isolation` on the call: `name` exists only with agent teams enabled, and there a named spawn becomes a teammate that runs in the main session's working directory — the checkout no worker writes to — unless the call also passes `isolation`, whose worktree the harness cuts from the default branch instead of the base that step 2 of SKILL.md cuts from. The worktree is the parent's; a running agent is reached by the id the spawn returned, not by a label.
+**The label is the unit's name.** Spawn each agent with the Agent tool's `description` set to `fix <id>` — `fix C2`, `fix M6`, `fix H3` — and nothing else in it: the title, the severity and the worker are in the brief. That label is the agent's name wherever the run is watched: the transcript row (`general-purpose(fix C2)`: the type is only the prefix, the label is what tells the rows apart), the task list, and every notice the parent gets back (`Agent "fix C2" completed`, `failed`), which it matches against the watcher's `STALL C2-unit-3` and the artifact `07-fixes/C2.md`. The type alone is no name: four workers spawned as `general-purpose(…)` with a label that says nothing are four rows nobody can tell apart. A later attempt on the same unit — a resume, an agent stopped after a stall — is `fix <id> #<n>`, the `n` of its artifact's attempt; a fresh verifier is `verify <id>`; a blind oracle recheck is `recheck <id>`. Never the Agent tool's `name` parameter, and never `isolation` on the call: `name` exists only with agent teams enabled, and there a named spawn becomes a teammate that runs in the main session's working directory — the checkout no worker writes to — unless the call also passes `isolation`, whose worktree the harness cuts from the default branch instead of the base that step 2 of SKILL.md cuts from. The worktree is the parent's; a running agent is reached by the id the spawn returned, not by a label.
 
 Each implementation agent gets, and nothing more:
 
@@ -202,7 +202,7 @@ Fix <id>: <title>   (severity, unit, worker <n>)
 Follows decision(s) <Dn> — taken option: <one sentence>; the option's note: <what it touches>
 Where: <files, functions and the lines>      May touch: <files> + <test files>
 Fix: <the numbered steps from the review, for the taken option>
-Regression test: <the review's Test / the experiment code from 04-experiments.md> — add it to <test file>; it must fail before the change. A Test labelled `pin test` (a reuse issue whose copies agree today) passes before and after: its proof is that it fails with the mutation recorded in 04-experiments.md applied in your worktree and passes once you revert that mutation — record both runs.
+Oracle: <kind, input, failing assertion, observed failure from the review Test line>. Scratch proof: <.review-work/<stem>/tests/<id>/ or none>. Promote that proof into <test file> as the project's regression test of the same oracle; it must fail before the change. A kind `blocked` oracle has no scratch proof: write the first real test, and it must fail before the change. A kind `pin` test passes before and after: its proof is that it fails with the mutation recorded in 04-experiments.md applied in your worktree and passes once you revert that mutation — record both runs. If the review test is wrong, write `.review-work/<stem>/07-fixes/<id>-test.md` before changing the assertion: what was wrong, the old assertion, the new assertion, and why the new test still fails on the unfixed code.
 Commands: unit tests <cmd>; format <cmd>; lint <cmd>; e2e, in slot <n> (project fix-<id>, ports <range>), as one command that brings the slot up, runs the tests and releases it:
     <skill-dir>/scripts/tlog.sh <logs>/<id>-e2e-<n>.log --finally "<skill-dir>/scripts/slot.sh --slots <slots-dir> down <id>" -- sh -c '<skill-dir>/scripts/slot.sh --slots <slots-dir> up <id> && <skill-dir>/scripts/slot.sh --slots <slots-dir> ready <id> && <skill-dir>/scripts/slot.sh --slots <slots-dir> logs <id> <logs>/<id>-e2e-<n>-services.log> && <e2e command>'
   Never keep a slot up between runs and never tear one down by hand while a run holds it: the run's teardown does it, whatever ends the run.
@@ -211,8 +211,9 @@ Worktree: <path>; branch <name>. Commit on that branch with the repository's con
 Test logging (mandatory): run every test command through <skill-dir>/scripts/tlog.sh .review-work/<stem>/07-fixes/logs/<id>-<kind>-<n>.log -- <command>, with the harness's capture off (<cargo: -- --nocapture>; <pytest: -sv>; <go: -v>). The log is written while the test runs. Never buffer a test's output, never read it only at the end, never wait with a bare sleep; a command that may exceed your tool's timeout runs in the background and you wait for its completion. If the parent interrupts one of your commands, its log ends with INTERRUPTED and .review-work/<stem>/07-fixes/logs/<id>/stall-<n>/NEXT says what to do next. Do not delete logs.
 Status (mandatory): write .review-work/<stem>/07-fixes/<id>.md when you start (status: in progress), set it to `testing` the moment the change is written and your first test run after it starts, and to its end value (passed | failed | blocked) with: what changed (functions), test commands and their output, commit sha, anything you could not do.
 Results (mandatory): in the same artifact, a `Results` block the parent copies into the review: the tests added (file, name, the failure each gave before the change, the output after it); for a measurement, the numbers in a table with their units, the command that produced them, the machine and the toolchain, the date; what you could not do or measure, and why.
-Findings (mandatory): a `Findings` block in the same artifact — anything seen outside your issue: a behaviour the review does not describe, an edge or a false premise of the taken decision, a test or harness weakness. What you saw, the evidence (log names, commits), which issue or decision it touches, a proposed direction. Never a decision, never a wider change. If your fix cannot pass its test without departing from the taken option, stop and report `blocked (decision Dn)`.
+Findings (mandatory): as soon as you see anything outside your issue — a behaviour the review does not describe, an edge or a false premise of the taken decision, a test or harness weakness — write it to `.review-work/<stem>/07-fixes/<id>-finding-<n>.md` and keep working. What you saw, the evidence (log names, commits), which issue or decision it touches, a proposed direction. Never a decision, never a wider change. Do not wait until the fix is finished to write the finding. If your fix cannot pass its test without departing from the taken option, stop and report `blocked (decision Dn)`.
 The review file is read-only for you: read your issue and its decision in it when this brief is not enough, and write nothing into it — no status, no note, no result. The parent writes the review. You change code and tests only: no document, no plan note, no README; what your Fix wants written in a document goes into your Results block, and the parent writes it in the last wave. Do not edit files outside the list; do not run e2e outside your slot.
+Never put the review issue, decision, or refinding id in comments, names, log or error strings, or assertion messages. Describe the behaviour. Those ids stay in the review file and in your artifacts.
 ```
 
 The parent sends no hypothesis about *how* to implement beyond the review's fix text; the agent reads the code. A fresh agent (`verify <id>`) verifies (§4 of SKILL.md) rather than the one that wrote the fix when agents are plentiful. The logging, status, results and read-only lines of the brief are not optional: the first lets the parent see a test hang while the agent still waits on it (§10), the next two let the review file say what is true, with the numbers an absent measurement asked for (§11), and the last is what lets several agents work at once — one writer, the parent, keeps the review free of conflicting edits, as one merger keeps the base free of them (§8).
@@ -221,11 +222,14 @@ The parent sends no hypothesis about *how* to implement beyond the review's fix 
 
 - `07-fixes/00-plan.json` — the input of the scheduler (§2.6): units, estimates, edges with their reasons, the review's order and groups, the resources.
 - `07-fixes/00-plan.md` — the schedule (§2.6): header (`step: 7 fixes`, `date`, `inputs`, the base commit), the project's commands, the buckets (eligible, waiting, parked, started, documentation-only), the schedule as the scheduler wrote it, the last wave, the slot list, and `Re-plans`, one line per later run of the scheduler.
-- `07-fixes/<fix-id>.md` — written by the agent: `status` (`in progress`, `testing`, `passed`, `failed`, `blocked`), worktree, branch, commit, diff summary by function, unit and e2e commands with output tails, open questions, and a `Results` block — the tests added (file, name, the failure seen before the change), the numbers of a measurement (table, command, machine, toolchain, date), what was not done or measured and why — which is the part the parent copies into the review (§11); a `Stalls` section, written by the parent, when the fix's tests stalled (§10.4).
-- `07-fixes/logs/` — every test run, written as it happens through `scripts/tlog.sh`: `<fix-id>-<kind>-<n>.log` per command (kinds: `regression`, `unit`, `e2e`, `measure`, `verify`, `merge`; `e2e` runs add `<…>-services.log` for the slot's services), per stall a folder `<fix-id>/stall-<n>/` with the evidence and `NEXT`.
+- `07-fixes/<fix-id>.md` — the parent writes the re-estimate (§14) before the agent is briefed; the agent then writes `status` (`in progress`, `testing`, `passed`, `failed`, `blocked`), worktree, branch, commit, diff summary by function, unit and e2e commands with output tails, open questions, and a `Results` block — the tests added (file, name, the failure seen before the change), the numbers of a measurement (table, command, machine, toolchain, date), what was not done or measured and why — which is the part the parent copies into the review (§11); a `Stalls` section, written by the parent, when the fix's tests stalled (§10.4).
+- `07-fixes/<fix-id>-finding-<n>.md` — written by the agent as soon as it sees a finding: Where, Seen, Evidence, Kind, Affects, Severity proposed, Direction. The parent appends it to the refindings file as soon as the file exists, without waiting for the unit to finish.
+- `07-fixes/<fix-id>-test.md` — written by the fix agent before a test change, or by the parent when the committed test differs from the scratch proof: what was wrong, the old assertion, the new assertion, why the new test still fails on the unfixed code, and the diff.
+- `07-fixes/<fix-id>-recheck.md` — written by `recheck <id>`: the verdict (`accepted`, `test adjusted`, `test weakened`, `fix incomplete`) and the evidence it read.
+- `07-fixes/logs/` — every test run, written as it happens through `scripts/tlog.sh`: `<fix-id>-<kind>-<n>.log` per command (kinds: `regression`, `unit`, `e2e`, `measure`, `verify`, `unfixed`, `merge`; `e2e` runs add `<…>-services.log` for the slot's services), per stall a folder `<fix-id>/stall-<n>/` with the evidence and `NEXT`.
 - `07-fixes/slots/` — one `<fix-id>.slot` per e2e slot (project, directory, compose files, env file, port range) and its env file; `slot.sh sweep` reads them.
 - `07-fixes/99-integration.md` — per unit: merged commit on the base or the reason it was not merged (conflict files, failing test), the test results after the merge, the stalls, worktrees and slots removed or kept; the last wave with its checks; written as units merge, not at the end.
-- `<review-stem>-refindings<n>.md`, beside the review — the findings and the refound decisions of one cycle (§13): the Decisions block (`R-Dn`, blocking or not, Open or Taken), the findings (`RFn`), a hold's intersection analysis; written by the parent only.
+- `<review-stem>-refindings<n>.md`, beside the review — the findings and the refound decisions of one run (§13): the Decisions block (`R-Dn`, blocking or not, Open or Taken), the findings (`RFn`), a hold's intersection analysis; written by the parent only, one finding at a time, as soon as the finding artifact exists. An `Overstated` issue is not written here.
 - `00-run.md` in the review's work directory gains a `7 Fixes` row for the run.
 
 ## 8. Integration
@@ -272,7 +276,7 @@ A test that hangs must not come to light when an agent returns after its timeout
 
 **The log is only as good as what the command prints.** The harness's capture must be off, so that each test is named when it starts and its own prints appear as they happen: `cargo test -- --nocapture` (and `--test-threads=1` while diagnosing a stall), `pytest -sv`, `go test -v`, the verbose reporter of a JavaScript runner. Keep the tool's own progress lines (`cargo`: `Compiling …`, `Running …/deps/<binary>`, `running N tests`, `test <name> ... `). A log that stays empty for minutes while a suite runs is a logging defect to fix in the command, not a sign of a hang. Output is never held back: no capture into a variable, no file read only at the end, no redirection that a tool buffers (python without `-u`, a node runner without its line-buffered reporter); `tlog.sh` exports `PYTHONUNBUFFERED=1` and gives the command `/dev/null` as input, so nothing waits on a prompt.
 
-**What goes through it:** the regression test before and after the change (`<fix-id>-regression-<n>.log`), every unit run (`<fix-id>-unit-<n>.log`), every e2e run (`<fix-id>-e2e-<n>.log`, plus `<fix-id>-e2e-<n>-services.log` from `docker compose -p fix-<id> logs -f --tail=0`, started in the background for the run), every measurement (`<fix-id>-measure-<n>.log`), the parent's verification runs (`<fix-id>-verify-<n>.log`), the tests after each merge (`<fix-id>-merge-<n>.log`) and the run's e2e suite (`run-e2e.log`). Builds and long setups go through it too: their heartbeat is what tells "still compiling" from "dead".
+**What goes through it:** the regression test before and after the change (`<fix-id>-regression-<n>.log`), every unit run (`<fix-id>-unit-<n>.log`), every e2e run (`<fix-id>-e2e-<n>.log`, plus `<fix-id>-e2e-<n>-services.log` from `docker compose -p fix-<id> logs -f --tail=0`, started in the background for the run), every measurement (`<fix-id>-measure-<n>.log`), the parent's verification runs (`<fix-id>-verify-<n>.log`), the unfixed re-run (`<fix-id>-unfixed-<n>.log`), the tests after each merge (`<fix-id>-merge-<n>.log`) and the run's e2e suite (`run-e2e.log`). Builds and long setups go through it too: their heartbeat is what tells "still compiling" from "dead".
 
 ### 10.2 The watch
 
@@ -343,17 +347,18 @@ Every status is written as the shared template defines it, with its color marker
 | failed, or blocked from inside the run | back to `🔴 Open` | `**Status:** 🔴 Open. <one line: what failed, where the logs are>` |
 | waits for something outside the run, a parked unit included | `🟡 Blocked` | `**Status:** 🟡 Blocked (<what is missing, who provides it>).` |
 | held by a blocking refound decision (§13.3) | `🟡 Paused (R-Dn: <refindings file>)` | `**Status:** 🟡 Paused (R-Dn: <refindings file>).` |
+| re-estimate finds the win small and the complexity at least doubled, or neither a production path nor a test reaches the code the fix changes (§14) | `🟢 Overstated` | `**Status:** 🟢 Overstated (YYYY-MM-DD: <the reason, with the callers and tests checked, or the two counts>).` |
 
 The `**Actual:**` paragraph is written by the parent from the unit's artifact, and it carries what the issue asked for:
 
 | The issue is … | The paragraph holds |
 | --- | --- |
-| a code fix | the functions changed; the tests added (file, name, and the failure each gave before the change); the commit; the tests run after the merge (unit / e2e / measure); the stalls, if any |
+| a code fix | the functions changed; the tests added (file, name, and the failure each gave on the unfixed code); the commit; the tests run after the merge (unit / e2e / measure); the recheck verdict when one ran; the stalls, if any |
 | **an absent measurement** — something was never timed, counted or compared | **the tests and the results themselves**: the test or report file added to the repository, the command that produced the numbers, the machine and the toolchain, the date, and the numbers in a table with their units — the same numbers as in the record the fix names (a phase note, a benchmark note); and what could not be measured, with the reason |
 | a documentation fix | the files and sections changed, and the links and statements checked |
 | a fix of which a part waits | what is done, and what waits for what |
 
-An issue that was an absent measurement is `Done` only when its numbers are in its section: a measurement without its numbers in the review is not finished. The **Fix order** item of the issue gets a dated marker at its end, with the same color: `🟡 **In progress** since YYYY-MM-DD`, `🟡 **Testing** since YYYY-MM-DD`, or `🟢 **Done on YYYY-MM-DD** (commit `<sha>`; <one line on what was not done, if anything>)`. When the count of open issues changes, the progress line of the review changes with it. The decisions keep their own markers: a decision this run needs that is still `🟡 Open` is never implemented.
+An issue that was an absent measurement is `Done` only when its numbers are in its section: a measurement without its numbers in the review is not finished. The **Fix order** item of the issue gets a dated marker at its end, with the same color: `🟡 **In progress** since YYYY-MM-DD`, `🟡 **Testing** since YYYY-MM-DD`, `🟢 **Done on YYYY-MM-DD** (commit `<sha>`; <one line on what was not done, if anything>)`, or `🟢 **Overstated on YYYY-MM-DD** (<the reason>)`. When the count of open issues changes, the progress line of the review changes with it. An `Overstated` issue is finished: it leaves the Open count and is not implemented. The decisions keep their own markers: a decision this run needs that is still `🟡 Open` is never implemented.
 
 After the edits of a unit, `../review-core/scripts/status-colors.py <review-file> --check` must pass; without `--check` the script sets the markers a writer left out, and nothing else.
 
@@ -384,15 +389,15 @@ How each edit is made, because other sessions may be taking decisions in the sam
 4. Merge the branch once — the parent is the only merger (§8) — then record each issue `Done` with its **Actual** paragraph (§11): the files and sections changed, and the links and statements checked. The other statuses of §11 apply as they are: `Blocked (<what is missing>)` for a document that cannot be written yet, `Open` with a note for one that failed its checks.
 5. In the report, the last wave is listed by issue with its checks.
 
-Document lines that belong to a decision, not to an issue, are not written here: they stay with the `spec-sync` skill, which runs after the fixes.
+Document lines that belong to a decision, not to an issue, are not written here: they stay with the `spec-sync` skill. Autotake of a decision runs that skill at once; a decision a person takes later runs it then.
 
 ## 13. Findings and refound decisions
 
-A run finds what the review did not: behaviour no issue describes, an edge or a false premise of a taken decision, a test or harness weakness, a document debt. A finding never widens a fix — the fix stays the smallest diff that implements the taken option — and a decision is never taken, changed or reopened by the run. Findings are filed, the decisions they call for are written down with the evidence, and only the work a blocking decision touches waits for it.
+A run finds what the review did not: behaviour no issue describes, an edge or a false premise of a taken decision, a test or harness weakness, a document debt. A finding never widens a fix — the fix stays the smallest diff that implements the taken option — and the parent of the run never takes, changes or reopens a decision. Findings are filed, the decisions they call for are written down with the evidence, a rereview beside the run autotakes every auto-takeable one and spec-syncs those takes, and only the work a blocking needs-human decision touches waits for a person.
 
 ### 13.1 The file
 
-`<review-stem>-refindings<n>.md`, beside the review; `<n>` is one more than the highest index that exists, starting at 1. **One file per cycle:** a cycle runs from the run's start — or its restart after a hold — to its end or its next hold; a resumed run (after a pause, a gateway limit, a weekend) is the same cycle and appends; the restart after a hold is a new cycle and takes the next index, so each file holds the findings and the decisions of one round. The design folder's README links the latest. The parent alone writes it; an agent records what it sees in its artifact (§6) and never in this file.
+`<review-stem>-refindings<n>.md`, beside the review; `<n>` is one more than the highest index that exists, starting at 1. **One file per run:** a run appends every finding of that run to the same file, including findings that arrive while other fixes are still running. A resumed run (after a pause, a gateway limit, a weekend) is the same run and appends. The next index is used when a new run starts after the user has taken the decisions. The design folder's README links the latest. The parent alone writes it; an agent writes each finding to `07-fixes/<fix-id>-finding-<n>.md` as soon as it sees it, and never writes this file. The parent appends the finding as soon as that artifact exists, one finding at a time, and does not wait for the other fixes to finish. An `Overstated` issue is not a finding and is not written here.
 
 Its shape follows the review's: a title; a scope paragraph (what the file is, the run, the base commit, where the evidence is); a **Decisions block** on top — `### R-Dn. <question>` with `**Status:** 🔴 Open` or `🟢 Taken: <option> (<date>)`, `**Relation:** New | Amends Dn | Reopens Dn`, `**Blocking:** yes | no`, the options with the recommended first and their trade-offs, the evidence (the RF ids, the logs), **Affects** (the units that intersect it, each with its reason; the merged units that followed the old decision, with their commits) and **Does not affect** (the units checked and found unrelated, with the reason); then the findings — `### RFn. <title>` with Where, Seen, Evidence, Kind, Affects, Severity (proposed), Direction (not a decision), Status; a closing *How to take them further*. Decisions are numbered `R-D` so they never collide with the review's `D`; explicit anchors (`<a id="rf1">`, `<a id="r-d1">`) as the plan files use them.
 
@@ -408,15 +413,28 @@ Its shape follows the review's: a title; a scope paragraph (what the file is, th
 
 ### 13.3 The hold
 
-1. **Trigger.** The parent writes the `R-Dn` with `Blocking: yes` — from an agent's `Findings`, from a `blocked (decision Dn)` report, or from its own base check.
-2. **Pause all.** No new unit is scheduled. Every in-flight agent finishes the test command that runs (its teardown releases the slot) and is then stopped (`TaskStop`); the parent secures each worktree as a WIP commit (`WIP <id> (secured at the hold)`), releases every slot, and sets each in-flight unit `🟡 Paused (R-Dn)` in the review.
-3. **Analyse the intersections.** For every unit not `Done` — in flight, Open, held, parked — the parent reads whether it intersects the finding and its decision: (a) its Fix follows Dn (the issue's Decision pointer); (b) its lines (§2.2) touch a function, a struct, a statement or a region the finding's Where names — read in the code, as an edge is; (c) its regression test or its Fix relies on the behaviour the finding showed wrong or missing; (d) it is a follow-up born from the finding. A unit with any of these is **intersecting**: it stays `Paused`, held from the plan with `held: "R-Dn"`. A unit with none is **unrelated**: an in-flight one is resumed at once as `fix <id> #<n>` on its worktree, its artifact and a one-line hold note in its brief; an Open one is scheduled normally. The analysis goes into the decision's entry (*Affects* / *Does not affect*, a reason per unit) and into the plan's *Re-plans*.
+1. **Trigger.** The parent writes the `R-Dn` with `Blocking: yes` — from a finding artifact, from a `blocked (decision Dn)` report, or from its own base check. The finding is appended as soon as the artifact exists.
+2. **Analyse the intersections.** For every unit not `Done` and not `Overstated` — in flight, Open, held, parked — the parent reads whether it intersects the finding and its decision: (a) its Fix follows Dn (the issue's Decision pointer); (b) its lines (§2.2) touch a function, a struct, a statement or a region the finding's Where names — read in the code, as an edge is; (c) its regression test or its Fix relies on the behaviour the finding showed wrong or missing; (d) it is a follow-up born from the finding. A unit with any of these is **intersecting**: it stays `Paused`, held from the plan with `held: "R-Dn"`. A unit with none is **unrelated**: it keeps running, or it is scheduled normally. The analysis goes into the decision's entry (*Affects* / *Does not affect*, a reason per unit) and into the plan's *Re-plans*.
+3. **Pause the intersecting units only.** An intersecting in-flight agent finishes the test command that runs (its teardown releases the slot) and is then stopped (`TaskStop`); the parent secures that worktree as a WIP commit (`WIP <id> (secured at the hold)`), releases its slot, and sets the unit `🟡 Paused (R-Dn)` in the review. An unrelated in-flight agent is not stopped. An unrelated Open unit can still start. Scheduling of unrelated units does not stop.
 4. **Continue.** The run goes on at its width with the unrelated units; the hold's cost — the paused attempts and their lost context — is recorded under the entry.
-5. **Tell the user at once:** the finding, the decision, what is paused and what resumed.
+5. **Tell the user at once:** the finding, the decision, what is paused and what kept running.
 
 ### 13.4 After the decision
 
-The user takes `R-Dn` — into the review's Decisions block by hand or through `spec-sync`; the parent copies `Taken: <option> (<date>)` into the entry. Then the parent re-plans: each paused unit's Fix is read against the taken option — where the review's Fix text still follows the old decision, the unit goes `🔴 Open` with the note *Fix text to be rewritten for R-Dn* until the user (or `spec-sync`) rewrites it, or the user tells the parent to brief the agent with the new option's text; then it resumes as `fix <id> #<n>` on its worktree. The merged units the entry lists are the user's call — revert (a unit of its own, scheduled like any other), amend or keep; the run never reverts on its own. The restart after a decision is a new cycle: the next file index.
+`R-Dn` is taken into the review's Decisions block: by a person, or by a rereview that ran the decision gate and found the recommended option auto-takeable. Autotake of that decision always runs `spec-sync` for it. The parent copies `Taken: <option> (<date>)` into the entry. Then the parent re-plans: each paused unit's Fix is read against the taken option — where the review's Fix text still follows the old decision, the unit goes `🔴 Open` with the note *Fix text to be rewritten for R-Dn* until the Fix is rewritten for the taken option; then it resumes as `fix <id> #<n>` on its worktree. The merged units the entry lists are the user's call — revert (a unit of its own, scheduled like any other), amend or keep; the run never reverts on its own. The restart after a decision is a new run: the next file index.
+
+### 13.4a Rereview beside the run
+
+When the current refindings file has an Open decision, or the review holds issues for a follow-up review, this skill starts a rereview beside the run. The rereview does not pause the run. The rereview always autotakes:
+
+1. Re-reads each held finding against the current code and the specs.
+2. Runs the decision gate (C1–C7) on every decision those findings call for.
+3. Takes every auto-takeable decision with its recommended option, and writes it into the review's Decisions block.
+4. Runs `spec-sync` for every decision it just took, and marks those Doc updates lines as landed.
+5. Moves every issue that needs no remaining needs-human decision into the review report this skill is running, with a Fix the run can brief, and places it on a related wave of the review's fix order.
+6. Leaves every needs-human decision, and every issue that follows it, in the rereview file.
+
+The parent of this skill still never takes a decision. Once the review shows a moved issue as `Open` with its decision taken, or with none needed, that issue is eligible and is scheduled like any other, without waiting for the rest of the rereview. Spec sync of an autotaken decision edits the design documents; it does not wait for the last wave, and the last wave still writes the documentation-only issues.
 
 ### 13.5 Follow-up units born from findings
 
@@ -424,4 +442,53 @@ A finding that must be fixed inside the run (a red base, a harness race) or whos
 
 ### 13.6 What the review shows
 
-A held unit's row and Status line read `🟡 Paused (R-Dn: <refindings file>)`; its Fix-order item gets `🟡 **Paused** since <date> (R-Dn)`; after the decision, `🔴 Open` with *Fix text to be rewritten for R-Dn* where that is so. Decisions are never touched.
+A held unit's row and Status line read `🟡 Paused (R-Dn: <refindings file>)`; its Fix-order item gets `🟡 **Paused** since <date> (R-Dn)`; after the decision, `🔴 Open` with *Fix text to be rewritten for R-Dn* where that is so. An overstated unit's row and Status line read `🟢 Overstated` with the reason; its Fix-order item gets `🟢 **Overstated on <date>** (<the reason>)`. Decisions are never touched.
+
+## 14. Re-estimate before a fix
+
+The parent re-estimates every eligible code fix on the base as it is then, before the worktree is cut, and writes the result into `07-fixes/<fix-id>.md`. A documentation-only issue is re-estimated for reach only: the document a reader or a check uses is the path.
+
+1. **Reach.** Name the production callers and the tests that reach the code the fix changes. The fix is eligible when a production path reaches that code, or when a test reaches it. Test hardening and test fixes stay eligible when a test reaches the code. When neither a production path nor a test reaches it, mark the issue `🟢 Overstated`, write the callers and tests that were checked, and do not implement the fix. This case is not a refinding.
+2. **The fix itself.** Re-read the taken decision and the **Fix**. If the fix does not match the code, or a smaller fix exists that the taken option does not allow, mark the issue `🟡 Paused` and append the finding to the current refindings file. The parent does not choose a new option.
+3. **Complexity and win.** Count the new branches, new state, new locks, new helpers and new error paths the fix would add, against those already in the functions named in **Where**. The complexity has doubled when the fix adds at least as much of that as those functions already contain. A correctness or security defect that a production caller or a test can hit is a large win. A performance issue is a large win only when a measurement shows it; the measurement runs before the fix is accepted. A log line, a counter with no reader, or a check for a state neither production nor a test reaches is a small win. A small win together with doubled complexity is `🟢 Overstated`, with both counts in the note. This case is not a refinding.
+
+An issue marked `Overstated` stays in the review with that note. It is not scheduled, and a later run does not pick it up.
+
+## 15. Oracle gate, unfixed re-run, and recheck
+
+The review oracle is the gate of the fix ([../review-core/oracle.md](../review-core/oracle.md)). The scratch proof is a starting point. The committed test is the project's permanent test of the same oracle.
+
+### 15.1 Promotion
+
+When the unit starts, the parent copies `tests/<issue-id>/` into the fix worktree when that directory exists. The fix agent may rewrite the scratch proof for the project's test layout, helpers, and names. The committed test keeps the same input class and the same failing assertion. Issue ids never go into the shipped test.
+
+A kind `blocked` oracle is promoted by writing the first real test. A kind `none` issue has no test gate. A kind `measure` issue is gated by its numbers. A kind `pin` test follows the pin rule in the brief.
+
+### 15.2 Unfixed re-run
+
+After the fix agent returns and the regression test has passed on the fixed code, the parent:
+
+1. Notes the fix commit and the production files the commit changed.
+2. Restores those production files to the unit's pre-fix base (`git checkout <pre-fix> -- <production files>`), and leaves the regression test in place.
+3. Runs the regression test through `scripts/tlog.sh` as `<fix-id>-unfixed-<n>.log`. A `negative` test must fail, and the failure must match the oracle. A `pin` test is checked with its mutation.
+4. Restores the production files from the fix commit (`git checkout HEAD -- <production files>`).
+
+A test that still passes on the unfixed code is sent back. A failure for a different reason than the review recorded is a recheck trigger.
+
+With `--in-place`, the same restore runs on the base checkout, and the production files are put back before the next unit starts.
+
+### 15.3 Recheck
+
+Spawn `recheck <id>` when any of these is true: the committed test's assertion, input, or setup differs from the review oracle; `07-fixes/<fix-id>-test.md` exists; the unfixed re-run failed for a different reason than the review recorded; the issue is Critical or High.
+
+The rechecker reads the review oracle, the kept scratch proof, the committed test, the unfixed failure log, and the test-change note. It does not read the fix agent's conclusion. It writes `07-fixes/<fix-id>-recheck.md`.
+
+| Verdict | What happens |
+| --- | --- |
+| `accepted` | the committed test still proves the finding |
+| `test adjusted` | the review test was wrong; the new oracle still fails on the unfixed code; the note stays |
+| `test weakened` | restore the oracle; the fix is rewritten |
+| `fix incomplete` | the test is sound; the production change does not make the oracle pass for the right reason |
+
+The merge waits for `accepted` or `test adjusted`. A `test weakened` or `fix incomplete` verdict returns the issue to `Open`.
+

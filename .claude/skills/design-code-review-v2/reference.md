@@ -17,6 +17,31 @@ Extract these five items from the reviewed document and source files before spaw
 4. **Dev-vs-production delta:** what holds in local tests (loopback addresses, small fixtures, single process/node, fast reliable links, clean shutdown, happy-path identifiers, privileged defaults) vs. real deployments.
 5. **Stateful entities & configuration knobs:** every state machine (entities and their states), persistent metadata store, and tunable limit/timeout/threshold.
 
+### Event model (Step 2) — when order can change the result
+
+Build this when the locus inventory shows shared state with two or more independent writers or wakers. A data-flow diagram of the normal order is not enough: that diagram is also what a race looks like on the happy path.
+
+**Events.** One row per source. Two sources of the same kind of event are two rows.
+
+```
+| id | source | locus | late / duplicate / lost / reordered? | visible when | guaranteed ready at that moment |
+| --- | --- | --- | --- | --- | --- |
+| V1 | periodic poll | `pkg::poll` | duplicate, late | the poll returns | name the reads that are safe, and the reads that are not |
+| V2 | push notification | `pkg::onPush` | lost on reconnect, reordered across workers | the handler runs | name the reads that are safe |
+```
+
+**Shared state.** One row per piece of state those events write, read, or wake. Include unchanged code the handlers call.
+
+```
+| id | state | writers | readers | wakers | retry after a failed handler |
+| --- | --- | --- | --- | --- | --- |
+| T1 | shared cursor | V1, V2 | worker, feed | V1, V2 | name the event that retries, or "none" |
+```
+
+**Diagram.** One diagram per shared state with two or more writers or wakers, showing both sources and the reads the handlers make. The diagram is an index into the tables, not a substitute for the event × state grid.
+
+When no such state exists, write one line: `event model: none — no shared state has two independent writers or wakers`.
+
 ### Rule register (Step 1) — what the documents promise
 
 Every normative statement of the shipped scope becomes one register row with a stable id (`R1`, `R2`, …), an authority level (design > subplan > plan > readme), its source anchor, and a kind (`rule`, `invariant`, `do-not`, `table-row`, `default`, `interface`, `ownership`, `acceptance`, `gate`, `exit`). Build it from every design, subplan, plan, and README the project has, following the target's links; a missing level is recorded, never invented, and the minimum is the design document. Steps 2–5 cite these ids: the Coverage map, the `CHECKED` grid's conformance rows, each finding's **Where**, and the Decision × rule matrix. Format and example: [../review-core/rule-register.md](../review-core/rule-register.md).
@@ -25,7 +50,7 @@ Every normative statement of the shipped scope becomes one register row with a s
 
 The coverage grid (below) is `checklist item × locus`. Build the locus list from the profile and the code map, as `file::function` rows, one per:
 
-- **Entry points:** public functions, API/RPC handlers, CLI commands, env/config parsing, job/queue consumers, timers and background tasks.
+- **Entry points:** public functions, API/RPC handlers, CLI commands, env/config parsing, job/queue consumers, timers and background tasks. Two sources of the same kind of event are two rows.
 - **Persisted data:** every table/collection/key, every record field that a peer, user, or operator can influence, every schema/migration.
 - **Configuration knobs:** every env var, flag, constant limit, timeout, threshold, retry count.
 - **Reply parsing sites:** every place a peer/network/file reply is decoded — including **error-text classification** (`contains("…")`, substring matchers, `Display`/text parsers) and custom binary/text decoders.
@@ -54,6 +79,18 @@ Each role agent fills one row per **(its checklist items) × (applicable loci)**
 
 Verdicts: `clean`, `finding → <id>`, or `n/a (why)`. Whole-system items (dev-vs-prod axes) are instantiated **per locus class**, not once in prose. **Rule locality** is instantiated **per multi-locus rule** — one row for every rule whose `code locus` column has two or more entries, keyed by its id (or `unregistered:<name>` for duplicated logic the documents never registered), the locus cell listing every site — never per locus pair; a rule with a single site needs no row. **A role artifact with blank rows — or fewer rows than applicable loci × items — is `status: partial`** and the parent re-prompts only the blank rows.
 
+The ordering pass fills a different grid, one row per **event × reachable state**:
+
+```
+| event | state | verdict | note |
+| --- | --- | --- | --- |
+| V1 poll reports N | cursor N-1, data for N not ready | finding → O1 | handler reads data that is not ready |
+| V2 notification N | cursor N, N not processed | finding → O1 | retry swallowed because the cursor did not change |
+| V2 notification N | cursor N, N processed | handled | duplicate is a no-op |
+```
+
+Verdicts: `handled`, `ignored (recovered by <event>)`, `unreachable (why)`, or `finding → <id>`. `atomic`, `CAS`, `mutex`, and `single writer` are not verdicts. An `ignored` row names the later event that recovers the work. A grid with fewer rows than events × reachable states is `status: partial`.
+
 ---
 
 ## Role 1: Architect
@@ -79,7 +116,7 @@ Goal: verify the design, state machines, ownership, resource physics, and deploy
    - Enumerate every state and transition of every stateful entity from the Domain Context Profile.
    - Hunt for **dead states** (entered on a partial failure with no retry, timeout, or owner to move it out), **split states** (in-memory state disagreeing with persisted state), and **missing authority checks** (a stale or non-owning instance mutating shared state).
    - Trace crash/restart/abort between every pair of sequential steps `k` and `k+1`: what is left on disk, in shared metadata, and in flight?
-   - Check ordering, freshness/monotonicity guarantees, out-of-order or late replies, and partial-failure semantics of multi-step operations.
+   - Check freshness and monotonicity of one multi-step operation, and partial-failure semantics of that operation. Event order across independent sources, readiness of the data an event implies, and lost wakes belong to the Ordering role.
 
 4. **End-to-End Resource & Amplification Accounting.**
    - Pick the **unit of work** from the Domain Context Profile and trace one unit from entry to exit across memory, network/IPC, storage, fan-out, and retention/cleanup.
@@ -128,7 +165,7 @@ Report each finding with source, sink, broken control, and whether it should esc
 
 ## Role 3: Senior developer (performance, concurrency, async)
 
-Goal: read every related file end-to-end and find wasted cycles, avoidable memory/allocations, lock contention, concurrency races, and blocking/serial waits where work can proceed concurrently or off the hot path.
+Goal: read every related file end-to-end and find wasted cycles, avoidable memory/allocations, lock contention, memory races, and blocking/serial waits where work can proceed concurrently or off the hot path. Event order and lost wakes belong to the Ordering role.
 
 ### Universal checklist
 
@@ -156,14 +193,34 @@ Goal: read every related file end-to-end and find wasted cycles, avoidable memor
 
 ---
 
+## Role 4: Ordering (event order, readiness, lost wakes)
+
+Goal: find handlers that assume one arrival order, that run before the data they read is ready, or that fail and are never retried because the retry event looks like a duplicate. Runs only when Step 2 recorded an event model. **Read production code only**, plus a targeted test lookup when a test encodes an order the code must not assume.
+
+The check is bounded: every pair of events in both orders, plus one handler failure. Do not enumerate every interleaving of three or more events.
+
+### Universal checklist
+
+1. **Both orders.** For every pair of events that touch the same shared state, what happens in A then B, and in B then A? A path that is correct only in the documented order is a finding.
+2. **Delivery faults.** What if an event is duplicated, lost, late, or reordered? What if it arrives during startup, catch-up, or reconnect?
+3. **Readiness.** When the event becomes visible, is every read its handler makes guaranteed to succeed? A height, cursor, or version that moves before the data behind it is ready is a finding, even if a later event would have made the read succeed.
+4. **Retry.** If the handler fails, which specific later event retries it? A "nothing changed" check that swallows that event is a finding. "The next poll" is not a retry unless the poll actually wakes the handler.
+5. **Monotonicity.** Can a late or reordered event move the state backwards?
+6. **Same field, two meanings.** Do two sources write one field while meaning different things (saved vs applied, received vs committed, requested vs durable)?
+
+Report each finding with the two orders, the state at each step, the read that fails or the retry that is lost, and a proving test that forces both orders.
+
+---
+
 ## Cross-role failure-chain synthesis (Step 4b)
 
-Performed by the parent after verifying all three role reports. Look specifically for links **between** roles:
+Performed by the parent after verifying every role report. Look specifically for links **between** roles:
 - **Performance → Correctness:** a slow bulk op or lock hold triggers a timeout → cancellation/retry leaves partial work running → state machine reuses an ID or corrupts state.
 - **Input/Security → Availability:** one degenerate or oversized input triggers a panic, infinite retry, or head-of-line queue block affecting unrelated tenants/work.
 - **Rule locality → Input/Money path:** two implementations of one rule (Architect, rule locality) → a degenerate input they classify differently (Security, paired copies) → the lenient copy is the one on the signing or paying path, so a count two parties compare disagrees. The chain carries the fix (one implementation); the issue carries the severity (by effect).
 - **Security/Parsing → Persistence:** an unchecked value or swallowed parse error lands in durable storage and poisons every subsequent replay, replica, or restart.
 - **Deployment delta → Correctness/Availability:** a non-dev setting (DNS, TLS, signal, cardinality, container cap) breaks a control mechanism (probes, fencing, cleanup, fail-closed checks).
+- **Ordering → Availability:** an event raises a cursor before the data is ready (Ordering) → the handler fails and the retry event is swallowed as a duplicate → progress waits for a later, unrelated event, or a stall counter trips on a healthy dependency.
 
 ---
 
@@ -172,10 +229,12 @@ Performed by the parent after verifying all three role reports. Look specificall
 When a finding hinges on an edge case that can be tested locally without changing production code:
 1. Prefer **self-contained unit, parser, state-machine, or local-mock tests** (fast, deterministic, zero external infra).
 2. Run the test and record the actual result in `## Verification experiments`:
-   - **Confirmed:** reproduces the bug (record exact observed output/panic/assertion failure); becomes the regression test during `resolve`.
+   - **Confirmed:** reproduces the bug (record exact observed output/panic/assertion failure); the oracle and the scratch proof become the regression test during `resolve` ([../review-core/oracle.md](../review-core/oracle.md)).
    - **Disproved:** code handles the edge case safely (remove the finding from `## Issues` and document why it held).
-   - **Blocked:** requires unavailable live infra/hardware (keep the finding with `Latent` or exact precondition and record the ready-to-run test sketch).
-3. Remove temporary scratch tests after running unless `--keep-tests` was requested, so `review` mode leaves the source tree clean.
+   - **Blocked:** requires unavailable live infra/hardware (keep the finding with `Latent` or exact precondition and record the ready-to-run test sketch; kind `blocked`).
+3. Keep the scratch proof in `<workdir>/tests/<issue-id>/`. Do not write it into the checkout, so `review` mode leaves the source tree clean. `--keep-tests` keeps the mutation worktree; the scratch proofs stay either way.
+
+**Ordering experiments.** An ordering finding is confirmed by a test whose fake source moves its stages separately: the event becomes visible, then the data the handler reads becomes ready. The test forces both orders and requires the same final state, and it delivers the retry event after a forced handler failure. A test that encodes only the happy order does not disprove the finding.
 
 **Pin (mutation) experiments for reuse findings.** A reuse finding whose copies agree today claims they *can* drift; the experiment measures whether anything would notice. It **never runs in the checkout — not even as a temporary edit**: the review's contract is that the checkout is left exactly as found, and an edit-and-revert interrupted between the two halves would break it. [SKILL.md](SKILL.md) Step 4c therefore cuts a detached **mutation worktree** ([../review-core/scripts/mutation-worktree.py](../review-core/scripts/mutation-worktree.py)) at the checkout's `HEAD` plus its uncommitted changes, records its base and baseline next to it, and runs every mutation there, writing each step to `04-experiments.md` before it happens so an interrupted experiment resumes from disk:
 
@@ -197,6 +256,8 @@ When a finding hinges on an edge case that can be tested locally without changin
 | **Low** | `L1`, `L2`, … | Minor inefficiency, noisy logging, config edge case, missing test coverage, doc drift, or harmless race with safe fallback. |
 
 Mark **When:** `Live` (reproducible under current defaults) or `Latent (<exact precondition>)`.
+
+**Reach and fix cost, at verification.** A confirmed finding names the production callers and the tests that reach the code its fix changes. A production path, or a test path, keeps it eligible. Test hardening and test fixes stay eligible when a test reaches the code. When neither a production path nor a test reaches that code, the status is `Overstated` and the note names the callers and tests that were checked. The finding also names the new branches, state, locks, helpers and error paths the fix would add, against those already in the functions named in Where. A performance win is written only with a measurement. When the win is small and the complexity at least doubles, the status is `Overstated` and the note holds both counts. `Overstated` is finished, like `Accepted`: the issue stays in the review and is not implemented.
 
 **Duplicated rule implementations (Kind `Reuse`) are placed by what pins the copies and whether they diverge — never by the fact of the copy alone:**
 
@@ -230,7 +291,7 @@ Every decision includes: **In one sentence**, **Surrounding context & data flow*
 - Place the review next to the reviewed document (`<topic>-review.md` or `--out`).
 - **Intermediate artifacts:** every step writes markdown to one work directory (`<review-dir>/.review-work/<review-stem>/`, or `--workdir`); `00-run.md` holds the status ledger; steps 4 and 5 read only the artifacts, never conversation memory, so an interrupted run resumes from disk with `resume <workdir>`. Each artifact starts with `step`, `role`, `status: complete|partial`, `date`, `inputs`.
 - Reference code by relative file link and function/type name (never line numbers).
-- Every role pass runs as a subagent named after its role — `review architect`, `review security`, `review performance` — as the Agent tool's `description`, never its `name` parameter or `isolation`; a gap re-prompt, stall continuation, or sharded pass is `review <role> #<n>` ([../review-core/README.md](../review-core/README.md), Subagent names; [../review-core/subagent-watch.md](../review-core/subagent-watch.md)).
+- Every role pass runs as a subagent named after its role — `review architect`, `review security`, `review performance`, `review ordering` — as the Agent tool's `description`, never its `name` parameter or `isolation`; a gap re-prompt, stall continuation, or sharded pass is `review <role> #<n>` ([../review-core/README.md](../review-core/README.md), Subagent names; [../review-core/subagent-watch.md](../review-core/subagent-watch.md)).
 - Use stable GitHub-compatible anchors (`## C1. <Title>`, `### D1. <Title>`); never duplicate `### Dn.` headings inside issue bodies — link to the top-level decision.
 - Verify all internal and cross-file markdown anchors resolve cleanly before finishing.
 - Never speculate: every kept issue cites a verified code path (and, where tested in Step 4c, an empirical outcome).
@@ -246,8 +307,9 @@ Some findings depend on a framework, SDK, or protocol **default**, not on the co
 - **Session/connection state:** which statements mutate per-connection state (`USE`/session variables) and therefore serialise or race across multiplexed requests.
 - **Persistence-engine limits:** transaction size caps, memory thresholds that switch the engine into a degraded mode, disk-full behaviour, delete-by-range cost per row.
 - **Concurrency primitives:** whether a `Notified`/`Watcher`-style primitive requires `enable()` before awaiting to not miss a notification; whether a timeout aborts or detaches the inner future.
+- **Visibility versus readiness:** when a status, height, cursor, or version becomes visible, which dependent reads are already safe, and which become safe only after a later step (apply, commit, fsync, index). Record the question as an experiment when the library or protocol docs are the only source.
 
-Each probe is written so it can be run as a self-contained scratch test (`E<n>`), and its result is recorded in `04-experiments.md` like any other experiment.
+Each probe is written so it can be run as a self-contained scratch test (`E<n>`), its result is recorded in `04-experiments.md` like any other experiment, and a confirmed probe's files stay in `tests/<issue-id>/`.
 
 ---
 

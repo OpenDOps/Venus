@@ -1,5 +1,6 @@
 <!--
 Write the review in chunks, then merge (report.md §1a):
+  review-part0.md = the title and the four specification sections, only when the specification was audited (../spec-audit.md §10)
   review-part1.md = from here through the end of the Decisions block (first CHUNK marker below)
   review-part2.md = the Issues block: summary table, fix order, issue sections (second CHUNK marker;
                     split into review-part2a/2b by severity band when it outgrows ~250 lines)
@@ -11,9 +12,36 @@ which also checks every anchor and removes the parts. Delete these comments and 
 
 # <Topic> review
 
-This review checks [<doc>](<relative-path>) (<scope>) against its implementation (<YYYY-MM-DD>) using `<design-code-review-v2 | security-audit-review>`. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <…>).
+<Only when the specification was audited (PR, diff, or `--spec-audit`), before everything else. After a `stop` the review ends with the fourth section.
 
-**Method.** <Design review: static read + edge-case verification tests run / suites not run. Security review: scanners run with versions, hunter and verifier counts, what was not covered (dynamic testing is a standing gap)>. Rechecked and found clean: <areas verified clean>. <Sibling-review linking note or "Blind run: sibling reviews were not read.">
+## Specification changes
+
+| # | Document / section | Change | Before → after | Declared in |
+| --- | --- | --- | --- | --- |
+| I1 | <doc § section> | added / edited / removed / moved | "<before>" → "<after>" | <description, issue, commit, dated note, or —> |
+
+## Specification divergence
+
+| # | Rule | Sources that disagree | Relation | Touched by the code | What follows |
+| --- | --- | --- | --- | --- | --- |
+| V1 | R4 <short rule> | S1 "<quote>" / S4 "<quote>" | contradicts / amends / stale / undecidable / adds (inferred) | `<file::fn>` or — | <question, proposal, or note> |
+
+<Coverage rows that are not `covered` or `n/a`; then the findings on logic, completeness and damage to the original (F1, …). State how many rows were left out as `same` or `covered`.>
+
+## Proposed specification updates
+
+Patch: `<workdir>/01-spec-proposed.patch` (`git apply -p2`). Not applied to the reviewed branch.
+
+| # | Document / section | Proposed text | Why | Basis |
+| --- | --- | --- | --- | --- |
+
+## Specification gate
+
+**Result:** <pass | pass-with-proposals | limited | stop>. <The reasons, the questions for the author, the sources that could not be read.>
+
+This review checks [<doc>](<relative-path>) (<scope>) against its implementation (<YYYY-MM-DD>) using `<design-code-review-v2 | security-audit-review>`. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <…>). Specification: <audited on YYYY-MM-DD, result … | assumed audited | audited on YYYY-MM-DD, changed since: … | limited: intent inferred from code>.
+
+**Method.** <Design review: static read + edge-case verification tests run / suites not run; scratch proofs kept under `.review-work/<stem>/tests/`. Security review: scanners run with versions, hunter and verifier counts, local oracle tests run for confirmed findings a unit or mock test can reach, live probing not run>. <A PR whose author is not a member of the repository: its code was not run — every experiment `Blocked (untrusted author)` — | its code ran only in a container (`--run-untrusted`).> Rechecked and found clean: <areas verified clean>. <Sibling-review linking note or "Blind run: sibling reviews were not read.">
 
 **Code map.**
 
@@ -25,7 +53,7 @@ Code is referenced by file and function name, because line numbers move. **Live*
 
 **Progress (<YYYY-MM-DD>).** Open: C1–C…, H1–H…, M1–M…, L1–L…. Open decisions: D1–D…. Verification experiments: <confirmed> confirmed, <disproved> disproved, <blocked> blocked.
 
-**Status colors.** Every status in this file carries a marker: 🟢 finished — an issue `Done` or `Accepted`, a decision `Taken` or `Closed`; 🟡 in hand or waiting on a choice — an issue `In progress`, `Testing`, `Paused` or `Blocked`, a decision `Open` or `Taken in part`; 🔴 to do — an issue `Open`. The review skills write the markers when the review is assembled; `implement-fixes`, `spec-sync` and anyone who takes a decision by hand keep them current (`status-colors.py <review-file>` corrects them all; `--check` verifies).
+**Status colors.** Every status in this file carries a marker: 🟢 finished — an issue `Done`, `Accepted` or `Overstated`, a decision `Taken` or `Closed`; 🟡 in hand or waiting on a choice — an issue `In progress`, `Testing`, `Paused` or `Blocked`, a decision `Open` or `Taken in part`; 🔴 to do — an issue `Open`. The review skills write the markers when the review is assembled; `implement-fixes`, `spec-sync` and anyone who takes a decision by hand keep them current (`status-colors.py <review-file>` corrects them all; `--check` verifies).
 
 ## Context
 
@@ -43,11 +71,11 @@ One of the two, from `02-context.md`. A design review writes the Domain Context 
 
 ## Decisions
 
-Decisions to make before implementing the fixes that depend on them. All open decisions list the recommended option first. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <design, subplan, plan, readme>). Verdicts follow the decision gate (the skill's `decision-gate.md`, criteria C1–C7): `auto-takeable` decisions are taken with the recommended option in `resolve`; `needs-human` ones wait for a choice. Both matrices are in `.review-work/<review-stem>/05-decisions.md`.
+Decisions to make before implementing the fixes that depend on them. All open decisions list the recommended option first. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <design, subplan, plan, readme>). Verdicts follow the decision gate (the skill's `decision-gate.md`, criteria C1–C7): `auto-takeable` decisions are already taken with the recommended option and landed by spec sync (in a PR or diff review, as a proposed patch); `needs-human` ones wait for a choice. Both matrices are in `.review-work/<review-stem>/05-decisions.md`.
 
 | # | Question | Options | Issue | Verdict | Status |
 | --- | --- | --- | --- | --- | --- |
-| [D1](#d1-<slug>) | <Decision question?> | <Recommended option> (recommended) · <Alternative option> | [C1](#c1-<slug>) | auto-takeable | 🟡 Open |
+| [D1](#d1-<slug>) | <Decision question?> | <Recommended option> (recommended) · <Alternative option> | [C1](#c1-<slug>) | auto-takeable | 🟢 Taken (auto), option A, <YYYY-MM-DD> |
 | [D2](#d2-<slug>) | <Decision question?> | <Recommended option> (recommended) · <Alternative option> | [M3](#m3-<slug>) | needs-human (C1: amends R9) | 🟡 Open |
 
 ### D1. <Decision title>
@@ -98,7 +126,7 @@ Ordered by severity. Role tags: `Architect`, `Security`, `Performance`, `Cross-r
 2. **H1.** <Why next.>
 3. **M1**, **L1.** <Remaining order and dependencies.>
 
-The order is the reviewer's, by risk and dependency. It is the tie-break between fixes that are ready together and the baseline of the schedule `implement-fixes` computes from the code; it is not the order the fixes run in. An item in hand or finished carries the same marker on its dated marker: 🟡 `**In progress** since YYYY-MM-DD`, 🟡 `**Testing** since YYYY-MM-DD`, 🟢 `**Done on YYYY-MM-DD** (commit `<sha>`)`.
+The order is the reviewer's, by risk and dependency. It is the tie-break between fixes that are ready together and the baseline of the schedule `implement-fixes` computes from the code; it is not the order the fixes run in. An item in hand or finished carries the same marker on its dated marker: 🟡 `**In progress** since YYYY-MM-DD`, 🟡 `**Testing** since YYYY-MM-DD`, 🟢 `**Done on YYYY-MM-DD** (commit `<sha>`)`, 🟢 `**Overstated on YYYY-MM-DD** (<the reason>)`.
 
 ---
 
@@ -107,6 +135,10 @@ The order is the reviewer's, by risk and dependency. It is the tie-break between
 **Severity:** Critical. **Role:** Cross-role. **When:** Live. **Status:** 🔴 Open. [Back to summary](#<topic>-review)
 
 **Where:** [<spec section>](<relative-path>) (<quoted rule>); rules <R7>, <R12> from the register. Code: `<fn_a>`, `<fn_b>` in [<file>](<relative-path>). <A reuse issue lists every copy here, each tagged `delegates` or `independent`, and names the one implementation or says there is none.>
+
+**Reach.** <The production callers and the tests that reach the code the fix changes. A production path, or a test path, keeps the issue eligible. Test hardening and test fixes stay eligible when a test reaches the code. When neither a production path nor a test reaches it, the status is `Overstated` and this line names the callers and tests that were checked.>
+
+**Fix cost.** <The new branches, state, locks, helpers and error paths the fix would add, against those already in the functions named in Where. A performance win is named only with a measurement. When the win is small and the complexity at least doubles, the status is `Overstated` and this line holds both counts.>
 
 **Affects.** <What breaks for users, operators, durability, or availability.>
 
@@ -128,7 +160,7 @@ sequenceDiagram
 
 1. <Concrete change 1.>
 2. <Concrete change 2.>
-3. **Test:** <Proving test (or experiment E1) and assertion that fails without the fix.>
+3. **Test:** kind `<negative|pin|measure|blocked|none>`. Input: `<the input that hits the defect>`. Assertion: `<what fails on the reviewed code>`. Observed: `<exact failure, or blocked with the missing harness>` (experiment E1). Scratch proof: `.review-work/<stem>/tests/<issue-id>/` when one ran. After the fix: `<the post-fix expectation>`.
 
 **Trade-offs.** <Cost or edge case of the fix.>
 
@@ -144,11 +176,11 @@ Between the issues and the verification material, the sections a skill adds: a d
 
 ## Verification experiments
 
-A design review: edge-case tests derived from the Domain Context Profile and executed during the review to confirm or disprove hypotheses (scratch tests removed after running unless `--keep-tests`). A security review: the static pass (scanner, rules, hits triaged into true positives, false positives, needs-validation).
+A design review: edge-case tests derived from the Domain Context Profile and executed during the review to confirm or disprove hypotheses. Scratch proofs stay under `.review-work/<stem>/tests/<issue-id>/`; the checkout is not edited. A security review: the static pass (scanner, rules, hits triaged into true positives, false positives, needs-validation) and the local oracle tests of Phase 3b; live probing is a standing gap.
 
 | # | Target / Issue | Edge-case test | Outcome | Observed result |
 | --- | --- | --- | --- | --- |
-| E1 | C1 | <Minimal input / scenario tested> | Confirmed / Disproved / Blocked | <Exact observed failure, pass reason, or blocker> |
+| E1 | C1 | <Minimal input / scenario tested>; scratch proof `tests/C1/` | Confirmed / Disproved / Blocked | <Exact observed failure, pass reason, or blocker> |
 | E2 | L2 | Pin experiment, mutation worktree at base `<sha>`: <one-line mutation — file, function, old → new>; `<command>` | Confirmed | Unpinned: no test failed under the mutation; the fix leaves a pin test |
 
 <One line after the table when pin experiments ran: the mutation worktree was removed (or kept by `--keep-tests` at `<path>`); the checkout was not edited.>

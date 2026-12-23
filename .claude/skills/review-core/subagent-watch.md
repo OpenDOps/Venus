@@ -34,6 +34,7 @@ When the parent spawns a wave of background subagents, it writes (or updates) `<
 review architect	a99cee84	/tmp/.../a99cee84.output	<workdir>/03-architect.md	active
 review security	a1c0f4dc	/tmp/.../a1c0f4dc.output	<workdir>/03-security.md	active
 review performance	a799a921	/tmp/.../a799a921.output	<workdir>/03-performance.md	active
+review ordering	a0b1c2d3	/tmp/.../a0b1c2d3.output	<workdir>/03-ordering.md	active
 ```
 
 Immediately start **one** watcher via the `Monitor` tool:

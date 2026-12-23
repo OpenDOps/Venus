@@ -2,10 +2,10 @@
 
 One module, two entry points:
 
-- **Automatic** — Step 7 of a review skill ([design-code-review-v2](../design-code-review-v2/SKILL.md), [security-audit-review](../security-audit-review/SKILL.md)), after the review file is written, when `review` / `audit` runs with `--autofix-specs`. It applies the **auto-takeable** decisions with their recommended option. Those decisions passed the gate, so they contradict no plan: the run is **additions, not rule changes** — new sentences, rows, Do-not lines, interface additions, and the lower-level amendments the verdicts listed.
+- **Automatic** — Step 7 of a review skill ([design-code-review-v2](../design-code-review-v2/SKILL.md), [security-audit-review](../security-audit-review/SKILL.md)), and of every autotake: `review`, `audit`, `resolve` for the auto-takeable decisions it takes, `recheck` when a re-gated decision is taken, and a rereview beside `implement-fixes`. It runs as soon as those decisions are marked `Taken (auto)`. `--autofix-specs` is not required. It applies the **auto-takeable** decisions with their recommended option. Those decisions passed the gate, so they contradict no plan: the run is **additions, not rule changes** — new sentences, rows, Do-not lines, interface additions, and the lower-level amendments the verdicts listed.
 - **Manual** — the standalone `spec-sync` skill ([`../spec-sync/SKILL.md`](../spec-sync/SKILL.md)), or the `sync` mode of a review skill, after decisions were **taken by hand** (`--decision`, or a status edit in the review file). It applies every decision whose status is `Taken`, with the option that was chosen — including level-1 amendments, because a person decided them.
 
-Both entry points run the procedure below and write the same artifact. Code is never touched; the review's issues are never touched.
+Both entry points run the procedure below and write the same artifact. Code is never touched; the review's issues are never touched. An issue whose status is `Overstated` produces no document edit, the same as `Accepted`.
 
 ## 1. Inputs
 
@@ -16,11 +16,12 @@ Both entry points run the procedure below and write the same artifact. Code is n
 ## 2. Scope and safety rules
 
 - **Apply only decisions with status `Taken`, each with its recorded option.** An open decision is never applied. A `Taken` decision without a recorded option is asked for, never guessed.
+- **Patch only in a PR or diff review.** When `change/state.json` exists in the work directory, the documents belong to someone else's branch. Apply the edits to the copies in `change/specs/proposed/` (add a missing document with `scripts/collect-change.py <workdir> spec <path>`, then `propose`), run `scripts/collect-change.py <workdir> patch`, and write *landed in the proposed patch* where this module says *landed*. The documents of the checkout stay as they are, on the manual path too, until the user asks for the patch to be applied: then check that the branch of the change is checked out and run `git apply -p2 <workdir>/01-spec-proposed.patch`.
 - **Automatic path: additions only.** Allowed relations are `restores` (no design text change), `strengthens`, `adds`, additive interface changes, and an `amends` at levels 2–4 **that the verdict listed**. A level-1 `amends` on this path means the verdict was wrong: stop, report it, change nothing.
 - **Manual path: the chosen option's relations, all of them**, including a level-1 `amends`. Show every planned level-1 rewrite to the user before applying it unless the user has already said to go ahead.
-- **Never edit:** code; the review's issues; a plan `gate` or `exit` rule — unless the chosen option explicitly amends that gate, which only the manual path may do, and then the gate row gets a dated note and the artifact says so.
+- **Never edit:** code; the review's issues; a plan `gate` or `exit` rule — unless the chosen option explicitly amends that gate, which only the manual path may do, and then the gate row gets a dated note and the artifact says so. An issue whose status is `Overstated` or `Accepted` produces no document edit.
 - **Never edit a rule the decision does not touch.** The option notes are the whole edit list; a rule not in them stays as it is, even when the text nearby looks wrong (that is a finding for the next review, not a sync edit).
-- **Every edit carries the decision id and the date**, in the document's existing dated-note style; when it has none, `(Dn, YYYY-MM-DD)`.
+- **Every edit states the new behaviour in the document's own words.** Review decision ids (`D4`, `R-D2`) stay in the review file, the register, and `06-spec-sync.md`. They are not written into the document. A dated note is allowed when the document already keeps history; the note still omits the decision id.
 - **Never delete a rule silently.** The previous wording is recorded in the artifact (`before`); the document states the new rule, with a dated note when the document's style keeps history (step plans) and without one when it is a living design that states the current rule.
 - **Edit the design first, then every document that restates the rule** (subplan, plan, README), found by searching each document for the rule's key terms. A stale restatement is a defect of the sync: re-run the search at the end.
 
@@ -34,8 +35,8 @@ Both entry points run the procedure below and write the same artifact. Code is n
    | --- | --- | --- | --- |
    | `restores` | unchanged | a plan *Done/Shipped* line that claims the behaviour gets a dated note that the code does not do it yet (issue ids) | unchanged |
    | `strengthens` | one sentence next to the rule, stating the stricter condition; a Do-not line when it is a prohibition | the restatements get the same sentence | same id, note `strengthened by Dn` |
-   | `adds` | one sentence where sibling rules live; a table row when rules of that kind live in a table; a Do-not line when it is a prohibition | the plan step gets a dated bullet (`After the audit (date; Dn): …`); the README gets its operator line | **new row**, next id, level 1 |
-   | `amends` (levels 2–4, automatic path) | unchanged | the line is rewritten with a dated amendment note (`Amended YYYY-MM-DD (Dn): …`) | same id, note `amended by Dn (level n)`, `before` recorded |
+   | `adds` | one sentence where sibling rules live; a table row when rules of that kind live in a table; a Do-not line when it is a prohibition | the plan step gets a dated bullet that states the new behaviour; the README gets its operator line | **new row**, next id, level 1 |
+   | `amends` (levels 2–4, automatic path) | unchanged | the line is rewritten; a dated amendment note may stay when the document keeps history, without the decision id | same id, note `amended by Dn (level n)`, `before` recorded |
    | `amends` (level 1, manual path only) | the rule's sentence is rewritten to the new rule | every restatement in lower levels is rewritten the same way | same id, note `amended by Dn (level 1)`, `before` recorded |
    | interface (additive) | the interface definition gains the parameter, field, or value | every document that lists the interface | same id (interface rule), note |
 
@@ -48,8 +49,8 @@ Both entry points run the procedure below and write the same artifact. Code is n
    ```
    ## Applied
    | decision | status / option | relation | file | section | before → after (gist) | register |
-   | D2 | Taken (auto) / o1 | adds | design.md | #limits | — → "a peer-supplied position never raises the bound past … (D2, 2026-12-06)" | R31 added |
-   | D3 | Taken (auto) / o1 | amends (level 2) | subplan.md | #compaction | "nothing is compacted before the archive" → "the cold table is compacted by its floor … Amended 2026-12-06 (D3)" | R44 amended |
+   | D2 | Taken (auto) / o1 | adds | design.md | #limits | — → "a peer-supplied position never raises the bound past …" | R31 added |
+   | D3 | Taken (auto) / o1 | amends (level 2) | subplan.md | #compaction | "nothing is compacted before the archive" → "the cold table is compacted by its floor …" | R44 amended |
 
    ## No document change
    | decision | reason |
@@ -64,9 +65,9 @@ Both entry points run the procedure below and write the same artifact. Code is n
 
 ## 4. What "addition, not rule change" looks like
 
-- A sentence added next to the rule it strengthens: "…; a peer-supplied value never moves the bound past that ceiling (D2, 2026-12-06)."
+- A sentence added next to the rule it strengthens: "…; a peer-supplied value never moves the bound past that ceiling."
 - A new row in an existing table (a restore table, a policy table), a new Do-not line, a new value in an enumerated list of reasons.
-- A dated bullet under a plan step ("After the audit (date; Dn): …"); the step's *Done/Shipped* text stays as the record of what shipped.
+- A dated bullet under a plan step that states the new behaviour; the step's *Done/Shipped* text stays as the record of what shipped.
 - A dated amendment inside a lower-level sentence, only when the verdict listed it.
 - The interface definition gains an optional parameter and every list of it is updated.
 
