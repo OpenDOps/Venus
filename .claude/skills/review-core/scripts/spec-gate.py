@@ -2,19 +2,34 @@
 """spec-gate.py: compute the gate of a specification audit from its tables.
 
     spec-gate.py <workdir> compute [--specs <file>...]
-        read 01-spec-sources.md and 01-spec-matrix.md, check that they are complete, and write the
-        result into 01-spec-gate.md. --specs names the audited documents in `docs` mode, so that a
-        later review can tell whether they changed. Anything below the marker line of an existing
-        01-spec-gate.md (the questions and the answers) is kept.
+        read 01-spec-sources.md, 01-spec-matrix.md (divergence, coverage, side effects, assessment)
+        and 01-spec-proposed.md, check that they are complete, and write the result into
+        01-spec-gate.md: the gate, the conclusions of the changes, the audited specifications.
+        --specs names the audited documents in `docs` mode, so that a later review can tell whether
+        they changed. Anything below the marker line of an existing 01-spec-gate.md (the questions
+        and the answers) is kept.
     spec-gate.py <workdir> stale
         was the specification audited, and has it changed since?
 
-The result is computed, never asserted:
+The gate is computed, never asserted:
 
     stop                  a significant contradiction, or an important touched rule nobody can decide
     limited               no changed code is covered by a stated rule: intent is only inferred
-    pass-with-proposals   gaps, stale lines, insignificant contradictions, unread sources
+    pass-with-proposals   gaps, stale lines, insignificant contradictions, unread sources, open side effects
     pass                  nothing to report
+
+In `pr` and `diff` mode every change to a rule — a divergence row that `adds`, `amends` or
+`contradicts`, and every proposal — has an assessment row (problem, benefit, risk, side effects), and
+its conclusion is derived from it:
+
+    Undesirable          high risk, benefit not shown       you decide; an alternative is proposed
+    Risky                high risk, benefit shown           you decide; mitigations are listed
+    Conditional          low risk, a side effect still open  close the side effect first
+    Desirable            low risk, benefit shown            accept
+    Neutral / unproven   low risk, benefit not shown        accept, but say so
+
+A conclusion never stops the review: stop means the intent is unknown; a clear but bad idea can
+still be reviewed. A change read only from the code is marked `(unconfirmed)`.
 
 Exit codes of `compute`: 0 the review may start (pass, pass-with-proposals, limited), 1 stop,
 2 the tables are incomplete. Exit codes of `stale`: 0 audited and unchanged, 1 changed since, 2 not
@@ -35,8 +50,21 @@ BASES = {"stated", "inferred"}
 STATUSES = {"covered", "contradicted", "uncovered", "unimplemented", "n/a"}
 KINDS = {"code", "claim", "spec"}
 SOURCE_STATES = {"read", "unread", "not a spec"}
+BENEFITS = {"shown", "claimed", "none"}
+RISKS = {"high", "low"}
+EFFECT_STATUSES = {"safe", "rule added", "check in code", "ask author"}
+OPEN_EFFECTS = {"check in code", "ask author"}
+ASSESSED = {"adds", "amends", "contradicts"}
+FOLLOWS = {"Undesirable": "you decide; an alternative is proposed",
+           "Risky": "you decide; mitigations are listed",
+           "Conditional": "close the side effect first",
+           "Desirable": "accept",
+           "Neutral / unproven": "accept, but say so"}
 MATRIX = ("id", "rule", "relation", "basis", "touched", "important", "declared")
 COVERAGE = ("id", "item", "kind", "files", "rule", "status")
+EFFECTS = ("id", "change", "affects", "what changes", "status")
+ASSESS = ("change", "problem", "benefit", "risk", "side effects")
+PROPOSALS = ("id", "why (row)")
 MUST_COVER = ("code", "interface", "config")
 MARKER = "<!-- computed above by spec-gate.py; write below this line -->"
 EMPTY = ("", "—", "-", "–", "no", "none")
@@ -72,6 +100,12 @@ def word(value):
     return value.strip().strip("*`").lower()
 
 
+def lead(value, options):
+    """The known value a cell starts with (`rule added — R12` is `rule added`), or `` when none is."""
+    text = word(value)
+    return next((o for o in sorted(options, key=len, reverse=True) if text == o or text.startswith(o + " ")), "")
+
+
 def is_set(value):
     return word(value) not in EMPTY
 
@@ -89,12 +123,59 @@ def change_state(workdir):
     return json.loads(raw) if raw else None
 
 
-def evaluate(sources, matrix, coverage, state):
-    """(errors, stops, proposals, notes, result)."""
-    errors, stops, proposals, notes = [], [], [], []
+def conclude(benefit, risk, open_effects):
+    if risk == "high":
+        return "Risky" if benefit == "shown" else "Undesirable"
+    if open_effects:
+        return "Conditional"
+    if benefit == "shown":
+        return "Desirable"
+    return "Neutral / unproven"
+
+
+def evaluate(sources, matrix, coverage, assessment, effects, proposal_rows, state):
+    """(errors, stops, proposals, notes, conclusions, result)."""
+    errors, stops, proposals, notes, conclusions = [], [], [], [], []
     basis_of = {}
+
+    # Side effects: what a change does to a rule, a component or a user that it does not name.
+    effect_of = {}
+    for row in effects:
+        sid, status = row["id"], lead(row["status"], EFFECT_STATUSES)
+        label = "%s (%s)" % (sid, row["affects"])
+        if not re.match(r"^S\d+$", sid):
+            errors.append("side effect `%s`: ids are S1, S2, …" % sid)
+        if not status:
+            errors.append("%s: status is one of %s, not `%s`" % (label, ", ".join(sorted(EFFECT_STATUSES)), row["status"]))
+            continue
+        if not re.findall(r"[VP]\d+", row["change"]):
+            errors.append("%s: `change` cites no V or P row" % label)
+            continue
+        effect_of[sid] = (row, status in OPEN_EFFECTS)
+        if status in OPEN_EFFECTS:
+            proposals.append("%s: side effect `%s` on %s — %s" % (label, status, row["affects"], row["what changes"]))
+
+    # Assessments: problem, benefit, risk and side effects of each change, keyed by the row it assesses.
+    assessed = {}
+    for row in assessment:
+        ids = re.findall(r"[VP]\d+", row["change"])
+        if not ids:
+            errors.append("assessment `%s` cites no V or P row" % row["change"])
+            continue
+        benefit, risk = lead(row["benefit"], BENEFITS), lead(row["risk"], RISKS)
+        if not benefit:
+            errors.append("assessment %s: benefit is `shown`, `claimed` or `none`, not `%s`" % (ids[0], row["benefit"]))
+        if not risk:
+            errors.append("assessment %s: risk is `high` or `low`, not `%s`" % (ids[0], row["risk"]))
+        sids = re.findall(r"S\d+", row["side effects"])
+        for sid in sids:
+            if sid not in effect_of:
+                errors.append("assessment %s: cites %s, which has no side-effects row" % (ids[0], sid))
+        for cid in ids:
+            assessed[cid] = (benefit, risk, sids, row["problem"])
+
     for row in matrix:
-        rid, relation, basis = row["id"], word(row["relation"]), word(row["basis"])
+        rid, relation, basis = row["id"], lead(row["relation"], RELATIONS), lead(row["basis"], BASES)
         touched, important, declared = (is_set(row[k]) for k in ("touched", "important", "declared"))
         label = "%s (%s)" % (rid, row["rule"])
         if relation not in RELATIONS:
@@ -123,10 +204,21 @@ def evaluate(sources, matrix, coverage, state):
             proposals.append("%s: inferred from code only, `unconfirmed`" % label)
         elif relation == "amends":
             notes.append("%s: declared amendment (%s)" % (label, row["declared"]))
+        if relation in ASSESSED and state and rid not in assessed:
+            errors.append("%s: a rule the change adds, amends or contradicts has no assessment row" % label)
+        if rid in assessed:
+            benefit, risk, sids, problem = assessed[rid]
+            if important and risk == "low":
+                errors.append("%s: an important rule is high risk; the assessment says low" % label)
+            open_effects = [s for s in sids if s in effect_of and effect_of[s][1]]
+            conclusion = conclude(benefit, risk, open_effects)
+            if basis == "inferred":
+                conclusion += " (unconfirmed)"
+            conclusions.append([rid, row["rule"], problem, benefit, risk, sids, open_effects, conclusion])
 
     patterns, code_rows, stated_rows = [], 0, 0
     for row in coverage:
-        cid, kind, status = row["id"], word(row["kind"]), word(row["status"])
+        cid, kind, status = row["id"], lead(row["kind"], KINDS), lead(row["status"], STATUSES)
         label = "%s (%s)" % (cid, row["item"])
         if kind not in KINDS or status not in STATUSES:
             errors.append("%s: kind `%s` / status `%s` is not known" % (label, kind, status))
@@ -147,10 +239,23 @@ def evaluate(sources, matrix, coverage, state):
         elif status == "contradicted":
             notes.append("%s: the code breaks %s; a candidate finding for the review" % (label, ", ".join(rules)))
 
+    # Proposals: each is assessed through the row it comes from, or by its own assessment row (P<n>).
+    for row in proposal_rows:
+        pid = row["id"]
+        why = re.findall(r"[VPFK]\d+", row["why (row)"])
+        if pid in assessed:
+            benefit, risk, sids, problem = assessed[pid]
+            open_effects = [s for s in sids if s in effect_of and effect_of[s][1]]
+            conclusions.append([pid, "proposal: " + row.get("text", row.get("section", ""))[:80], problem, benefit, risk,
+                                sids, open_effects, conclude(benefit, risk, open_effects)])
+        elif state and not any(w in assessed for w in why):
+            errors.append("%s: a proposal has no assessment; its `why (row)` cites %s, none of them assessed" % (
+                pid, ", ".join(why) or "nothing"))
+
     for row in sources:
-        status = word(row["state"])
+        status = lead(row["state"], SOURCE_STATES)
         if status not in SOURCE_STATES:
-            errors.append("source %s: state is `read`, `unread` or `not a spec`, not `%s`" % (row["id"], status))
+            errors.append("source %s: state is `read`, `unread` or `not a spec`, not `%s`" % (row["id"], row["state"]))
         elif status == "unread":
             proposals.append("source %s (%s): could not be read, so nothing was compared with it" % (row["id"], row["source"]))
 
@@ -170,7 +275,7 @@ def evaluate(sources, matrix, coverage, state):
         result = "pass-with-proposals"
     else:
         result = "pass"
-    return errors, stops, proposals, notes, result
+    return errors, stops, proposals, notes, conclusions, result
 
 
 def digest(path):
@@ -183,25 +288,29 @@ def digest(path):
 
 def cmd_compute(workdir, args):
     state = change_state(workdir)
-    texts = {name: read(workdir, name) for name in ("01-spec-sources.md", "01-spec-matrix.md")}
-    missing = [name for name, text in texts.items() if text is None]
+    names = ("01-spec-sources.md", "01-spec-matrix.md", "01-spec-proposed.md")
+    texts = {name: read(workdir, name) for name in names}
+    missing = [name for name in names[:2] if texts[name] is None]
     if missing:
         print("incomplete: missing %s" % ", ".join(missing))
         return 2
     sources = pick(tables(texts["01-spec-sources.md"]), ("id", "source", "state"))
     found = tables(texts["01-spec-matrix.md"])
     matrix, coverage = pick(found, MATRIX), pick(found, COVERAGE)
-    errors = []
+    assessment, effects = pick(found, ASSESS) or [], pick(found, EFFECTS) or []
+    proposal_rows = (pick(tables(texts["01-spec-proposed.md"]), PROPOSALS) or []) if texts["01-spec-proposed.md"] else []
+    pre = []
     if not sources:
-        errors.append("01-spec-sources.md has no source rows")
+        pre.append("01-spec-sources.md has no source rows")
     if matrix is None or (not matrix and not state):
-        errors.append("01-spec-matrix.md has no divergence rows")
+        pre.append("01-spec-matrix.md has no divergence rows")
     if state and not coverage:
-        errors.append("01-spec-matrix.md has no coverage rows")
+        pre.append("01-spec-matrix.md has no coverage rows")
     if not state and not args.specs:
-        errors.append("`docs` mode needs --specs, the audited documents")
-    more, stops, proposals, notes, result = evaluate(sources or [], matrix or [], coverage or [], state)
-    errors += more
+        pre.append("`docs` mode needs --specs, the audited documents")
+    errors, stops, proposals, notes, conclusions, result = evaluate(
+        sources or [], matrix or [], coverage or [], assessment, effects, proposal_rows, state)
+    errors = pre + errors
     if errors:
         print("incomplete")
         for line in errors:
@@ -215,18 +324,27 @@ def cmd_compute(workdir, args):
         specs = [(os.path.abspath(p), digest(p)) for p in args.specs]
     out = ["<!--", "step:    1h", "role:    parent", "status:  complete",
            "date:    %s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-           "inputs:  01-spec-sources.md, 01-spec-matrix.md", "-->", "", "# Specification gate", "",
+           "inputs:  01-spec-sources.md, 01-spec-matrix.md, 01-spec-proposed.md", "-->", "", "# Specification gate", "",
            "**Result:** %s" % result, ""]
     for title, lines in (("Stops the review", stops), ("Proposals and gaps", proposals), ("Notes", notes)):
         if lines:
             out += ["## " + title, ""] + ["- " + line for line in lines] + [""]
+    if conclusions:
+        out += ["## Change conclusions", "",
+                "| change | rule | problem | benefit | risk | side effects | conclusion | what follows |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for rid, rule, problem, benefit, risk, sids, open_effects, conclusion in conclusions:
+            effects = ", ".join(s + (" (open)" if s in open_effects else "") for s in sids) or "—"
+            out.append("| %s | %s | %s | %s | %s | %s | **%s** | %s |" % (
+                rid, rule, problem or "—", benefit, risk, effects, conclusion, FOLLOWS[conclusion.replace(" (unconfirmed)", "")]))
+        out.append("")
     out += ["## Audited specifications", "", "| Specification | sha1 |", "| --- | --- |"]
     out += ["| `%s` | %s |" % row for row in specs] + ["", MARKER]
     old = read(workdir, "01-spec-gate.md") or ""
     tail = old.split(MARKER, 1)[1] if MARKER in old else "\n\n## Questions for the author\n\nNone yet.\n\n## Answers\n\nNone yet.\n"
     with open(os.path.join(workdir, "01-spec-gate.md"), "w", encoding="utf-8") as handle:
         handle.write("\n".join(out) + tail)
-    print("result=%s stops=%d proposals=%d notes=%d" % (result, len(stops), len(proposals), len(notes)))
+    print("result=%s stops=%d proposals=%d notes=%d conclusions=%d" % (result, len(stops), len(proposals), len(notes), len(conclusions)))
     for line in stops:
         print("  stop: " + line)
     return 1 if result == "stop" else 0

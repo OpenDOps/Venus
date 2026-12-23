@@ -1,6 +1,6 @@
 <!--
 Write the review in chunks, then merge (report.md §1a):
-  review-part0.md = the title and the four specification sections, only when the specification was audited (../spec-audit.md §10)
+  review-part0.md = the title and the short "Specification audit" summary, only when the specification was audited (../spec-audit.md §10)
   review-part1.md = from here through the end of the Decisions block (first CHUNK marker below)
   review-part2.md = the Issues block: summary table, fix order, issue sections (second CHUNK marker;
                     split into review-part2a/2b by severity band when it outgrows ~250 lines)
@@ -12,32 +12,11 @@ which also checks every anchor and removes the parts. Delete these comments and 
 
 # <Topic> review
 
-<Only when the specification was audited (PR, diff, or `--spec-audit`), before everything else. After a `stop` the review ends with the fourth section.
+<Only when the specification was audited (PR, diff, or `--spec-audit`), before everything else. The audit itself is in its own file; after a `stop` no review is written (../spec-audit.md §10).
 
-## Specification changes
+## Specification audit
 
-| # | Document / section | Change | Before → after | Declared in |
-| --- | --- | --- | --- | --- |
-| I1 | <doc § section> | added / edited / removed / moved | "<before>" → "<after>" | <description, issue, commit, dated note, or —> |
-
-## Specification divergence
-
-| # | Rule | Sources that disagree | Relation | Touched by the code | What follows |
-| --- | --- | --- | --- | --- | --- |
-| V1 | R4 <short rule> | S1 "<quote>" / S4 "<quote>" | contradicts / amends / stale / undecidable / adds (inferred) | `<file::fn>` or — | <question, proposal, or note> |
-
-<Coverage rows that are not `covered` or `n/a`; then the findings on logic, completeness and damage to the original (F1, …). State how many rows were left out as `same` or `covered`.>
-
-## Proposed specification updates
-
-Patch: `<workdir>/01-spec-proposed.patch` (`git apply -p2`). Not applied to the reviewed branch.
-
-| # | Document / section | Proposed text | Why | Basis |
-| --- | --- | --- | --- | --- |
-
-## Specification gate
-
-**Result:** <pass | pass-with-proposals | limited | stop>. <The reasons, the questions for the author, the sources that could not be read.>
+**Gate:** <pass | pass-with-proposals | limited> — <the reasons on one line>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Each `Risky` or `Undesirable` change, one line: `V3` R4 retry — **Risky**: mitigations in the report.> **Side effects verified here:** <S1 on R9 — verified in Step 4a: <result>; or "none open">. Report: `<workdir>/spec-report.md`.
 
 This review checks [<doc>](<relative-path>) (<scope>) against its implementation (<YYYY-MM-DD>) using `<design-code-review-v2 | security-audit-review>`. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <…>). Specification: <audited on YYYY-MM-DD, result … | assumed audited | audited on YYYY-MM-DD, changed since: … | limited: intent inferred from code>.
 

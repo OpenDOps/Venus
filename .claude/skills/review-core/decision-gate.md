@@ -151,3 +151,19 @@ A verdict of `auto-takeable` is not the take. **Autotake** is the act that follo
 **In a PR or diff review** ([spec-audit.md](spec-audit.md) §1, modes `pr` and `diff`) the same decisions are taken, and spec sync writes them into the proposed patch instead of the documents ([spec-sync.md](spec-sync.md) §2). An option that touches a rule whose basis is `inferred` fails C7: nobody has confirmed that rule.
 
 A rereview of refindings, or of issues a review held for a follow-up review, runs this same gate and this same autotake. Every auto-takeable decision is taken and spec-synced. Every issue that needs no remaining `needs-human` decision is written into the review file that `implement-fixes` is running, with a Fix the run can brief, and placed on a related wave. Needs-human decisions, and the issues that follow them, stay in the rereview file. The fix run does not stop.
+
+## 9. Specification additions — auto-takeable iff A1–A5 hold
+
+A **specification addition** is a rule proposed for the documents and nothing else: no code changes with it, so it never blocks a fix. It is not a `D` decision. It is gated the same way, in the specification report ([spec-audit.md](spec-audit.md) §9–§10), as `SD1`, `SD2`, … An option of a `D` decision that adds a rule is still gated by C1–C7, and its addition lands through spec sync as before. Most bare additions fail C7, which wants an experiment or a restored rule; A1–A5 replace that evidence with the assessment of the change ([spec-audit.md](spec-audit.md) §6).
+
+**A1 — Only adds.** No existing rule changes meaning. The addition is a new sentence, row, Do-not line or interface element beside rules that stay as they are.
+
+**A2 — Contradicts nothing.** No rule at any level, no taken or open decision, and no other addition in the same batch. Its matrix row is `adds`, never `contradicts`; its option note names every rule it shares terms or data with and says `compatible` or `—` for each.
+
+**A3 — No security, architecture or interface change.** It weakens no rule on authority, validation, fencing or secrets. It moves no layer, ownership split, data model or deployment shape. An interface rule only gains an optional parameter, a field or a value.
+
+**A4 — Low risk, no open side effect.** Its assessment says `low`, and every side effect of the change is `safe` or `rule added` — never `check in code` or `ask author`.
+
+**A5 — Stated.** A source states it in words. An addition known only from the code (`basis` `inferred`) is **taken too**, as `Taken (auto), unconfirmed`: it describes the code, it does not justify it, and it can never prove the code right ([spec-audit.md](spec-audit.md) §3). The sentence lands with `(unconfirmed)` after it.
+
+Evaluate in order and stop at the first failure; the verdict records the failed criterion and the row that shows it, like a `D` verdict. Every `auto-takeable` addition is taken by the autotake of §8: `Taken (auto)` or `Taken (auto), unconfirmed`, the date and the verdict are written into the specification report's SD table, and spec sync lands it — into the documents, or into the proposed patch of a PR or diff review ([spec-sync.md](spec-sync.md) §1). A `needs-human (An)` addition stays `Open` in the report; a person takes it, and `implement-fixes` treats an issue that waits on it as waiting on an open decision.

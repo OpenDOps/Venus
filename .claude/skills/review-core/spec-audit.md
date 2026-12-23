@@ -51,12 +51,12 @@ All in the review's work directory ([rule-register.md](rule-register.md) §0), e
 | 1b Sources | read every source; decide its priority; add specs found on the way with `collect-change.py <workdir> spec <path>` | `01-spec-sources.md` |
 | 1c Inventory | every rule the change adds, edits or removes in a document (§5) | `01-spec-inventory.md` |
 | 1d Rules | extend the rule register with the touched rules, their source and their basis | `01-rules.md` |
-| 1e Divergence | rule × source matrix, then coverage of the change (§6) | `01-spec-matrix.md` |
+| 1e Divergence | rule × source matrix, then coverage of the change, then the side effects and the assessment of every change (§6) | `01-spec-matrix.md` |
 | 1f Checks | logic, completeness, damage to the original (§7) | `01-spec-findings.md` |
-| 1g Proposal | the updates the specification needs (§9) | `01-spec-proposed.md`, `01-spec-proposed.patch` |
-| 1h Gate | `scripts/spec-gate.py <workdir> compute` (§8), then the questions for the author | `01-spec-gate.md` |
+| 1g Proposal | the updates the specification needs (§9), each gated as a specification decision `SD` | `01-spec-proposed.md`, `01-spec-proposed.patch` |
+| 1h Gate | `scripts/spec-gate.py <workdir> compute` (§8): the gate and the conclusions of the changes; then the questions for the author and the specification report (§10) | `01-spec-gate.md`, `spec-report.md` |
 
-`docs` mode has no change: 1a and 1c are skipped, the coverage table is left out, and the gate names the documents: `compute --specs <file>…`.
+`docs` mode has no change: 1a and 1c are skipped, the coverage, side-effects and assessment tables are left out (nothing changed to assess), and the gate names the documents: `compute --specs <file>…`.
 
 These steps run on the parent. For a large document set the reading of 1b may be split over read-only agents named `spec read <source>`; the matrix, the checks and the gate stay on the parent.
 
@@ -109,6 +109,35 @@ One row per rule, not per file: `| id | file | section | change | before | after
 
 `covered` is a first reading, not a verdict. The review still checks the code.
 
+**Side effects.** What a change does that it does not name. One row per rule, component or user it touches without saying so, in the same file:
+
+```
+## Side effects
+| id | change | affects | what changes | status |
+| --- | --- | --- | --- | --- |
+| S1 | V1 | R9 store load | three times the retries reach the store | check in code |
+```
+
+`change` cites the `V` row. `status` is `safe` (with the reason), `rule added` (a proposal states it), `check in code` (the review verifies it in its verification step — it is never put into a role brief, whose reader must not receive a suspicion) or `ask author`. The search covers the rules that share the change's terms or data, its direct callers and readers, and the operators and users of the behaviour.
+
+**Assessment.** Every change is assessed — each `V` row that `adds`, `amends` or `contradicts`, and each proposal no such row covers (keyed `P<n>`):
+
+```
+## Assessment
+| change | problem | benefit | risk | side effects |
+| --- | --- | --- | --- | --- |
+| V1 | "the store is overwhelmed under load" — description, 2nd paragraph | shown — E1: 503 → 429 under 3× load | low | S1 |
+```
+
+| Column | Value |
+| --- | --- |
+| `problem` | the problem the change solves and where it is named, or `—` |
+| `benefit` | `shown` (a test, a measurement, a traced failure it fixes), `claimed` (a source says so and nothing shows it), `none` |
+| `risk` | `high` when the rule is `important`, when the change is hard to undo (a stored format, a public interface, data) or when it can harm other work; otherwise `low`. An `important` rule is always `high` |
+| `side effects` | the `S` rows, or `—` |
+
+The script derives the conclusion from these cells (§8) and refuses a change without a row. A change read only from the code gets `(unconfirmed)` after its conclusion.
+
 ## 7. Checks on the specification
 
 On the original, the changed and the proposed text together. Each finding is `F1`, `F2`, … in `01-spec-findings.md`, with the rules, the quotes, a scenario that shows it, and the matrix row it became.
@@ -126,22 +155,34 @@ Computed by `spec-gate.py`, never asserted. Incomplete tables (exit 2) are finis
 | Result | When | What follows |
 | --- | --- | --- |
 | `pass` | nothing to report | the review runs |
-| `pass-with-proposals` | gaps, stale lines, inferred rules, unread sources, or a contradiction on a rule that is neither touched nor important | the review runs; the proposals are reported |
+| `pass-with-proposals` | gaps, stale lines, inferred rules, unread sources, an open side effect, or a contradiction on a rule that is neither touched nor important | the review runs; the proposals are reported |
 | `limited` | no changed code is covered by a stated rule | the review runs, limited (below) |
 | `stop` | an undeclared contradiction on a touched or an important rule; or an `undecidable` rule that is both | the review does not start |
 
+**Conclusions never stop.** `stop` means the intent is unknown; a clear but bad idea can still be reviewed. `01-spec-gate.md` carries a *Change conclusions* table, one line per assessed change, derived by the script from its assessment — the first matching row:
+
+| Conclusion | When | What follows |
+| --- | --- | --- |
+| **Undesirable** | high risk, benefit not shown | you decide; an alternative is proposed |
+| **Risky** | high risk, benefit shown | you decide; mitigations are listed |
+| **Conditional** | low risk, a side effect is still open | close the side effect first |
+| **Desirable** | low risk, benefit shown | accept |
+| **Neutral / unproven** | low risk, benefit not shown | accept, but say so |
+
+A `Risky` or `Undesirable` change is named in the specification report's header and in the review's summary, whatever the gate. An `Undesirable` one gets an alternative written next to it in the proposal list.
+
 **Limited review.** Intent is only inferred, so report only what is wrong whatever the author meant: crashes, races, lost or corrupted data, security holes, resource leaks, unbounded work. Do not report a conformance finding. Put a doubt about behaviour under *Questions for the author*. The review header says *limited: intent inferred from code*. In every other result the same limit holds **for the loci covered only by inferred rules**.
 
-**Stop.** Write the report with its specification sections only (§10), and one question per stopping row in `01-spec-gate.md`: the two quotes, what each would mean for the code, and the answer that settles it. No role pass and no hunter is started. No partial code review is offered as a substitute.
+**Stop.** Write the specification report (§10) and **no review**, and one question per stopping row in `01-spec-gate.md`: the two quotes, what each would mean for the code, and the answer that settles it. No role pass and no hunter is started. No partial code review is offered as a substitute.
 
 **After the answers.** Record each under `## Answers` with who, when and where. Then change the matrix row: a confirmed change becomes `amends` with the answer as its `declared` cell; a corrected document is collected again. Run the gate again. `collect-change.py <workdir> status` tells whether the PR moved in the meantime; when it did, collect again and re-read only the rows whose sources or files changed.
 
 **Worked examples**
 
-- *`pass`.* The description says "return 429 instead of 503 when the queue is full"; the PR edits that line of `api.md` and the handler. One row, `amends`, declared. Coverage `covered`.
-- *`pass-with-proposals`.* The same PR leaves `README.md` saying 503: a `stale` row. It also logs the queue length, which no document mentions: `uncovered`, with an inferred rule. Both go into the patch.
+- *`pass`.* The description says "return 429 instead of 503 when the queue is full"; the PR edits that line of `api.md` and the handler. One row, `amends`, declared; assessed: problem "503 under load" (description), benefit `shown` (E1), risk `low`, no side effect — **Desirable**. Coverage `covered`.
+- *`pass-with-proposals`.* The same PR leaves `README.md` saying 503: a `stale` row. It also logs the queue length, which no document mentions: `uncovered`, with an inferred rule assessed `none` / `low` — **Neutral / unproven (unconfirmed)**, taken as `SD`, `unconfirmed`. Both go into the patch.
 - *`limited`.* A branch with commits "wip" and "fix" changes a scheduler. No document or comment describes the behaviour. Every rule is inferred. The review reports a lost wake-up. It does not say that the new order is wrong; it asks.
-- *`stop`.* `design.md` says "a write is acknowledged after two copies". The PR changes the code and that sentence to one copy, and the description says "small cleanup". The change is important, touched and undeclared.
+- *`stop`.* `design.md` says "a write is acknowledged after two copies". The PR changes the code and that sentence to one copy, and the description says "small cleanup". The change is important, touched and undeclared; assessed `claimed` / `high` — **Undesirable** — and the report names it.
 
 ## 9. The proposed specification
 
@@ -151,16 +192,23 @@ Computed by `spec-gate.py`, never asserted. Incomplete tables (exit 2) are finis
 2. Write each gap, stale line and inferred rule in the document's own words. Mark an inferred one `(unconfirmed)`. Never write matrix, rule or finding ids into a document.
 3. Never settle a contradiction in the patch. It is a question for the author.
 4. `collect-change.py <workdir> patch` writes `01-spec-proposed.patch`, which applies with `git apply -p2`. `01-spec-proposed.md` lists each edit: `| id | file | section | text | why (row) | basis |`.
+5. Each proposal is a **specification decision** — `SD1`, `SD2`, … — in the specification report, gated by A1–A5 ([decision-gate.md](decision-gate.md) §9) and assessed (§6). One that only adds, contradicts nothing, changes no security rule, architecture or interface, is low risk with no open side effect, and is stated by a source is `Taken (auto)`; the same addition known only from the code is `Taken (auto), unconfirmed`. Anything else stays `Open` for a person. A proposal with an `Undesirable` conclusion gets an alternative written beside it.
 
-**Patch only.** In `pr` and `diff` mode no document of the reviewed branch is edited: not by this module, and not by the autotake and [spec-sync.md](spec-sync.md) that follow. Nothing is posted to the PR, committed or pushed unless the user asks for it. In `docs` mode the proposals are decisions of the ordinary kind ([decision-gate.md](decision-gate.md)).
+**Patch only.** In `pr` and `diff` mode no document of the reviewed branch is edited: not by this module, and not by the autotake and [spec-sync.md](spec-sync.md) that follow. Nothing is posted to the PR, committed or pushed unless the user asks for it. In `docs` mode the documents are the user's own: the `SD`s are gated the same way (item 5) and spec sync writes the taken ones into the documents, while a contradiction with more than one reasonable answer is an ordinary `D` decision of [decision-gate.md](decision-gate.md) §8.
 
-## 10. In the review file
+## 10. The specification report, and what the review says
 
-These sections come **first**, right after the title, as `review-part0.md` ([report.md](report.md) §1a):
+The audit is written to its **own file**, from the artifacts, as [templates/spec-report.md](templates/spec-report.md) says: `<workdir>/spec-report.md` in `pr` and `diff` mode, `<document-stem>-spec-audit.md` beside the document in `docs` mode. It has a different reader from a code review — the person who owns the documents — and one audit can serve several reviews. In order:
 
-1. **Specification changes**: the inventory. When there are none, that sentence.
-2. **Specification divergence**: the matrix rows that are not `same`, and the coverage rows that are not `covered` or `n/a`; then the findings of §7. The count of the rows left out is given.
-3. **Proposed specification updates**: the list, and the path of the patch.
-4. **Specification gate**: the result, the reasons, the questions for the author, the unread sources.
+1. **Header**: the change, the pinned commits, the author's membership, the gate result, the changes by conclusion, the risky and undesirable ones named.
+2. **Specification changes**: the inventory. When there are none, that sentence.
+3. **Specification divergence**: the matrix rows that are not `same`, and the coverage rows that are not `covered` or `n/a`; then the findings of §7. The count of the rows left out is given.
+4. **Change conclusions**: the table from `01-spec-gate.md`, then the side effects, the open ones first with what closes them.
+5. **Proposed specification updates**: the list, and the path of the patch. An `Undesirable` change has its alternative here.
+6. **Specification decisions**: `SD1…`, each with its A1–A5 verdict, its status, and under it the one-sentence choice and the rows it rests on (§9; [decision-gate.md](decision-gate.md) §9).
+7. **Specification gate**: the result, the reasons, the questions for the author, the unread sources.
+8. **Used by**: the reviews written against this audit, with their paths.
 
-After `stop` the file ends here. A PR's or a diff's review is written to `<workdir>/review.md` unless `--out` says otherwise, so the reviewed branch gains no file.
+After `stop` the run ends with the report: **no review is written.** `resume <workdir>` continues after the author answered.
+
+**In the review**, right after the title, one short section as `review-part0.md` ([report.md](report.md) §1a): the gate and its reasons on one line; the changes by conclusion; every `Risky` or `Undesirable` change named with its conclusion; each `check in code` side effect with the result of its verification; and the path of the report. Nothing else of the audit is copied into the review — a reader follows the link. A PR's or a diff's review is written to `<workdir>/review.md` unless `--out` says otherwise, so the reviewed branch gains no file.

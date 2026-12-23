@@ -103,7 +103,7 @@ def process(text):
         # 1. The two summary tables.
         cells = split_row(line)
         if cells and len(cells) >= 2 and re.match(r"^\s*\[[A-Z]+\d+\]\(", cells[0]):
-            is_decision = section.lower().startswith("decisions")
+            is_decision = "decisions" in section.lower()  # the Decisions block, or the SD table of a specification report
             is_issue = section.lower().startswith("issues")
             if not (is_decision or is_issue):
                 continue
@@ -123,7 +123,7 @@ def process(text):
         #    `Taken` / `Open`, which only the decision rules know).
         if "**Status:**" in line:
             head, _, rest = line.partition("**Status:**")
-            rules = DECISION_RULES if re.match(r"^D\d+\.", section) else ISSUE_RULES
+            rules = DECISION_RULES if re.match(r"^(D|SD)\d+\.", section) else ISSUE_RULES
             color = color_for(rest, rules)
             if color is None:
                 if rest.strip():
