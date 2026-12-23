@@ -23,7 +23,7 @@ This audit is the merged record of the reviews of the search cluster, and of the
 
 Code is referenced by function name, because line numbers move. **Live** issues happen in the dev shape today. **Latent** issues name the precondition they need.
 
-**Progress (2026-12-21).** Open: H20 (covers R-D1), M15, M26–M33, L11, L13, L15, L17, L21–L26, L28–L35. In progress: H11, M12. Done: C1–C3, H1–H10, H12–H19, M1–M11, M13–M14, M16–M25, L1–L10, L12, L14, L16, L18–L20, L27. Accepted: L36 (the machine, not a code fix). Parked: M15 (deferred to plan step 15 by its own fix). Decisions taken: D1–D19 (D7 and D13 taken by hand on 2026-12-13; D17–D19 taken by hand on 2026-12-21 from [scale-audit-refindings1.md](./scale-audit-refindings1.md)). Open decisions: none. Verification experiments: 15 confirmed, 1 disproved, 2 blocked. The findings of the fix run that no earlier issue covered are issues of this file; the ledger stays in the refindings file.
+**Progress (2026-12-23).** Open: H20 (covers R-D1), M15, M26–M33, L11, L13, L15, L17, L21–L26, L28–L35. In progress: H11, M12. Done: C1–C3, H1–H10, H12–H19, M1–M11, M13–M14, M16–M25, L1–L10, L12, L14, L16, L18–L20, L27. Accepted: L36 (the machine, not a code fix). Parked: M15 (deferred to plan step 15 by its own fix). Decisions taken: D1–D21 (D7 and D13 taken by hand on 2026-12-13; D17–D19 taken by hand on 2026-12-21 from [scale-audit-refindings1.md](./scale-audit-refindings1.md); D20 and D21 taken as auto-takeable on 2026-12-23 by [scale-audit-rereview1.md](./scale-audit-rereview1.md)). Open decisions: none. Verification experiments: 15 confirmed, 1 disproved, 2 blocked. The findings of the fix run that no earlier issue covered are issues of this file; the ledger stays in the refindings file. The follow-up rereview of wave 14 is [scale-audit-rereview1.md](./scale-audit-rereview1.md).
 
 ## Domain context profile
 
@@ -39,7 +39,7 @@ Code is referenced by function name, because line numbers move. **Live** issues 
 
 ## Decisions
 
-Decisions to make before implementing the fixes that depend on them. D1–D4 were taken on 2026-12-04, D5, D6, D8–D12, D14–D16 on 2026-12-06, and D7 and D13 on 2026-12-13, each the recommended option; they keep that status, and the fixes below follow those choices. D17, D18, and D19 were taken by hand on 2026-12-21, from the refindings of the fix run: D17 as option 3, D18 and D19 as option 1. Decision gate (criteria C1–C7, skill v2.2): 13 auto-takeable, 3 needs-human (D4, D7, and D13 taken by hand). D17–D19 were taken by hand and were not run through that gate. No decision is open. Rule ids `Rn` refer to the rule register `.review-work/scale-audit/01-rules.md`, built from the documents as of commit 8a10fb52 (before the decisions landed; its last column records what each decision changed); the option notes and both matrices are in `.review-work/scale-audit/05-decisions.md`.
+Decisions to make before implementing the fixes that depend on them. D1–D4 were taken on 2026-12-04, D5, D6, D8–D12, D14–D16 on 2026-12-06, and D7 and D13 on 2026-12-13, each the recommended option; they keep that status, and the fixes below follow those choices. D17, D18, and D19 were taken by hand on 2026-12-21, from the refindings of the fix run: D17 as option 3, D18 and D19 as option 1. D20 and D21 were taken as auto-takeable on 2026-12-23, from the rereview of wave 14. Decision gate (criteria C1–C7, skill v2.2): 13 auto-takeable, 3 needs-human (D4, D7, and D13 taken by hand). D17–D19 were taken by hand and were not run through that gate. D20 and D21 passed the gate and were taken with the recommended option. No decision is open. Rule ids `Rn` refer to the rule register `.review-work/scale-audit/01-rules.md`, built from the documents as of commit 8a10fb52 (before the decisions landed; its last column records what each decision changed); the option notes and both matrices are in `.review-work/scale-audit/05-decisions.md`.
 
 | # | Question | Options | Issue | Verdict | Status |
 | --- | --- | --- | --- | --- | --- |
@@ -62,6 +62,8 @@ Decisions to make before implementing the fixes that depend on them. D1–D4 wer
 | [D17](#d17-what-a-claim-does-when-the-only-data-holding-copys-state-read-is-missed-while-empty-joining-copies-answer) | What a claim does when the only data-holding copy's state read is missed while empty `joining` copies answer | **Taken:** both halves — an empty copy is not a member until a fill gave it rows, and a claim does not conclude `restarted` while a live member's read timed out. Closed: either half alone | [H20](#h20-a-claim-that-misses-the-only-data-holding-copys-read-restarts-an-ack-1-set-on-its-empty-joining-copies) | taken by hand | 🟢 Taken |
 | [D18](#d18-should-a-node-answer-database-does-not-exist-or-should-the-routers-read-script-check-the-database-itself) | Should a node answer "database does not exist", or should the router's read script check the database itself? | **Taken:** `--strict` on the six SurrealDB compose services and in the deployment's unit. Closed: a `_repl:state`-exists check at the head of the router's read script | [M33](#m33-the-compose-nodes-run-without-strict-mode-and-a-read-of-a-dropped-database-answers-empty) | taken by hand | 🟢 Taken |
 | [D19](#d19-the-dev-shapes-seeding-rule-and-a-warning-for-copies--2) | The dev shape's seeding rule, and a warning for `copies = 2` | **Taken:** keep the literal seeding rule and document that the first graph node is joined before the first `serve` start. Closed: no non-dev node in any pool. The even-`copies` warning stays as L4's Fix left it | [L27](#l27-the-dev-shapes-seeding-rule-and-copies--2) | taken by hand | 🟢 Taken |
+| [D20](#d20-when-a-shard-waits-in-rebuild_waiting-what-health-does-the-set-report) | When a shard waits in `rebuild_waiting`, what health does the set report? | **Taken:** yellow, with the reason, as a parked shard is. Closed: red; leave the wait in the log | [M27](#m27-a-shard-waiting-in-rebuild_waiting-is-not-a-health-signal) | auto-takeable | 🟢 Taken |
+| [D21](#d21-what-bounds-a-send-or-a-read-on-an-already-open-socket) | What bounds a send or a read on an already-open socket? | **Taken:** the 8 s bound a lane send and a dial already use. Closed: 400 ms; 120 s | [M32](#m32-reads-and-writes-on-an-open-socket-to-a-paused-node-are-unbounded) | auto-takeable | 🟢 Taken |
 
 ### D1. What happens to a tip lsn whose outcome is unknown
 
@@ -579,6 +581,38 @@ flowchart LR
 
 ---
 
+### D20. When a shard waits in `rebuild_waiting`, what health does the set report?
+
+**In one sentence.** A shard whose queue rebuild cannot finish makes the set yellow, with the reason, the same way a parked commit does; health returns when the rebuild lands.
+
+**Surrounding context & data flow.** `rebuild_queue` at open, and `rebuild_waiting_shard` on the pump, record a shard whose queue could not be rebuilt. The shard answers `behind`. `store::pool_health` reads `in_sync` copies on `up` nodes and the parked reason. It does not read `rebuild_waiting`. The health table says Yellow when some sets have fewer than `copies`, or a shard holds a parked commit. A waiting rebuild is the same kind of degraded-but-acking state: writes to the commit set can still ack, and word search lacks that shard until the rebuild lands.
+
+**What each option touches.** o1 (taken): adds to R86 and R58, the same addition D6 made for a parked commit; amends nothing at level 1. o2: contradicts R58 (red is a set that cannot ack) — dropped. o3: leaves R86 unrestated for this wait.
+
+**Taken (2026-12-23, auto).** Yellow, with the reason. The probe reports the wait the way it reports a parked shard, and the reason clears when the rebuild lands. Closed: red, and leaving the wait in the log.
+
+**Impact.** Health gains a reason the probe must clear. A waiting shard no longer looks green or merely short of copies.
+
+**Auto-take verdict:** auto-takeable — o1 adds to R86 the way D6 added a parked commit; no interface, ownership, or model change; compatible with D6. Evidence: R58, R86; static read of `pool_health`, `parked_health`, `rebuild_waiting`. Matrices: `.review-work/scale-audit/05-decisions.md`.
+
+---
+
+### D21. What bounds a send or a read on an already-open socket?
+
+**In one sentence.** A send and a maintenance read on a socket that is already open use the 8 s bound a lane send and a dial already use.
+
+**Surrounding context & data flow.** L8 bounded the dial at 8 s, the same bound `LaneCopy::send` uses after the gate. The SDK's `query_timeout` does not reach the WebSocket engine. `run_body`, a catch-up's `state_of`, and `log_sizes` still wait without a bound on an open socket. Other bounds already in the code are `PROBE_DIAL` (400 ms) and `IO_TIMEOUT` (120 s, the HTTP path). Reusing 8 s adds no knob.
+
+**What each option touches.** o1 (taken): restores the timeout model L8 and the write path already state; adds the same bound to the maintenance reads and to `run_body`; no new knob. o2: contradicts L8's recorded reason for 8 s — dropped. o3: leaves a paused node holding the job.
+
+**Taken (2026-12-23, auto).** 8 s. Closed: 400 ms, and 120 s.
+
+**Impact.** A paused node on an open socket fails the send or the read at 8 s, as a dial already does. A slow but live node can hit the bound and be treated as a miss, as a send already can.
+
+**Auto-take verdict:** auto-takeable — o1 reuses the 8 s bound already chosen for this socket class; no new operator concept; compatible with D4 and L8. Evidence: L8's record; static read of `run_body`, `state_of`, `log_sizes`, `LaneCopy::send`. Matrices: `.review-work/scale-audit/05-decisions.md`.
+
+---
+
 ## Issues
 
 Ordered by severity. Role: the pass that found it (`Architect`, `Security`, `Performance`, `Cross-role`), or the kind of defect. The last line of each issue names the earlier file and id it comes from, or the ones it merges.
@@ -634,12 +668,12 @@ Ordered by severity. Role: the pass that found it (`Architect`, `Security`, `Per
 | [M24](#m24-common_against-picks-the-first-in_sync-copy-in-map-order-and-can-skip-lost) | Medium | `common_against` picks the first `in_sync` copy in map order and can skip `lost` | Architect / Correctness | Live | — | 🟢 Done |
 | [M25](#m25-rederive_head-bypasses-quorum-and-extra-tail-rules) | Medium | `rederive_head` bypasses quorum and extra-tail rules | Architect / Authority | Live (rare) | — | 🟢 Done |
 | [M26](#m26-rederive_reachable-still-takes-the-raw-maximum-of-whichever-copies-answer) | Medium | `rederive_reachable` still takes the raw maximum of whichever copies answer | Architect / Authority | Live (rare: a catch-up whose source vanished) | — | 🔴 Open |
-| [M27](#m27-a-shard-waiting-in-rebuild_waiting-is-not-a-health-signal) | Medium | A shard waiting in `rebuild_waiting` is not a health signal | Architect / Availability | Live (a queue rebuild that cannot finish) | follow-up review | 🔴 Open |
-| [M28](#m28-admit_unseen-never-admits-an-unseen-copy-behind-the-head) | Medium | `admit_unseen` never admits an unseen copy behind the head | Architect / Correctness | Latent (a copy unseen at the claim and behind the head) | follow-up review | 🔴 Open |
-| [M29](#m29-layoutdrop-leaves-spawned-lanes-detached) | Medium | `Layout::drop` leaves spawned lanes detached; a copy can be `lagging` and skipped between a read's return and the gate | Architect / Availability | Latent | follow-up review | 🔴 Open |
-| [M30](#m30-a-flips-copy-whose-open-time-rebuild-failed-is-in_sync-on-empty-rows) | Medium | A flip's copy whose open-time rebuild failed is `in_sync` on empty rows until the pump's retry | Architect / Correctness | Latent (an epoch flip whose open-time rebuild failed) | follow-up review | 🔴 Open |
-| [M31](#m31-moverfinish-marks-a-copy-in_sync-before-its-rederive) | Medium | `Mover::finish` marks a copy `in_sync` before its rederive | Architect / Authority | Live (rare) | follow-up review | 🔴 Open |
-| [M32](#m32-reads-and-writes-on-an-open-socket-to-a-paused-node-are-unbounded) | Medium | Reads and writes on an open socket to a paused node are unbounded | Performance / Async | Latent (a paused node on an already-open socket) | follow-up review | 🔴 Open |
+| [M27](#m27-a-shard-waiting-in-rebuild_waiting-is-not-a-health-signal) | Medium | A shard waiting in `rebuild_waiting` is not a health signal | Architect / Availability | Live (a queue rebuild that cannot finish) | D20 taken | 🔴 Open |
+| [M28](#m28-admit_unseen-never-admits-an-unseen-copy-behind-the-head) | Medium | `admit_unseen` never admits an unseen copy behind the head | Architect / Correctness | Latent (a copy unseen at the claim and behind the head) | — | 🔴 Open |
+| [M29](#m29-layoutdrop-leaves-spawned-lanes-detached) | Medium | `Layout::drop` leaves spawned lanes detached | Architect / Availability | Latent (a layout dropped while its lanes run) | — | 🔴 Open |
+| [M30](#m30-a-flips-copy-whose-open-time-rebuild-failed-is-in_sync-on-empty-rows) | Medium | A flip's copy whose open-time rebuild failed is `in_sync` on empty rows until the pump's retry | Architect / Correctness | Latent (an epoch flip whose open-time rebuild failed) | — | 🔴 Open |
+| [M31](#m31-moverfinish-marks-a-copy-in_sync-before-its-rederive) | Medium | `Mover::finish` marks a copy `in_sync` before its rederive | Architect / Authority | Live (rare) | — | 🔴 Open |
+| [M32](#m32-reads-and-writes-on-an-open-socket-to-a-paused-node-are-unbounded) | Medium | Reads and writes on an open socket to a paused node are unbounded | Performance / Async | Latent (a paused node on an already-open socket) | D21 taken | 🔴 Open |
 | [M33](#m33-the-compose-nodes-run-without-strict-mode-and-a-read-of-a-dropped-database-answers-empty) | Medium | The compose nodes run without strict mode, and a read of a dropped database answers empty | Architect / Deployment | Live (compose without `--strict`) | D18 taken | 🔴 Open |
 | [L1](#l1-default-root-credentials-and-plaintext-transport) | Low | Default root credentials and plaintext transport | Security | Latent (non-dev) | — | 🟢 Done |
 | [L2](#l2-numeric-environment-values-wrap-silently-and-configuration-knobs-accept-zero) | Low | Numeric environment values wrap silently, and configuration knobs accept zero | Robustness | Latent (misconfiguration) | — | 🟢 Done |
@@ -664,41 +698,41 @@ Ordered by severity. Role: the pass that found it (`Architect`, `Security`, `Per
 | [L21](#l21-reallocate_delay-can-start-late-when-listen-repl_map-is-blocked) | Low | `reallocate_delay` can start late when `LISTEN repl_map` is blocked | Robustness | Latent (LISTEN down while `REPL_MAP_RELOAD_MS` is 30 s) | — | 🔴 Open |
 | [L22](#l22-implied_element_field-tolerates-in-and-out-for-every-table) | Low | `implied_element_field` tolerates `in` and `out` for every table | Robustness | Latent | — | 🔴 Open |
 | [L23](#l23-park_set-and-switch_copy_databases-lock-a-sets-copy-rows-in-no-shared-order) | Low | `park_set` and `switch_copy_databases` lock a set's copy rows in no shared order | Architect / Race | Latent (the sweep against a removal) | — | 🔴 Open |
-| [L24](#l24-a-joining-shard-copy-can-serve-the-sets-own-database-name) | Low | A `joining` shard copy can serve the set's own database name | Architect / Correctness | Latent (a machine re-joined without a wipe) | follow-up review | 🔴 Open |
+| [L24](#l24-a-joining-shard-copy-can-serve-the-sets-own-database-name) | Low | A `joining` shard copy can serve the set's own database name | Architect / Correctness | Latent (a machine re-joined without a wipe) | — | 🔴 Open |
 | [L25](#l25-serves-exit-expires-writerws-by-name) | Low | `serve`'s exit expires `writer:{ws}` by name | Architect / Authority | Latent (a lease lost in the instant before the stop) | — | 🔴 Open |
-| [L26](#l26-a-body-parameter-named-like-a-guard-variable) | Low | A body parameter named like a guard variable | Security / hardening | Latent | follow-up review | 🔴 Open |
+| [L26](#l26-a-body-parameter-named-like-a-guard-variable) | Low | A body parameter named like a guard variable | Security / hardening | Latent | — | 🔴 Open |
 | [L27](#l27-the-dev-shapes-seeding-rule-and-copies--2) | Low | The dev shape's seeding rule and `copies = 2` | Architect / Deployment | Latent | D19 taken | 🟢 Done |
-| [L28](#l28-the-re-queued-docs-projection-is-the-next-boards) | Low | The re-queued docs' projection is the next board's | Architect / Correctness | Latent (the extraction board) | follow-up review | 🔴 Open |
+| [L28](#l28-the-re-queued-docs-projection-is-the-next-boards) | Low | The re-queued docs' projection is the next board's | Architect / Correctness | Latent (the extraction board) | — | 🔴 Open |
 | [L29](#l29-project_live-is-red-on-the-base) | Low | `project_live` is red on the base | Test | Live (timing) | — | 🔴 Open |
 | [L30](#l30-monitor_live-fails-on-the-base-under-load) | Low | `monitor_live` fails on the base under load | Test | Live (load) | — | 🔴 Open |
 | [L31](#l31-layout_live-failed-once-with-key-collision-on-a-fresh-scratch) | Low | `layout_live` failed once with `key collision` on a fresh scratch | Test | Latent (seen once) | — | 🔴 Open |
 | [L32](#l32-l20s-new-h17-step-is-flaky) | Low | L20's new H17 step is flaky | Test | Live (one failure in five) | — | 🔴 Open |
-| [L33](#l33-venus-graph-suites-lack-required-features) | Low | venus-graph's suites lack `required-features`; `Router::testing_reset` is public in release builds | Test / hardening | Live (a feature-less `--all-targets` check) | — | 🔴 Open |
+| [L33](#l33-venus-graphs-suites-lack-required-features) | Low | venus-graph's suites lack `required-features`; `Router::testing_reset` is public in release builds | Test / hardening | Live (a feature-less `--all-targets` check) | — | 🔴 Open |
 | [L34](#l34-the-e2e-harness-leaks-one-anonymous-docker-volume-per-run) | Low | The e2e harness leaks one anonymous Docker volume per run | Harness | Live | — | 🔴 Open |
 | [L35](#l35-document-debts-the-fixes-left) | Low | Document debts the fixes left | Document | Live (`recon` red on the documents) | — | 🔴 Open |
 | [L36](#l36-docker-exec-at-15-s-a-call-on-this-machine) | Low | `docker exec` at 15 s a call on this machine | Environment | Live on this machine | — | 🟢 Accepted |
 
 ## Fix order
 
-**Next (2026-12-21).** Finish **H11** and **M12**, already in progress. The next new unit is **H20**: the R-D1 code change (D17, option 3), the data-loss edge of the `ack` 1 join window. **M33** can start beside it: D18's `--strict` flag shares no files with H20.
+**Next (2026-12-23).** Finish **H11** and **M12**, already in progress. The next new unit is **H20**: the R-D1 code change (D17, option 3), the data-loss edge of the `ack` 1 join window. **M33** can start beside it: D18's `--strict` flag shares no files with H20. The rereview of 2026-12-23 moved M27–M32, L24, L26, and L28 onto the related waves below; each is eligible (D20 and D21 taken, the others need no decision).
 
 The order below is the reviewer's, by risk and dependency. It is the tie-break between fixes that are ready together. Waves 1–8 are finished except the two units still in hand in wave 6. Waves 9–15 hold every remaining issue.
 
 1. **C1 with H3.** The only finding that silently diverges copies on an honest path, and the swallowed parse error that advances a copy whose data change never happened. Taken D1: no head rollback over a sent lsn; resend the same body until ack. Taken D2: a digest on the log row. Abort the apply task on timeout. Fail on an unparseable or malformed stored body. H3 🟢 **Done on 2026-12-07** (commit `2690ead2`); C1 🟢 **Done on 2026-12-09** (commit `6c8e83f1`).
 2. **C2 with D15 and D8 taken, then C3 with D10 taken.** Data loss on a restart mid-scale-up or a double wipe with one slow node (fix before enabling `GRAPH_COPIES=3` anywhere), and a dead writer's unfenced copy-state, membership, and database-drop writes. Count only copies that hold a state row toward a quorum, quarantine the survivor, exit the layout's tasks when the writer stops, and fence every map write on the lease. C2 🟢 **Done on 2026-12-11** (commit `045826ad`). C3 🟢 **Done on 2026-12-12** (commit `7c06bd14`).
 3. **H1**, then **H2** and **M6.** Reply and error classification by variant feeds the refused, hole, and rebuild decisions everywhere else; it is local and makes the next fixes observable. Then the two ways one bad document takes a wiki's writes or its job loop down: the oversized-document wedge, and the panic / endless retry in `run_job`. M6 🟢 **Done on 2026-12-08** (commit `d47b1e74`). H1 🟢 **Done on 2026-12-12** (commit `70f461e2`). H2 🟢 **Done on 2026-12-12** (commit `b27a6bb4`).
-4. **H4**, **H5**, **H6**, **M1**, **M2**, **M3**, **M4**. Trust boundaries at the peer and the Postgres row edge: the identifier allowlist in `verify_rows`, reserved tables off limits to replayed bodies, a fence ceiling (D5 taken), policy row validation, identifier and header validation, the body allowlist, the `rids` allowlist. M1 🟢 **Done on 2026-12-12** (commit `b753269d`). H5 🟢 **Done on 2026-12-12** (commit `37ede256`). H6 🟢 **Done on 2026-12-12** (commit `7bedbad2`). H4 🟢 **Done on 2026-12-12** (commit `c9793a41`). M3 🟢 **Done on 2026-12-13** (commit `f4d7c5f7`). M4 🟢 **Done on 2026-12-13** (commit `9bece147`). M2 🟢 **Done on 2026-12-14** (commit `870c7659`).
+4. **H4**, **H5**, **H6**, **M1**, **M2**, **M3**, **M4**, **L26**. Trust boundaries at the peer and the Postgres row edge: the identifier allowlist in `verify_rows`, reserved tables off limits to replayed bodies, a fence ceiling (D5 taken), policy row validation, identifier and header validation, the body allowlist, the `rids` allowlist. L26 requires a body parameter of the form `p<n>` in `accept_sql`, the stronger form of M13's send-time refusal. M1 🟢 **Done on 2026-12-12** (commit `b753269d`). H5 🟢 **Done on 2026-12-12** (commit `37ede256`). H6 🟢 **Done on 2026-12-12** (commit `7bedbad2`). H4 🟢 **Done on 2026-12-12** (commit `c9793a41`). M3 🟢 **Done on 2026-12-13** (commit `f4d7c5f7`). M4 🟢 **Done on 2026-12-13** (commit `9bece147`). M2 🟢 **Done on 2026-12-14** (commit `870c7659`). L26 🔴 **Open**.
 5. **H8**, **M7**, **M8**, **M9**, **M10**, **H9**, **H18**, **H17**, **H19**, **M20**, **M21**, **M22**, **M23**, **M24**, **M25**, **M11**, **M5**. Dead states and availability on the layout and the writer. Taken D3: fan out each chunk as it commits, and split at document boundaries. Then the dead-letter for refused shard entries (D6 taken), repair retry and the post-switch `lagging` state, the catch-up refusal ladder, best-effort `rebuild_queue`, the lease reclaim and start-up order in `serve` (D10, D11 taken), snapshot joins and `ack` promotion (D13 and D14 taken), safe draining (D12 taken), the rebuild off the write path, garbage-collected `joining` rows, the locked copy removal, what `lost` receives (D16 taken), late and mis-sourced divergence handling, `rederive_head`'s read set, the stranded `graph_jobs` row, and the guard marker. M11 🟢 **Done on 2026-12-08** (commit `2936bf06`). M5 🟢 **Done on 2026-12-12** (commit `5d0b459a`). H19 🟢 **Done on 2026-12-12** (commit `ec782d1c`). H17 🟢 **Done on 2026-12-13** (commit `12aff4b3`). H8 🟢 **Done on 2026-12-13** (commit `00ee118b`). H9 🟢 **Done on 2026-12-14** (commit `9631c04b`). M7 🟢 **Done on 2026-12-14** (commit `eca90388`). M8 🟢 **Done on 2026-12-14** (commit `ecd8f1fa`). M9 🟢 **Done on 2026-12-15** (commit `759932ea`). M10 🟢 **Done on 2026-12-15** (commit `ec557f12`). M20 🟢 **Done on 2026-12-15** (commit `d9fb9476`). M24 🟢 **Done on 2026-12-18** (commit `ecd66448`). H18 🟢 **Done on 2026-12-18** (commit `93001702`). M23 🟢 **Done on 2026-12-19** (commit `ba15f009`). M22 🟢 **Done on 2026-12-20** (commit `40ef9826`). M25 🟢 **Done on 2026-12-20** (commit `627a5567`). M21 🟢 **Done on 2026-12-20** (commit `b282f4f6`).
 6. **H11**, **H12**, **H13**, **H14**, **M12**. The log is the one resource the design leaves unbounded until step 14: a trim that lands, paged claim, rebuild, and `report_lost` reads, a byte bound on catch-up slices, the graph set's storage (D9 and D7 taken), and a bounded backlog. H12 🟢 **Done on 2026-12-12** (commit `3af0aff3`). H13 🟢 **Done on 2026-12-14** (commit `f7d44d66`). H14 🟢 **Done on 2026-12-14** (commit `2f90c8b5`). M12 🟡 **In progress** since 2026-12-21. H11 🟡 **In progress** since 2026-12-21.
 7. **H10**, **M13**, **H16**, **H15**. Throughput. Taken D4: a per-node pool, live entries alone on the gated socket, maintenance on its own sockets. Then the reply echo and the per-send work, the `NOTIFY repl_map` storm and placement off the notice loop, and incremental chunk sizing. H16 🟢 **Done on 2026-12-12** (commit `a1d504e5`). H10 🟢 **Done on 2026-12-12** (commit `6f1a9079`). H15 🟢 **Done on 2026-12-12** (commit `3425060d`). M13 🟢 **Done on 2026-12-20** (commit `e736a7da`).
 8. **H7**, **M16**, **M17**, **M18**, **M19**, **L1**, **L4**. Before any non-loopback deployment: the probe, the snapshot transport, reader caps, least privilege, the HTTP client, the credentials, the seeded dev shape. M17 🟢 **Done on 2026-12-11** (commit `5cb86d89`). H7 🟢 **Done on 2026-12-12** (commit `e6272590`). M19 🟢 **Done on 2026-12-13** (commit `99fa8268`). M18 🟢 **Done on 2026-12-19** (commit `9a0c4bdf`). L1 🟢 **Done on 2026-12-19** (commit `d290379d`). L4 🟢 **Done on 2026-12-20** (commit `47b50377`). M16 🟢 **Done on 2026-12-21** (commit `960fcb31`).
-9. **M14**, **M15**, **L2**, **L3**, **L5**–**L22**. Correctness windows, polling costs, logging, and test coverage. L5 🟢 **Done on 2026-12-12** (commit `e271eab2`). L10 🟢 **Done on 2026-12-12** (commit `fa14c583`). L2 🟢 **Done on 2026-12-13** (commit `9c1c9058`). L7 🟢 **Done on 2026-12-13** (commit `2c8c9dde`). L18 🟢 **Done on 2026-12-13** (commit `5157d16f`). L14 🟢 **Done on 2026-12-18** (commit `83913215`). L9 🟢 **Done on 2026-12-19** (commit `ec7ba599`). L16 🟢 **Done on 2026-12-19** (commit `714f3026`). L19 🟢 **Done on 2026-12-19** (commit `092cdc93`). L6 🟢 **Done on 2026-12-19** (commit `051ccccb`). L3 🟢 **Done on 2026-12-20** (commit `d082a9de`). L12 🟢 **Done on 2026-12-20** (commit `564d91b7`). M14 🟢 **Done on 2026-12-21** (commit `bc61e826`). L8 🟢 **Done on 2026-12-21** (commit `c82e087f`). L20 🟢 **Done on 2026-12-21** (commit `03aac58f`). Still open from this wave: **L11** 🔴 after H11; **L13** 🔴 (D17 taken; its `fence_read_set` bullet follows H20, and the other nine bullets wait for M12); **L15** 🔴 (plan steps 14–15, and the `journal.rs` gate); **L17**, **L21**, **L22** 🔴 (documentation, last wave). **M15** stays parked for plan step 15.
-10. **H20**, then **M33**. H20 is the task that covers R-D1 (D17, option 3): both halves, before L13's `fence_read_set` back-off. H20 🔴 **Open**. M33 is the compose flag D18 took, and the deployment unit states the same flag. M33 🔴 **Open**. These two are the next units after H11 and M12.
-11. **M26**, **L23**, **L25**. The remaining findings whose fix has one shape and needs no further choice: `rederive_reachable` under M25's quorum rule, the shared `node_id`-ordered pre-lock in `park_set` and `switch_copy_databases`, and a `Layout` lease release that checks this writer's fence. M26 🔴 **Open**. L23 🔴 **Open**. L25 🔴 **Open**.
+9. **M14**, **M15**, **M27**, **M29**, **M30**, **M32**, **L2**, **L3**, **L5**–**L22**. Correctness windows, polling costs, logging, and test coverage. L5 🟢 **Done on 2026-12-12** (commit `e271eab2`). L10 🟢 **Done on 2026-12-12** (commit `fa14c583`). L2 🟢 **Done on 2026-12-13** (commit `9c1c9058`). L7 🟢 **Done on 2026-12-13** (commit `2c8c9dde`). L18 🟢 **Done on 2026-12-13** (commit `5157d16f`). L14 🟢 **Done on 2026-12-18** (commit `83913215`). L9 🟢 **Done on 2026-12-19** (commit `ec7ba599`). L16 🟢 **Done on 2026-12-19** (commit `714f3026`). L19 🟢 **Done on 2026-12-19** (commit `092cdc93`). L6 🟢 **Done on 2026-12-19** (commit `051ccccb`). L3 🟢 **Done on 2026-12-20** (commit `d082a9de`). L12 🟢 **Done on 2026-12-20** (commit `564d91b7`). M14 🟢 **Done on 2026-12-21** (commit `bc61e826`). L8 🟢 **Done on 2026-12-21** (commit `c82e087f`). L20 🟢 **Done on 2026-12-21** (commit `03aac58f`). Still open from this wave: **L11** 🔴 after H11; **L13** 🔴 (D17 taken; its `fence_read_set` bullet follows H20, and the other nine bullets wait for M12); **L15** 🔴 (plan steps 14–15, and the `journal.rs` gate); **L17**, **L21**, **L22** 🔴 (documentation, last wave). **M15** stays parked for plan step 15. Moved here by the rereview of 2026-12-23: **M27** 🔴 (D20 taken: a waiting rebuild is yellow, with M7's parked health); **M29** 🔴 (the drop ends the writer lanes, with C3 and H9); **M30** 🔴 (a failed replay is not `in_sync`, with L6); **M32** 🔴 (D21 taken: 8 s on an open socket, with L8).
+10. **H20**, **M28**, **L24**, then **M33**. H20 is the task that covers R-D1 (D17, option 3): both halves, before L13's `fence_read_set` back-off. H20 🔴 **Open**. M28 admits an unseen copy that answers behind the head, on the same path that admits one at the head. M28 🔴 **Open**. L24 fills a `joining` copy by snapshot when the source is past 0, so it does not serve the set's own name on a machine re-joined without a wipe. L24 🔴 **Open**. M33 is the compose flag D18 took, and the deployment unit states the same flag. M33 🔴 **Open**. These are the next units after H11 and M12.
+11. **M26**, **M31**, **L23**, **L25**. The remaining findings whose fix has one shape and needs no further choice: `rederive_reachable` under M25's quorum rule, `finish` rederiving before it marks a copy `in_sync`, the shared `node_id`-ordered pre-lock in `park_set` and `switch_copy_databases`, and a `Layout` lease release that checks this writer's fence. M26 🔴 **Open**. M31 🔴 **Open**. L23 🔴 **Open**. L25 🔴 **Open**.
 12. **L11**, then **L13**. L11 follows H11: the row verify moves off the probe task once retention has its own budget. L13's nine other bullets follow M12, because both touch the layout's drain and probe costs; its `fence_read_set` bullet follows H20, and that back-off does not turn a timed-out read into an empty answer. L11 🔴 **Open**. L13 🔴 **Open**.
 13. **L32**, **L33**, **L34**, **L29**, **L30**, **L31**. Test and harness hygiene. L32 hardens L20's H17 wait. L33 sets `required-features` and keeps `testing_reset` behind `fault`. L34 removes the throwaway Postgres with its volume. L29 attributes `project_live`'s two phases before a product change. L30 bounds `monitor_live` on the probe's own outcome. L31 stays open until the `key collision` on a fresh scratch recurs. L32 🔴 **Open**. L33 🔴 **Open**. L34 🔴 **Open**. L29 🔴 **Open**. L30 🔴 **Open**. L31 🔴 **Open**.
-14. **M27**, **M28**, **M29**, **M30**, **M31**, **M32**, **L24**, **L26**, **L28**. Each waits for a follow-up review to record the choice before a unit is briefed. M27 🔴 **Open**. M28 🔴 **Open**. M29 🔴 **Open**. M30 🔴 **Open**. M31 🔴 **Open**. M32 🔴 **Open**. L24 🔴 **Open**. L26 🔴 **Open**. L28 🔴 **Open**.
-15. **L17**, **L21**, **L22**, **L15**, **L35**. The last wave: documentation, after every code unit. L17 records that `drain_node` on an empty node becomes `removed` on the next monitor tick. L21 records that `REPL_MAP_RELOAD_MS` bounds fallback detection when `LISTEN` is down. L22 records the import assumption for relation fields `in` and `out`. L15 marks the planned rules, gates `journal.rs`, and records the recover.md step 6 choice. L35 writes the document debts `recon` still fails on. L17 🔴 **Open**. L21 🔴 **Open**. L22 🔴 **Open**. L15 🔴 **Open**. L35 🔴 **Open**.
+14. The rereview of 2026-12-23 closed this wave. M27, M29, M30, and M32 moved to wave 9. M28 and L24 moved to wave 10. M31 moved to wave 11. L26 moved to wave 4. L28 moved to wave 15.
+15. **L17**, **L21**, **L22**, **L15**, **L28**, **L35**. The last wave: documentation, after every code unit. L17 records that `drain_node` on an empty node becomes `removed` on the next monitor tick. L21 records that `REPL_MAP_RELOAD_MS` bounds fallback detection when `LISTEN` is down. L22 records the import assumption for relation fields `in` and `out`. L15 marks the planned rules, gates `journal.rs`, and records the recover.md step 6 choice. L28 records what a re-queue leaves until the extraction board projects the docs. L35 writes the document debts `recon` still fails on. L17 🔴 **Open**. L21 🔴 **Open**. L22 🔴 **Open**. L15 🔴 **Open**. L28 🔴 **Open**. L35 🔴 **Open**.
 
 **Parked.** M15, deferred to plan step 15 by its own fix.
 
@@ -2679,9 +2713,9 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 
 ## M27. A shard waiting in `rebuild_waiting` is not a health signal
 
-**Severity:** Medium. **Role:** Architect. **Kind:** Availability. **When:** Live (a shard whose queue could not be rebuilt). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **Kind:** Availability. **When:** Live (a shard whose queue could not be rebuilt). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** `Layout::open`'s `rebuild_queue`, `rebuild_waiting`, `probe_set`, `pool_health` in [layout.rs](../../../../crates/surrealastic/src/layout.rs).
+**Where:** `Layout::open`'s `rebuild_queue`, `rebuild_waiting`, `probe_set`, `pool_health` in [layout.rs](../../../../crates/surrealastic/src/layout.rs). [scale.md — health](../scale.md#failure-detection).
 
 **Affects.** The shard answers `behind`. The condition is in the log and in a fault-only hook, not as yellow health with a reason.
 
@@ -2690,69 +2724,82 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 1. A slow commit copy at open, or a malformed `_layout_commit` entry, fails every rebuild retry.
 2. The shard waits and answers `behind`. Health stays as it was.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: report the wait as yellow health with the reason, as a parked shard is.
+**Fix.** Follows [D20](#d20-when-a-shard-waits-in-rebuild_waiting-what-health-does-the-set-report), taken 2026-12-23.
+
+1. Report a shard in `rebuild_waiting` as yellow health with the reason, as a parked shard is. `pool_health` cannot see the in-memory wait: the layout writes a reason the health read can count, the way a parked commit writes `parked`.
+2. Clear the reason when the rebuild lands.
+3. **Test:** a shard whose queue rebuild cannot finish reads yellow with the reason; after the rebuild lands, health returns to what the copy counts give.
 
 **Trade-offs.** Health gains a reason the probe must clear when the rebuild lands.
 
-**Decision:** the follow-up review.
+**Decision:** [D20](#d20-when-a-shard-waits-in-rebuild_waiting-what-health-does-the-set-report).
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF3.
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF3. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
 ## M28. `admit_unseen` never admits an unseen copy behind the head
 
-**Severity:** Medium. **Role:** Architect. **Kind:** Correctness. **When:** Latent (a copy unseen at the claim and behind the head). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **Kind:** Correctness. **When:** Latent (a copy unseen at the claim and behind the head). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** `admit_unseen`, `Mover::start` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
+**Where:** `admit_unseen`, `Mover::start` in [writer.rs](../../../../crates/surrealastic/src/writer.rs). [scale.md — writer takeover](../scale.md#writer-takeover) step 2 (unseen).
 
-**Affects.** A copy unseen at the claim and behind the head is never admitted by `admit_unseen`. Its fill depends on another path. Recorded, not measured.
+**Affects.** A copy unseen at the claim and behind the head is never admitted by `admit_unseen`. Its fill depends on another path. Confirmed on 2026-12-23: `admit_unseen` calls `catch_up_copy` while the node is still in `set.unseen`, and `Mover::start` bails `unseen copy`.
 
 **Flow.**
 
-1. `Mover::start` bails `unseen copy`.
-2. `admit_unseen` does not admit that copy when it is behind the head.
+1. A copy unseen at the claim answers behind the head.
+2. `admit_unseen` asks `catch_up_copy` to fill it.
+3. `Mover::start` bails `unseen copy`, because `unseen` is cleared only after that loop.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: admit an unseen copy that answers behind the head, on the same path that admits one at the head.
+**Fix.**
+
+1. Once an unseen copy has answered, take it out of `unseen` before `catch_up_copy` starts its job.
+2. Admit a copy that answers behind the head on the same path that admits one at the head: catch it up from the reference.
+3. **Test:** a copy unseen at the claim that answers behind the head is caught up, and the next write is issued.
 
 **Trade-offs.** The admission rule gains the behind case.
 
-**Decision:** the follow-up review.
+**Decision:** none. The fix restores the unseen rule: no new lsn until the copy answers, then it is admitted.
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF4.
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF4. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
 ## M29. `Layout::drop` leaves spawned lanes detached
 
-**Severity:** Medium. **Role:** Architect. **Kind:** Availability. **When:** Latent (a layout dropped while its lanes run; a copy that turns `lagging` between a read's return and the gate). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **Kind:** Availability. **When:** Latent (a layout dropped while its lanes run). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** `Layout::drop` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `resolve_quorum` and the write gate in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
+**Where:** `Layout::drop` in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `Writer::drop`, `spawn_lane` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
 
-**Affects.** Lanes a layout spawned stay detached after the drop and end on their own timeouts. A copy that turns `lagging` between a read's return and the gate is skipped as a target.
+**Affects.** `Layout::drop` now sets stop and aborts the layout's own tasks. Writer lanes are `spawn_lane` tasks, not in `Layout.tasks`. `Writer::drop` sets `stopped` and aborts renew. A lane ends when its channel closes, after the job in hand. A copy that turns `lagging` between a read's return and the gate is skipped as a target: that skip is the write path, because a lagging copy gets no live entries.
 
 **Flow.**
 
-1. The layout is dropped. Its lanes keep running until their timeouts.
-2. A copy turns `lagging` after a read returns and before the gate. The write skips it.
+1. The layout is dropped. The layout's tasks abort. A writer lane keeps the job in hand until that job ends.
+2. A copy that turns `lagging` after a read and before the gate is skipped. The write path already withholds live entries from a lagging copy.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: the drop ends the lanes it spawned, and the gate re-reads a copy that turned `lagging` after the read.
+**Fix.**
 
-**Trade-offs.** Drop waits for the lanes, or cancels them.
+1. A dropped layout ends the writer lanes it started: the lane observes `stopped` and ends the job in hand, as catch-up already does between batches.
+2. Leave the lagging skip at the gate. Do not send a live entry to a copy that turned `lagging`.
+3. **Test:** dropping a layout while a lane holds a job ends that job; a copy marked `lagging` after a read is not a write target.
 
-**Decision:** the follow-up review.
+**Trade-offs.** The job in hand ends instead of running to its timeout.
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF5.
+**Decision:** none. The drop restores D10: the layout stops with a fenced writer. The lagging skip is the written write-path rule.
+
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF5. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
 ## M30. A flip's copy whose open-time rebuild failed is `in_sync` on empty rows
 
-**Severity:** Medium. **Role:** Architect. **Kind:** Correctness. **When:** Latent (an epoch flip whose open-time rebuild failed). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **Kind:** Correctness. **When:** Latent (an epoch flip whose open-time rebuild failed). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** `Mover::start`'s no-source fallback, `LaneCopy::catch_up` at shard head 0, `place_set`'s restart of a `joining` copy, in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
 
-**Affects.** The copy is `in_sync` on empty rows until the pump's retry. Not a regression: before L6 it was `in_sync` on empty rows the whole time.
+**Affects.** The copy is `in_sync` on empty rows until the pump's retry. Not a regression: before L6 it was `in_sync` on empty rows the whole time. Confirmed on 2026-12-23: the no-source fallback logs a `replay_tail` error, then returns `(head, Ok(head))`, so `finish` marks the copy `in_sync`.
 
 **Flow.**
 
@@ -2760,21 +2807,25 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 2. `catch_up` returns `Ok(0)` at shard head 0.
 3. Through `place_set`'s restart of a `joining` copy, the flip's copy is `in_sync` on empty rows until the pump retries.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: a failed replay leaves the copy `joining` or `lagging`, and `in_sync` waits for a successful rebuild.
+**Fix.**
+
+1. A failed `replay_tail` leaves the copy `joining` or `lagging`. `finish` does not mark it `in_sync`.
+2. `in_sync` waits for a successful rebuild.
+3. **Test:** a flip whose open-time rebuild failed leaves the copy `joining` or `lagging`, not `in_sync` on empty rows; after a successful retry it is `in_sync`.
 
 **Trade-offs.** A flip whose rebuild failed stays yellow until the retry.
 
-**Decision:** the follow-up review.
+**Decision:** none. A copy a fill did not give rows is not `in_sync`.
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF6.
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF6. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
 ## M31. `Mover::finish` marks a copy `in_sync` before its rederive
 
-**Severity:** Medium. **Role:** Architect. **Kind:** Authority. **When:** Live, rare. **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Architect. **Kind:** Authority. **When:** Live, rare. **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** `Mover::finish`, `Mover::rederive_head` in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
+**Where:** `Mover::finish`, `Mover::rederive_head` in [writer.rs](../../../../crates/surrealastic/src/writer.rs). [scale.md — writer takeover](../scale.md#writer-takeover): a `lagging` copy is never chosen as the reference while a quorum of others answers.
 
 **Affects.** A copy that was `lagging` is no longer left out when the rederive elects. `rederive_head` also still reads the copies of `down` nodes.
 
@@ -2783,23 +2834,27 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 1. `finish` marks the copy `in_sync`.
 2. It then calls `rederive_head_boxed`. The `lagging` exclusion does not bite on that path.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: rederive before the copy is marked `in_sync`, and leave `down` nodes' copies out of that read while the live members are a majority.
+**Fix.**
+
+1. Rederive before the copy is marked `in_sync`, so a copy that was `lagging` is still left out while a quorum of others answers.
+2. Leave `down` nodes' copies out of that read while the live members are a majority, as the claim does.
+3. **Test:** a catch-up that finishes above the head rederives while the copy is still `lagging`; a `down` node's copy does not define the head while the live members are a majority.
 
 **Trade-offs.** The finish path gains the same exclusion the write path already has.
 
-**Decision:** the follow-up review.
+**Decision:** none. The fix restores the lagging-reference rule and M25's read set.
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF7.
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF7. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
 ## M32. Reads and writes on an open socket to a paused node are unbounded
 
-**Severity:** Medium. **Role:** Performance. **Kind:** Async. **When:** Latent (a node paused after the socket is open). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Medium. **Role:** Performance. **Kind:** Async. **When:** Latent (a node paused after the socket is open). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** `run_body` in [link.rs](../../../../crates/surrealastic/src/link.rs); a catch-up's `state_of` and `log_sizes`; `LaneCopy::send`'s body phase in [writer.rs](../../../../crates/surrealastic/src/writer.rs).
 
-**Affects.** A send or a read on an already-open socket to a paused node waits without end. L8 bounded the dial only. The SDK's `query_timeout` does not reach the WebSocket engine.
+**Affects.** A send or a read on an already-open socket to a paused node waits without end. L8 bounded the dial only. The SDK's `query_timeout` does not reach the WebSocket engine. `LaneCopy::send` already bounds the body phase at 8 s.
 
 **Flow.**
 
@@ -2807,13 +2862,18 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 2. The node pauses.
 3. The next read or body send waits without a bound.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: bound a send and a read on an open socket, and record in scale.md that `query_timeout` does not reach the WebSocket engine.
+**Fix.** Follows [D21](#d21-what-bounds-a-send-or-a-read-on-an-already-open-socket), taken 2026-12-23.
+
+1. Bound `run_body`, `state_of`, and `log_sizes` at 8 s, the bound a lane send and a dial already use.
+2. A miss at that bound is a transport miss, as a timed-out send is.
+3. Record in scale.md that `query_timeout` does not reach the WebSocket engine, and that an open-socket send or read uses this bound.
+4. **Test:** a paused node on an already-open socket fails `state_of`, `log_sizes`, and `run_body` at the bound, and the caller treats the miss as transport.
 
 **Trade-offs.** A slow but live node can hit the bound and be treated as a miss.
 
-**Decision:** the follow-up review.
+**Decision:** [D21](#d21-what-bounds-a-send-or-a-read-on-an-already-open-socket).
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF8.
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF8. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
@@ -2875,25 +2935,29 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 
 ## L24. A `joining` shard copy can serve the set's own database name
 
-**Severity:** Low. **Role:** Architect. **Kind:** Correctness. **When:** Latent (a machine re-joined without a wipe). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Low. **Role:** Architect. **Kind:** Correctness. **When:** Latent (a machine re-joined without a wipe). **Status:** 🔴 Open. [Back to summary](#issues)
 
-**Where:** `build_copy` and the fill of a `joining` copy in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `rejoin_without_wipe` in the third-node suite.
+**Where:** `add_joining_copy` in [store.rs](../../../../crates/surrealastic/src/store.rs); `LaneCopy::catch_up` and `snapshot` in [writer.rs](../../../../crates/surrealastic/src/writer.rs); the fill of a `joining` copy in [layout.rs](../../../../crates/surrealastic/src/layout.rs); `rejoin_without_wipe` in the third-node suite. [scale.md — replacement and join](../scale.md#replacement-and-join).
 
-**Affects.** A `joining` shard copy can be filled without a snapshot build and serve the set's own database name. On a machine re-joined without a wipe, that can be the name the old id served. Harmless when the histories agree.
+**Affects.** A `joining` copy is inserted with `database` unset, so it serves the set's own name until a snapshot switches it. D13 snapshots a `joining` copy at 0 when the source is past 0. A set with an empty log serving its own name is the rejoin test's own allowance. The gap is a joining fill that skips that snapshot while the source is past 0, including a shard fill that falls through the no-source path onto the live name. On a machine re-joined without a wipe, that live name can still hold the old id's rows.
 
 **Flow.**
 
-1. A `joining` shard copy is filled without a snapshot build.
-2. It serves the set's database name (`database` NULL).
-3. A re-joined machine can serve the old name with the old rows.
+1. Placement inserts a `joining` row with no database name.
+2. Catch-up snapshots a `joining` copy at 0 when the source is past 0, into a second database, then switches.
+3. A fill that skips that snapshot writes into the set's own name.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: a `joining` shard copy is filled into a second database and switched, the same way a snapshot is.
+**Fix.**
 
-**Trade-offs.** Every joining shard fill takes a build.
+1. A `joining` copy whose source is past 0 is filled by snapshot into a second database and switched, the same way D13 already requires. A set with an empty log may still serve its own name.
+2. A shard fill that finds no catch-up source does not mark the copy `in_sync` on the live name.
+3. **Test:** a machine re-joined without a wipe, with the source past 0, serves a database named for the new id, never the set's own name and never the old id's.
 
-**Decision:** the follow-up review.
+**Trade-offs.** Every joining fill whose source is past 0 takes a build.
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF11.
+**Decision:** none. The fix restores D13 and the snapshot switch.
+
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF11. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
@@ -2925,24 +2989,28 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 
 ## L26. A body parameter named like a guard variable
 
-**Severity:** Low. **Role:** Security. **Kind:** hardening. **When:** Latent (a body parameter named like a guard variable). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Low. **Role:** Security. **Kind:** hardening. **When:** Latent (a body parameter named like a guard variable). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** `guard::script` in [guard.rs](../../../../crates/surrealastic/src/guard.rs); `body::accept_sql` in [body.rs](../../../../crates/surrealastic/src/body.rs).
 
-**Affects.** A body parameter bound after the guard's could overwrite a guard variable. M13 refuses such a name at the send.
+**Affects.** A body parameter bound after the guard's could overwrite a guard variable. M13 refuses such a name at the send. The builder already names parameters `p<n>`. `accept_sql` does not check parameter names.
 
 **Flow.**
 
 1. A body names a parameter like one of the guard's bound variables.
 2. The send refuses the name. A rule in `accept_sql` would refuse it earlier.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The direction recorded with the finding: `accept_sql` requires a parameter name of the form `p<n>`.
+**Fix.**
+
+1. `accept_sql` requires a parameter name of the form `p<n>`, the names the builder already emits.
+2. Keep the send-time refusal of a guard name.
+3. **Test:** `accept_sql` refuses a body whose parameter is `lsn` or any name that is not `p<n>`; a builder body still passes.
 
 **Trade-offs.** Bodies must use that naming.
 
-**Decision:** the follow-up review.
+**Decision:** none. The fix strengthens the body rule. The send already refuses the overwrite.
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF13.
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF13. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
@@ -2971,11 +3039,11 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 
 ## L28. The re-queued docs' projection is the next board's
 
-**Severity:** Low. **Role:** Architect. **Kind:** Correctness. **When:** Latent (the extraction board). **Status:** 🔴 Open. Waits for a follow-up review to record the choice. [Back to summary](#issues)
+**Severity:** Low. **Role:** Architect. **Kind:** Correctness. **When:** Latent (the extraction board). **Status:** 🔴 Open. [Back to summary](#issues)
 
 **Where:** `GraphOwner::requeue`, `jobs::claim_sha_job`, `serve`'s loop, in [project.rs](../../../../crates/venus-graph/src/project.rs) and [jobs.rs](../../../../crates/venus-graph/src/jobs.rs).
 
-**Affects.** `lost` merges the lost items into `graph_jobs.dirty_doc_ids`. Production projection of those docs is the next board's. `wiki_sha` of a fresh re-queued row stays empty.
+**Affects.** `lost` merges the lost items into `graph_jobs.dirty_doc_ids`. Production projection of those docs is the next board's. `wiki_sha` of a fresh re-queued row stays empty. The audit scope already says `serve` consuming rows without reading markdown is by design.
 
 **Flow.**
 
@@ -2983,13 +3051,16 @@ The split trigger (2 GB, 500k headings, p95), the split and epoch rebuild, night
 2. `serve` does not yet extract `dirty_doc_ids`.
 3. A fresh re-queued row keeps `wiki_sha` empty.
 
-**Fix.** The follow-up review records the choice before this unit is briefed. The projection itself stays the next board's, as this audit's scope already says. The direction recorded with the finding: say in the job row what a re-queue leaves (`wiki_sha`, `attempts`, `last_error`) until that board projects the docs.
+**Fix.** Documentation only. The projection itself stays the next board's.
+
+1. Say in the job-row notes what a re-queue leaves (`wiki_sha`, `attempts`, `last_error`) until the extraction board projects the docs.
+2. **Test:** none; a check of each statement against `requeue` and `claim_sha_job`.
 
 **Trade-offs.** The row stays pending for a holder that does not yet project.
 
-**Decision:** the follow-up review.
+**Decision:** none. The scope already defers the projection.
 
-**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF15.
+**Source:** [scale-audit-refindings1](./scale-audit-refindings1.md) RF15. Rereview: [scale-audit-rereview1](./scale-audit-rereview1.md).
 
 ---
 
@@ -3307,6 +3378,11 @@ The doc lines of the taken decisions landed in [scale.md](../scale.md), [recover
 - [scale.md — read path](../scale.md#read-path), [plan.md step 2](./plan.md#2-step-compose), and the [README](./README.md#what-runs-on-a-search-node): SurrealDB nodes start with `--strict` (D18, [M33](#m33-the-compose-nodes-run-without-strict-mode-and-a-read-of-a-dropped-database-answers-empty)). The compose flag is still open.
 - [scale.md — replacement and join](../scale.md#replacement-and-join), [plan.md — shape](./plan.md#shape), and the [README](./README.md#running-venus-graph-serve): the dev shape keeps the literal seeding rule, and the first graph node is joined before the first `serve` start (D19, [L27](#l27-the-dev-shapes-seeding-rule-and-copies--2)).
 
+**Still to land (taken 2026-12-23, rereview):**
+
+- [scale.md — health](../scale.md#failure-detection) and the README health line: a shard waiting in `rebuild_waiting` is yellow, with the reason (D20, [M27](#m27-a-shard-waiting-in-rebuild_waiting-is-not-a-health-signal)). The code change is still open.
+- [scale.md — protocol](../scale.md#protocol): `query_timeout` does not reach the WebSocket engine; a send or a read on an open socket uses the 8 s bound (D21, [M32](#m32-reads-and-writes-on-an-open-socket-to-a-paused-node-are-unbounded)). The code change is still open.
+
 **Still to land (fixes without a decision):**
 
 - [scale.md — defaults](../scale.md#defaults): `REPL_CATCHUP_BYTES` ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)); `REPL_LOG_ALERT_BYTES` ([H14](#h14-the-graph-set-stores-every-item-body-four-times-per-commit-and-neither-_repl_log-nor-_layout_commit-is-ever-trimmed)); a per-item size cap under `REPL_ENTRY_BYTES` ([H2](#h2-one-oversized-document-wedges-a-wikis-writes)); `REPL_SPOOL_DIR` if a spool stays ([M16](#m16-the-snapshot-transport-trusts-its-temp-file-a-truncated-transfer-and-an-unbounded-peer)); the reader credential pair ([M18](#m18-every-connection-signs-in-as-surrealdb-root-and-reads-are-not-proved-read-only)); the SDK's 64 MiB `max_message_size`, named once set explicitly ([H13](#h13-catch-up-reads-a-whole-batch-of-bodies-by-count-through-the-live-socket-and-a-slice-over-64-mib-resets-the-connection)); per-knob minimums ([L2](#l2-numeric-environment-values-wrap-silently-and-configuration-knobs-accept-zero)).
@@ -3426,7 +3502,7 @@ Where each item of this file comes from, by the old ids of the five records: [sc
 | [L30](#l30-monitor_live-fails-on-the-base-under-load) | `monitor_live` fails on the base under load | refindings1 RF17 |
 | [L31](#l31-layout_live-failed-once-with-key-collision-on-a-fresh-scratch) | `layout_live` failed once with `key collision` on a fresh scratch | refindings1 RF18 |
 | [L32](#l32-l20s-new-h17-step-is-flaky) | L20's new H17 step is flaky | refindings1 RF19 |
-| [L33](#l33-venus-graph-suites-lack-required-features) | venus-graph's suites lack `required-features` | refindings1 RF20 |
+| [L33](#l33-venus-graphs-suites-lack-required-features) | venus-graph's suites lack `required-features` | refindings1 RF20 |
 | [L34](#l34-the-e2e-harness-leaks-one-anonymous-docker-volume-per-run) | The e2e harness leaks one anonymous Docker volume per run | refindings1 RF21 |
 | [L35](#l35-document-debts-the-fixes-left) | Document debts the fixes left | refindings1 RF22 |
 | [L36](#l36-docker-exec-at-15-s-a-call-on-this-machine) | `docker exec` at 15 s a call on this machine | refindings1 RF23 |
