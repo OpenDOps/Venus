@@ -3,18 +3,26 @@ step:    1h
 role:    parent
 status:  complete
 date:    <YYYY-MM-DD HH:MM>
-inputs:  00-change.md, 01-spec-sources.md, 01-spec-inventory.md, 01-spec-matrix.md, 01-spec-findings.md, 01-spec-proposed.md, 01-spec-gate.md
+inputs:  00-change.md, 01-spec-sources.md, 01-spec-problem.md, 01-spec-inventory.md, 01-spec-matrix.md, 01-spec-findings.md, 06-spec-changes.md, 01-spec-gate.md
 -->
 Write the specification report from the artifacts, not from memory (spec-audit.md §10), in one file:
 <workdir>/spec-report.md for a PR or a diff, <document-stem>-spec-audit.md beside the document in `docs` mode.
 The review file carries only a short summary that links here (templates/review-template.md, "Specification audit").
-Delete these comments. Run status-colors.py on the report: the SD table carries the markers.
+Delete these comments. Run status-colors.py on the report: the SD table and the approval table carry the markers.
 
 # Specification audit: <PR title | branch | document> 
 
-<One line: what the change is, `base → head` (or the document set in `docs` mode), the author and their membership, the mode.>
+<One line: what the change is, `base → head` (or the document set in `docs` mode), the author and their membership, whether the change is `private`, the mode.>
 
-**Gate:** <pass | pass-with-proposals | limited | stop> — <the reasons on one line>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Risky and undesirable changes named here, one line each.> **Report used by:** <review paths, or "no review yet">.
+**Gate:** <pass | pass-with-proposals | limited | stop> — <the reasons on one line>. **Problem:** <PB1 spec `addressed` / code `solved`; PB2 spec `partly` / code `pending (review)`>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Risky and undesirable changes named here, one line each.> **Spec changes:** open <n>, approved <n>, rejected <n>, applied <n> (`06-spec-changes.md`, branch `spec/…`). **Report used by:** <review paths, or "no review yet">.
+
+## Problem scope
+
+| # | Problem | Source | Trigger | Expected after | Spec verdict | Code verdict | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| PB1 | <the problem, in the source's words> | <issue #12 / GHSA-… / description, 2nd paragraph / commits> | <when it happens> | <what must hold once the change lands; an `acceptance` rule, R<n>> | addressed / partly / not addressed / unclear | solved / partly / not solved / pending (<step>) / not verified (<why>) | <test, measurement, or —> |
+
+<`none stated` when no source names a problem — then the question for the author. A `partly`, `not addressed` or `unclear` verdict, and a `not solved` one, are named in the header.>
 
 ## Specification changes
 
@@ -42,37 +50,37 @@ Delete these comments. Run status-colors.py on the report: the SD table carries 
 
 | # | Change | Affects | What changes | Status | Closes when |
 | --- | --- | --- | --- | --- | --- |
-| S1 | V1 | R9 <or component, or user class> | <what is different for it> | check in code | <the verification that closes it, or the question, or — for safe> |
+| S1 | V1 | R9 <or component, or user class> | <what is different for it> | check in code | <the verification that closed it, or the question, or — for safe> |
 
 ## Proposed specification updates
 
-Patch: `<workdir>/01-spec-proposed.patch` (`git apply -p2`). Not applied to the reviewed branch. <In `docs` mode: the decisions below are applied to the documents by spec sync.>
+Spec worktree `<workdir>/spec-wt/` on branch `spec/<name>`; every row is one commit. Patch: `<workdir>/01-spec-approved.patch` once `spec-apply build` ran; not applied to the checkout. <In `docs` mode the same worktree holds the edits; `spec-apply apply` writes them into the documents.>
 
-| # | Document / section | Proposed text | Why (row) | Basis | Assessment |
-| --- | --- | --- | --- | --- | --- |
-| P1 | <doc § section> | <the sentence in the document's own words; `(unconfirmed)` when inferred> | V1 / F2 / K3 | stated / inferred | <conclusion, or "same as V1"> |
+| # | From | Document / section | What changes | Relation | Basis | Auto-approvable | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| SD1 | V1 | <doc § section> | <the sentence in the document's own words; `(unconfirmed)` when inferred> | adds / strengthens / stale / amends / contradicts | stated / inferred | yes / no | 🟡 Open |
 
-<An `Undesirable` change has its alternative written here, as its own P row.>
+<An `Undesirable` change has its alternative written here, as its own row.> **Next:** `spec-apply approve <workdir> <ids>` while rows are open · `spec-apply build <workdir>` once decided · `spec-apply apply <workdir> --to checkout` once built.
 
 ## Specification decisions
 
-Each addition is gated by A1–A5 (decision-gate.md §9): it only adds; it contradicts no rule, decision or other addition; it changes no security rule, architecture or interface; it is low risk with no open side effect; a source states it — or it is read from the code and taken as `unconfirmed`.
+Each row is gated by A1–A5 (decision-gate.md §9): it only adds; it contradicts no rule, decision or other row; it changes no security rule, architecture or interface; it is low risk with no open side effect; a source states it. The verdict says `auto-approvable` or `needs-human (An)`; approval is by a person, or by `--auto-approve-specs` for what it may.
 
 | # | Addition | A1 | A2 | A3 | A4 | A5 | Verdict | Status |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [SD1](#sd1-<slug>) | <P1: one line> | yes | yes | yes | yes | yes — <source> | auto-takeable | 🟢 Taken (auto), <YYYY-MM-DD> |
-| [SD2](#sd2-<slug>) | <P2: one line> | yes | yes | yes | yes | no — inferred | auto-takeable, unconfirmed | 🟢 Taken (auto), unconfirmed, <YYYY-MM-DD> |
-| [SD3](#sd3-<slug>) | <P3: one line> | yes | **no** — R2 design | — | — | yes — description | needs-human (A2) | 🟡 Open |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [SD1](#sd1-<slug>) | <one line> | yes | yes | yes | yes | yes — <source> | auto-approvable | 🟢 Approved (auto), <YYYY-MM-DD>, --auto-approve-specs |
+| [SD2](#sd2-<slug>) | <one line> | yes | yes | yes | yes | **no** — inferred | needs-human (A5) | 🟡 Open |
+| [SD3](#sd3-<slug>) | <one line> | yes | **no** — R2 design | — | — | yes — description | needs-human (A2) | 🟢 Approved, <YYYY-MM-DD>, <who> |
 
 ### SD1. <The addition in one sentence>
 
-<Where it lands (document, section); the rule it sits beside; the rows it rests on; for a `needs-human` verdict, the rule or addition that makes it a choice.>
+<Where it lands (document, section); the rule it sits beside; the rows it rests on; for a `needs-human` verdict, the rule or row that makes it a choice; the commit in `spec-wt`.>
 
 ## Specification gate
 
 **Result:** <pass | pass-with-proposals | limited | stop>. <The reasons.> Unread sources: <P-ids, or none>.
 
-**Questions for the author.** <One per stopping row: the two quotes, what each would mean for the code, the answer that settles it. Or "None".>
+**Questions for the author.** <One per stopping row: the two quotes, what each would mean for the code, the answer that settles it — approving the Open contradiction row is one form of it. Or "None".>
 
 ## Used by
 

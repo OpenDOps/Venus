@@ -2,12 +2,14 @@
 """spec-gate.py: compute the gate of a specification audit from its tables.
 
     spec-gate.py <workdir> compute [--specs <file>...]
-        read 01-spec-sources.md, 01-spec-matrix.md (divergence, coverage, side effects, assessment)
-        and 01-spec-proposed.md, check that they are complete, and write the result into
-        01-spec-gate.md: the gate, the conclusions of the changes, the audited specifications.
-        --specs names the audited documents in `docs` mode, so that a later review can tell whether
-        they changed. Anything below the marker line of an existing 01-spec-gate.md (the questions
-        and the answers) is kept.
+        read 01-spec-sources.md, 01-spec-problem.md, 01-spec-matrix.md (divergence, coverage, side
+        effects, assessment) and 06-spec-changes.md (the spec-change ledger), check that they are
+        complete, and write the result into 01-spec-gate.md: the gate, the conclusions of the changes,
+        the verdicts on the problem, the audited specifications. --specs names the audited documents in
+        `docs` mode, so that a later review can tell whether they changed. In `pr` and `diff` mode a
+        missing problem row makes the gate incomplete; `none stated`, `partly`, `not addressed` and
+        `unclear` are proposals, named in the report. Anything below the marker line of an existing
+        01-spec-gate.md (the questions and the answers) is kept.
     spec-gate.py <workdir> stale
         was the specification audited, and has it changed since?
 
@@ -64,7 +66,11 @@ MATRIX = ("id", "rule", "relation", "basis", "touched", "important", "declared")
 COVERAGE = ("id", "item", "kind", "files", "rule", "status")
 EFFECTS = ("id", "change", "affects", "what changes", "status")
 ASSESS = ("change", "problem", "benefit", "risk", "side effects")
-PROPOSALS = ("id", "why (row)")
+PROBLEM = ("id", "problem", "spec verdict", "code verdict")
+LEDGER = ("id", "from")
+SPEC_VERDICTS = {"addressed", "partly", "not addressed", "unclear", "pending", "—"}
+CODE_VERDICTS = {"solved", "partly", "not solved", "pending", "not verified", "—"}
+CHANGE_ID = re.compile(r"V\d+|SD\d+")
 MUST_COVER = ("code", "interface", "config")
 MARKER = "<!-- computed above by spec-gate.py; write below this line -->"
 EMPTY = ("", "—", "-", "–", "no", "none")
@@ -133,9 +139,9 @@ def conclude(benefit, risk, open_effects):
     return "Neutral / unproven"
 
 
-def evaluate(sources, matrix, coverage, assessment, effects, proposal_rows, state):
-    """(errors, stops, proposals, notes, conclusions, result)."""
-    errors, stops, proposals, notes, conclusions = [], [], [], [], []
+def evaluate(sources, matrix, coverage, assessment, effects, problems, ledger_rows, state):
+    """(errors, stops, proposals, notes, conclusions, verdicts, result)."""
+    errors, stops, proposals, notes, conclusions, verdicts = [], [], [], [], [], []
     basis_of = {}
 
     # Side effects: what a change does to a rule, a component or a user that it does not name.
@@ -148,8 +154,8 @@ def evaluate(sources, matrix, coverage, assessment, effects, proposal_rows, stat
         if not status:
             errors.append("%s: status is one of %s, not `%s`" % (label, ", ".join(sorted(EFFECT_STATUSES)), row["status"]))
             continue
-        if not re.findall(r"[VP]\d+", row["change"]):
-            errors.append("%s: `change` cites no V or P row" % label)
+        if not CHANGE_ID.findall(row["change"]):
+            errors.append("%s: `change` cites no V or SD row" % label)
             continue
         effect_of[sid] = (row, status in OPEN_EFFECTS)
         if status in OPEN_EFFECTS:
@@ -158,9 +164,9 @@ def evaluate(sources, matrix, coverage, assessment, effects, proposal_rows, stat
     # Assessments: problem, benefit, risk and side effects of each change, keyed by the row it assesses.
     assessed = {}
     for row in assessment:
-        ids = re.findall(r"[VP]\d+", row["change"])
+        ids = CHANGE_ID.findall(row["change"])
         if not ids:
-            errors.append("assessment `%s` cites no V or P row" % row["change"])
+            errors.append("assessment `%s` cites no V or SD row" % row["change"])
             continue
         benefit, risk = lead(row["benefit"], BENEFITS), lead(row["risk"], RISKS)
         if not benefit:
@@ -239,18 +245,33 @@ def evaluate(sources, matrix, coverage, assessment, effects, proposal_rows, stat
         elif status == "contradicted":
             notes.append("%s: the code breaks %s; a candidate finding for the review" % (label, ", ".join(rules)))
 
-    # Proposals: each is assessed through the row it comes from, or by its own assessment row (P<n>).
-    for row in proposal_rows:
+    # Problem scope: is the problem the change claims to solve solved — by the specification, by the code?
+    for row in problems:
         pid = row["id"]
-        why = re.findall(r"[VPFK]\d+", row["why (row)"])
-        if pid in assessed:
-            benefit, risk, sids, problem = assessed[pid]
+        label = "%s (%s)" % (pid, row["problem"][:60])
+        spec_v, code_v = lead(row["spec verdict"], SPEC_VERDICTS), lead(row["code verdict"], CODE_VERDICTS)
+        if not spec_v or not code_v:
+            errors.append("%s: spec verdict is addressed / partly / not addressed / unclear, code verdict is solved / "
+                          "partly / not solved / pending (<step>) / not verified (<why>)" % label)
+            continue
+        if word(row["problem"]) == "none stated":
+            proposals.append("%s: no source states the problem — ask the author what the change is for" % pid)
+        if spec_v in ("partly", "not addressed", "unclear"):
+            proposals.append("%s: the specification %s the problem" % (pid, spec_v))
+        verdicts.append([pid, row["problem"], row.get("source", "—"), row["spec verdict"], row["code verdict"], row.get("evidence", "—")])
+
+    # Spec changes (the ledger): each is assessed through the row it comes from, or by its own assessment row (SD<n>).
+    for row in ledger_rows:
+        sid = row["id"]
+        src = CHANGE_ID.findall(row.get("from", ""))
+        if sid in assessed:
+            benefit, risk, sids, problem = assessed[sid]
             open_effects = [s for s in sids if s in effect_of and effect_of[s][1]]
-            conclusions.append([pid, "proposal: " + row.get("text", row.get("section", ""))[:80], problem, benefit, risk,
-                                sids, open_effects, conclude(benefit, risk, open_effects)])
-        elif state and not any(w in assessed for w in why):
-            errors.append("%s: a proposal has no assessment; its `why (row)` cites %s, none of them assessed" % (
-                pid, ", ".join(why) or "nothing"))
+            conclusions.append([sid, "spec change: " + row.get("file", "") + " " + row.get("section", ""), problem, benefit,
+                                risk, sids, open_effects, conclude(benefit, risk, open_effects)])
+        elif state and not any(w in assessed for w in src):
+            errors.append("%s: a spec change has no assessment; its `from` cites %s, none of them assessed" % (
+                sid, ", ".join(src) or "nothing"))
 
     for row in sources:
         status = lead(row["state"], SOURCE_STATES)
@@ -275,7 +296,7 @@ def evaluate(sources, matrix, coverage, assessment, effects, proposal_rows, stat
         result = "pass-with-proposals"
     else:
         result = "pass"
-    return errors, stops, proposals, notes, conclusions, result
+    return errors, stops, proposals, notes, conclusions, verdicts, result
 
 
 def digest(path):
@@ -288,9 +309,8 @@ def digest(path):
 
 def cmd_compute(workdir, args):
     state = change_state(workdir)
-    names = ("01-spec-sources.md", "01-spec-matrix.md", "01-spec-proposed.md")
-    texts = {name: read(workdir, name) for name in names}
-    missing = [name for name in names[:2] if texts[name] is None]
+    texts = {name: read(workdir, name) for name in ("01-spec-sources.md", "01-spec-matrix.md", "01-spec-problem.md", "06-spec-changes.md")}
+    missing = [name for name in ("01-spec-sources.md", "01-spec-matrix.md") if texts[name] is None]
     if missing:
         print("incomplete: missing %s" % ", ".join(missing))
         return 2
@@ -298,7 +318,8 @@ def cmd_compute(workdir, args):
     found = tables(texts["01-spec-matrix.md"])
     matrix, coverage = pick(found, MATRIX), pick(found, COVERAGE)
     assessment, effects = pick(found, ASSESS) or [], pick(found, EFFECTS) or []
-    proposal_rows = (pick(tables(texts["01-spec-proposed.md"]), PROPOSALS) or []) if texts["01-spec-proposed.md"] else []
+    problems = (pick(tables(texts["01-spec-problem.md"]), PROBLEM) or []) if texts["01-spec-problem.md"] else []
+    ledger_rows = (pick(tables(texts["06-spec-changes.md"]), LEDGER) or []) if texts["06-spec-changes.md"] else []
     pre = []
     if not sources:
         pre.append("01-spec-sources.md has no source rows")
@@ -306,10 +327,12 @@ def cmd_compute(workdir, args):
         pre.append("01-spec-matrix.md has no divergence rows")
     if state and not coverage:
         pre.append("01-spec-matrix.md has no coverage rows")
+    if state and not problems:
+        pre.append("01-spec-problem.md has no problem row (a change needs a problem scope: an issue, the description, or `none stated`)")
     if not state and not args.specs:
         pre.append("`docs` mode needs --specs, the audited documents")
-    errors, stops, proposals, notes, conclusions, result = evaluate(
-        sources or [], matrix or [], coverage or [], assessment, effects, proposal_rows, state)
+    errors, stops, proposals, notes, conclusions, verdicts, result = evaluate(
+        sources or [], matrix or [], coverage or [], assessment, effects, problems, ledger_rows, state)
     errors = pre + errors
     if errors:
         print("incomplete")
@@ -324,8 +347,8 @@ def cmd_compute(workdir, args):
         specs = [(os.path.abspath(p), digest(p)) for p in args.specs]
     out = ["<!--", "step:    1h", "role:    parent", "status:  complete",
            "date:    %s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-           "inputs:  01-spec-sources.md, 01-spec-matrix.md, 01-spec-proposed.md", "-->", "", "# Specification gate", "",
-           "**Result:** %s" % result, ""]
+           "inputs:  01-spec-sources.md, 01-spec-problem.md, 01-spec-matrix.md, 06-spec-changes.md", "-->", "",
+           "# Specification gate", "", "**Result:** %s" % result, ""]
     for title, lines in (("Stops the review", stops), ("Proposals and gaps", proposals), ("Notes", notes)):
         if lines:
             out += ["## " + title, ""] + ["- " + line for line in lines] + [""]
@@ -338,13 +361,19 @@ def cmd_compute(workdir, args):
             out.append("| %s | %s | %s | %s | %s | %s | **%s** | %s |" % (
                 rid, rule, problem or "—", benefit, risk, effects, conclusion, FOLLOWS[conclusion.replace(" (unconfirmed)", "")]))
         out.append("")
+    if verdicts:
+        out += ["## Problem verdicts", "",
+                "| problem | statement | source | spec verdict | code verdict | evidence |",
+                "| --- | --- | --- | --- | --- | --- |"]
+        out += ["| %s | %s | %s | %s | %s | %s |" % tuple(v) for v in verdicts] + [""]
     out += ["## Audited specifications", "", "| Specification | sha1 |", "| --- | --- |"]
     out += ["| `%s` | %s |" % row for row in specs] + ["", MARKER]
     old = read(workdir, "01-spec-gate.md") or ""
     tail = old.split(MARKER, 1)[1] if MARKER in old else "\n\n## Questions for the author\n\nNone yet.\n\n## Answers\n\nNone yet.\n"
     with open(os.path.join(workdir, "01-spec-gate.md"), "w", encoding="utf-8") as handle:
         handle.write("\n".join(out) + tail)
-    print("result=%s stops=%d proposals=%d notes=%d conclusions=%d" % (result, len(stops), len(proposals), len(notes), len(conclusions)))
+    print("result=%s stops=%d proposals=%d notes=%d conclusions=%d problems=%d" % (
+        result, len(stops), len(proposals), len(notes), len(conclusions), len(verdicts)))
     for line in stops:
         print("  stop: " + line)
     return 1 if result == "stop" else 0

@@ -16,7 +16,7 @@ which also checks every anchor and removes the parts. Delete these comments and 
 
 ## Specification audit
 
-**Gate:** <pass | pass-with-proposals | limited> — <the reasons on one line>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Each `Risky` or `Undesirable` change, one line: `V3` R4 retry — **Risky**: mitigations in the report.> **Side effects verified here:** <S1 on R9 — verified in Step 4a: <result>; or "none open">. Report: `<workdir>/spec-report.md`.
+**Gate:** <pass | pass-with-proposals | limited> — <the reasons on one line>. **Problem:** <PB1 — spec `addressed`, code `solved` (E2); PB2 — spec `unclear`, code `not solved` → issue M3>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Each `Risky` or `Undesirable` change, one line: `V3` R4 retry — **Risky**: mitigations in the report.> **Spec changes:** open <n>, approved <n>, rejected <n> — `<workdir>/06-spec-changes.md`; next: `spec-apply approve <workdir> <ids>`. **Side effects verified here:** <S1 on R9 — verified in Step 4a: <result>; or "none open">. Report: `<workdir>/spec-report.md`.
 
 This review checks [<doc>](<relative-path>) (<scope>) against its implementation (<YYYY-MM-DD>) using `<design-code-review-v2 | security-audit-review>`. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <…>). Specification: <audited on YYYY-MM-DD, result … | assumed audited | audited on YYYY-MM-DD, changed since: … | limited: intent inferred from code>.
 
@@ -50,7 +50,7 @@ One of the two, from `02-context.md`. A design review writes the Domain Context 
 
 ## Decisions
 
-Decisions to make before implementing the fixes that depend on them. All open decisions list the recommended option first. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <design, subplan, plan, readme>). Verdicts follow the decision gate (the skill's `decision-gate.md`, criteria C1–C7): `auto-takeable` decisions are already taken with the recommended option and landed by spec sync (in a PR or diff review, as a proposed patch); `needs-human` ones wait for a choice. Both matrices are in `.review-work/<review-stem>/05-decisions.md`.
+Decisions to make before implementing the fixes that depend on them. All open decisions list the recommended option first. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <design, subplan, plan, readme>). Verdicts follow the decision gate (the skill's `decision-gate.md`, criteria C1–C7): `auto-takeable` decisions are already taken with the recommended option, and their document edits are proposed by spec sync as `SD` rows of `06-spec-changes.md` (landed only by `spec-apply apply`); `needs-human` ones wait for a choice. Both matrices are in `.review-work/<review-stem>/05-decisions.md`.
 
 | # | Question | Options | Issue | Verdict | Status |
 | --- | --- | --- | --- | --- | --- |

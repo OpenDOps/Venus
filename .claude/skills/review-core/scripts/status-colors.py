@@ -4,11 +4,15 @@
 Every status of a review written from the shared template carries a color marker, so that the
 Decisions table, the Issues table and each issue read at a glance:
 
-    🟢  finished      an issue `Done`, `Accepted` or `Overstated`; a decision `Taken` (any form) or `Closed`
+    🟢  finished      an issue `Done`, `Accepted` or `Overstated`; a decision `Taken` (any form) or `Closed`;
+                      a spec change `Approved`, `Approved (auto)`, `Rejected` or `Applied`
     🟡  in hand, or waiting on a choice
                       an issue `In progress`, `Testing`, `Paused` or `Blocked`;
-                      a decision `Open` or `Taken in part`
+                      a decision `Open` or `Taken in part`; a spec change `Open`
     🔴  to do         an issue `Open`
+
+A spec change is an `SD` row: in the ledger `06-spec-changes.md`, in the approval table of a
+specification report, or under an `### SDn.` heading. Its status is the cell that says the word.
 
     status-colors.py <review-file>            add or correct the markers, in place
     status-colors.py <review-file> --check    change nothing; exit 1 and list what is missing or wrong
@@ -30,6 +34,10 @@ MARKERS = (GREEN, YELLOW, RED)
 DECISION_RULES = [
     (("open", "taken in part"), YELLOW),
     (("taken", "closed", "decided"), GREEN),
+]
+CHANGE_RULES = [  # a spec change (SD row of 06-spec-changes.md, or the approval table of a specification report)
+    (("open",), YELLOW),
+    (("approved", "rejected", "applied"), GREEN),
 ]
 ISSUE_RULES = [
     (("done", "accepted", "overstated"), GREEN),
@@ -100,21 +108,33 @@ def process(text):
             section = line.lstrip("#").strip()
             in_fix_order = section.lower().startswith("fix order")
             continue
-        # 1. The two summary tables.
+        # 1. The summary tables: Decisions and Issues (status in the last cell), and a spec-change
+        #    table (an SD row: the ledger 06-spec-changes.md, or a report's approval table) where the
+        #    status is the cell that says Open / Approved / Rejected / Applied — the ledger has more
+        #    columns after it.
         cells = split_row(line)
-        if cells and len(cells) >= 2 and re.match(r"^\s*\[[A-Z]+\d+\]\(", cells[0]):
-            is_decision = "decisions" in section.lower()  # the Decisions block, or the SD table of a specification report
-            is_issue = section.lower().startswith("issues")
-            if not (is_decision or is_issue):
+        if cells and len(cells) >= 2 and (re.match(r"^\s*\[[A-Z]+\d+\]\(", cells[0]) or re.match(r"^\s*SD\d+\s*$", cells[0])):
+            is_change = bool(re.match(r"^\s*\[?SD\d+", cells[0]))
+            is_decision = not is_change and "decisions" in section.lower()
+            is_issue = not is_change and section.lower().startswith("issues")
+            if not (is_decision or is_issue or is_change):
                 continue
-            color = color_for(cells[-1], DECISION_RULES if is_decision else ISSUE_RULES)
+            if is_change:
+                idx = next((k for k, c in enumerate(cells)
+                            if re.match(r"^(open|approved|rejected|applied)\b", re.sub(r"^[^\w]+", "", c.strip().lower()))), None)
+                if idx is None:
+                    changes.append((i + 1, "unknown status", line, None))
+                    continue
+            else:
+                idx = len(cells) - 1
+            color = color_for(cells[idx], CHANGE_RULES if is_change else DECISION_RULES if is_decision else ISSUE_RULES)
             if color is None:
-                if cells[-1].strip() and cells[-1].strip() != "Status":
+                if cells[idx].strip() and cells[idx].strip() != "Status":
                     changes.append((i + 1, "unknown status", line, None))
                 continue
-            new_cell = set_marker(cells[-1], color)
-            if new_cell != cells[-1]:
-                cells[-1] = new_cell
+            new_cell = set_marker(cells[idx], color)
+            if new_cell != cells[idx]:
+                cells[idx] = new_cell
                 changes.append((i + 1, "table", line, "|" + "|".join(cells) + "|"))
                 lines[i] = "|" + "|".join(cells) + "|"
             continue
@@ -123,7 +143,8 @@ def process(text):
         #    `Taken` / `Open`, which only the decision rules know).
         if "**Status:**" in line:
             head, _, rest = line.partition("**Status:**")
-            rules = DECISION_RULES if re.match(r"^(D|SD)\d+\.", section) else ISSUE_RULES
+            rules = CHANGE_RULES if re.match(r"^SD\d+\.", section) else \
+                DECISION_RULES if re.match(r"^D\d+\.", section) else ISSUE_RULES
             color = color_for(rest, rules)
             if color is None:
                 if rest.strip():

@@ -389,7 +389,7 @@ How each edit is made, because other sessions may be taking decisions in the sam
 4. Merge the branch once — the parent is the only merger (§8) — then record each issue `Done` with its **Actual** paragraph (§11): the files and sections changed, and the links and statements checked. The other statuses of §11 apply as they are: `Blocked (<what is missing>)` for a document that cannot be written yet, `Open` with a note for one that failed its checks.
 5. In the report, the last wave is listed by issue with its checks.
 
-Document lines that belong to a decision, not to an issue, are not written here: they stay with the `spec-sync` skill. Autotake of a decision runs that skill at once; a decision a person takes later runs it then.
+Document lines that belong to a decision, not to an issue, are not written here: they go to the **spec worktree** through `spec-sync`, each as one `SD` row of `06-spec-changes.md`, status `Open` until a person or `--auto-approve-specs` approves it and [spec-apply](../spec-apply/SKILL.md) applies it. Autotake of a decision runs that skill at once; a decision a person takes later runs it then, and that take approves the rows its option notes list. **No fix waits for the approval of a spec-change row**: the ledger is the documents' business, landed after the run; a unit is held only by a `D` decision it follows, or by an `SD` its Decision pointer names (§13.4a).
 
 ## 13. Findings and refound decisions
 
@@ -430,7 +430,7 @@ When the current refindings file has an Open decision, or the review holds issue
 1. Re-reads each held finding against the current code and the specs.
 2. Runs the decision gate (C1–C7) on every decision those findings call for.
 3. Takes every auto-takeable decision with its recommended option, and writes it into the review's Decisions block.
-4. Runs `spec-sync` for every decision it just took, and marks those Doc updates lines as landed.
+4. Runs `spec-sync` for every decision it just took: its edits go into the spec worktree as `SD` rows of `06-spec-changes.md` (`Open`; a person's take approves the rows its option notes list), and the Doc updates lines are marked proposed, not landed.
 5. Moves every issue that needs no remaining needs-human decision into the review report this skill is running, with a Fix the run can brief, and places it on a related wave of the review's fix order.
 6. Leaves every needs-human decision, and every issue that follows it, in the rereview file.
 

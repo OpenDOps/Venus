@@ -16,6 +16,7 @@ A missing or stale specification is **not a failure**. It is written up as a pro
 - **Without the flag** in the second row, run `spec-gate.py <workdir> stale` and write one line in the review header: *audited on `<date>`*, *audited on `<date>`, changed since: `<files>`*, or *specification assumed audited*. It warns; it never stops the run.
 - **`diff` mode** covers everything since the merge base with the default branch, with uncommitted and untracked files; `--base <ref>` overrides it and `--path <path>…` limits it to the target. Generated files ([change-source.md](change-source.md)) are never read. With no change (exit 3) and no document, ask for a scope.
 - **GitHub only.** A GitLab URL is refused with that reason.
+- **Flags.** `--issue <url|number|file>` (the problem scope) and `--include <path>` (a vendored file under review) go to the collector ([change-source.md](change-source.md)). `--auto-approve-specs` approves, after the audit and after the review's spec sync, every ledger row it may — A1–A5 all hold and the basis is `stated`; a contradiction, an `unconfirmed` rule, a security, interface or architecture change, a high risk or an open side effect still waits for a person ([spec-apply](../spec-apply/SKILL.md)). It approves; it never applies: only `spec-apply apply` touches the checkout.
 
 ## 2. Sources and their priority
 
@@ -48,19 +49,32 @@ All in the review's work directory ([rule-register.md](rule-register.md) §0), e
 | Step | Work | Artifact |
 | --- | --- | --- |
 | 1a Collect | `scripts/collect-change.py <workdir> pr <url>` or `diff [--base <ref>] [--path <path>…]`: pins the commits, stores the text (bot comments apart), the diff without generated files, and the base and head version of each spec | `00-change.md`, `change/` |
-| 1b Sources | read every source; decide its priority; add specs found on the way with `collect-change.py <workdir> spec <path>` | `01-spec-sources.md` |
+| 1b Sources and problem | read every source; decide its priority; add specs found on the way with `collect-change.py <workdir> spec <path>`; then write the problem scope from the problem sources (below) | `01-spec-sources.md`, `01-spec-problem.md` |
 | 1c Inventory | every rule the change adds, edits or removes in a document (§5) | `01-spec-inventory.md` |
-| 1d Rules | extend the rule register with the touched rules, their source and their basis | `01-rules.md` |
+| 1d Rules | extend the rule register with the touched rules, their source and their basis; each *expected after* of the problem scope becomes an `acceptance` rule | `01-rules.md` |
 | 1e Divergence | rule × source matrix, then coverage of the change, then the side effects and the assessment of every change (§6) | `01-spec-matrix.md` |
-| 1f Checks | logic, completeness, damage to the original (§7) | `01-spec-findings.md` |
-| 1g Proposal | the updates the specification needs (§9), each gated as a specification decision `SD` | `01-spec-proposed.md`, `01-spec-proposed.patch` |
-| 1h Gate | `scripts/spec-gate.py <workdir> compute` (§8): the gate and the conclusions of the changes; then the questions for the author and the specification report (§10) | `01-spec-gate.md`, `spec-report.md` |
+| 1f Checks | logic, completeness, damage to the original (§7); then the **spec verdict** of each problem | `01-spec-findings.md`, `01-spec-problem.md` |
+| 1g Proposal | the updates the specification needs (§9): each one commit in `<workdir>/spec-wt/` and one row `SD` of the ledger, gated by A1–A5 | `spec-wt/`, `06-spec-changes.md` |
+| 1h Gate | `scripts/spec-gate.py <workdir> compute` (§8): the gate, the conclusions of the changes, the problem verdicts; then the questions for the author and the specification report (§10) | `01-spec-gate.md`, `spec-report.md` |
 
 `docs` mode has no change: 1a and 1c are skipped, the coverage, side-effects and assessment tables are left out (nothing changed to assess), and the gate names the documents: `compute --specs <file>…`.
 
 These steps run on the parent. For a large document set the reading of 1b may be split over read-only agents named `spec read <source>`; the matrix, the checks and the gate stay on the parent.
 
 `01-spec-sources.md` has one table: `| id | source | priority | state | read at | what it specifies |`. Ids are `P1`, `P2`, …; `state` is `read`, `unread` or `not a spec`. Every row of the `References` table of `00-change.md` ends in one of them. Generated and vendored documents, and bot comments, are not rows: they are counted on one line of `00-change.md` and never read. `read at` is the commit, or the date for an issue or a page.
+
+**Problem scope** (`01-spec-problem.md`, written after the sources). A change is reviewed against the problem it claims to solve, so the problem is written down before anything is compared. One row per problem, in `pr` and `diff` mode at least one:
+
+```
+| id | problem | source | basis | trigger | expected after | spec verdict | code verdict | evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| PB1 | the store answers 503 under load | issue #12 | stated | 3× the nominal load | a full queue answers 429 | addressed | pending (review) | — |
+```
+
+- **Source order:** `--issue`; a linked issue or advisory; the description; the commits. When an issue and a description both exist they are compared, and a disagreement is a matrix row. A fix suggested in an issue is a **claim**, not a rule. When no source states a problem, write `none stated` and ask the author: the gate makes it a proposal, named in the report.
+- `trigger` is when it happens; `expected after` is what must hold once the change lands — it becomes an `acceptance` rule in `01-rules.md`, so the review checks the code against it.
+- **Spec verdict** (1f): `addressed`, `partly`, `not addressed` or `unclear` — does the changed and proposed specification describe the fix? `partly`, `not addressed` and `unclear` are proposals, named in the report.
+- **Code verdict** (the review's Step 4a / 4c; `pending (<step>)` until then): `solved`, `partly`, `not solved`, `not verified (<why>)`. `solved` needs a test that fails with the production files at the base and passes at the head. `not solved` becomes an issue of the review; `partly` says what is missing. A standalone audit leaves `pending (review)`.
 
 ## 5. Inventory
 
@@ -120,7 +134,7 @@ One row per rule, not per file: `| id | file | section | change | before | after
 
 `change` cites the `V` row. `status` is `safe` (with the reason), `rule added` (a proposal states it), `check in code` (the review verifies it in its verification step — it is never put into a role brief, whose reader must not receive a suspicion) or `ask author`. The search covers the rules that share the change's terms or data, its direct callers and readers, and the operators and users of the behaviour.
 
-**Assessment.** Every change is assessed — each `V` row that `adds`, `amends` or `contradicts`, and each proposal no such row covers (keyed `P<n>`):
+**Assessment.** Every change is assessed — each `V` row that `adds`, `amends` or `contradicts`, and each spec change in the ledger no such row covers (keyed by its `SD<n>`):
 
 ```
 ## Assessment
@@ -145,6 +159,7 @@ On the original, the changed and the proposed text together. Each finding is `F1
 1. **Logic.** Rules that cannot hold together; a state with no way out or no way in; a default that breaks a limit; circular definitions; one term with two meanings.
 2. **Completeness.** For each new behaviour: failure, timeout and retry; empty, zero, maximum and repeated input; concurrent use; upgrade of existing data and rollback; who may do it; how an operator sees it. Ask only what applies to this behaviour, and name the missing sentence.
 3. **Damage to the original.** For every added, edited or removed rule, look up the original rules that share its terms, its data or its code locus, and ask whether each still holds. A security rule that becomes weaker is always a finding, also when it is declared.
+4. **Problem.** For each problem of the scope (§4): does the changed and proposed specification describe the fix? Write the **spec verdict** — `addressed`, `partly` (what is missing), `not addressed` (the change does something else than it says) or `unclear` (the problem statement cannot be told from the text). The code verdict is the review's.
 
 A check that finds a contradiction adds or changes a matrix row, because the gate reads only the matrix. A gap becomes a proposal.
 
@@ -155,7 +170,7 @@ Computed by `spec-gate.py`, never asserted. Incomplete tables (exit 2) are finis
 | Result | When | What follows |
 | --- | --- | --- |
 | `pass` | nothing to report | the review runs |
-| `pass-with-proposals` | gaps, stale lines, inferred rules, unread sources, an open side effect, or a contradiction on a rule that is neither touched nor important | the review runs; the proposals are reported |
+| `pass-with-proposals` | gaps, stale lines, inferred rules, unread sources, an open side effect, a contradiction on a rule that is neither touched nor important, or a problem the sources do not state (`none stated`) or the specification `partly` / `not addressed` / `unclear` solves | the review runs; the proposals are reported |
 | `limited` | no changed code is covered by a stated rule | the review runs, limited (below) |
 | `stop` | an undeclared contradiction on a touched or an important rule; or an `undecidable` rule that is both | the review does not start |
 
@@ -186,29 +201,32 @@ A `Risky` or `Undesirable` change is named in the specification report's header 
 
 ## 9. The proposed specification
 
-**Proposed PR specification** = the original, with the change's own edits, with the proposed updates. It is the document the review reads as its design, and its rules are the rows of `01-rules.md`.
+**Proposed PR specification** = the original, with the change's own edits, with the approved updates. It is the document the review reads as its design, and its rules are the rows of `01-rules.md`. An `Open` change is **not a rule**: no finding may rest on it.
 
-1. `collect-change.py <workdir> propose` copies the head version of each kept spec to `change/specs/proposed/`. Edit those copies; create a new file there when no document fits.
-2. Write each gap, stale line and inferred rule in the document's own words. Mark an inferred one `(unconfirmed)`. Never write matrix, rule or finding ids into a document.
-3. Never settle a contradiction in the patch. It is a question for the author.
-4. `collect-change.py <workdir> patch` writes `01-spec-proposed.patch`, which applies with `git apply -p2`. `01-spec-proposed.md` lists each edit: `| id | file | section | text | why (row) | basis |`.
-5. Each proposal is a **specification decision** — `SD1`, `SD2`, … — in the specification report, gated by A1–A5 ([decision-gate.md](decision-gate.md) §9) and assessed (§6). One that only adds, contradicts nothing, changes no security rule, architecture or interface, is low risk with no open side effect, and is stated by a source is `Taken (auto)`; the same addition known only from the code is `Taken (auto), unconfirmed`. Anything else stays `Open` for a person. A proposal with an `Undesirable` conclusion gets an alternative written beside it.
+1. `scripts/spec-worktree.py <workdir> create` cuts `<workdir>/spec-wt/` — in `pr` mode on `spec/pr-<n>` from the PR head, in every other mode from `HEAD` with the uncommitted documents as a baseline commit — and starts the ledger `06-spec-changes.md`.
+2. Write each gap, stale line and inferred rule in the worktree's documents, in the document's own words. Mark an inferred one `(unconfirmed)`. Never write matrix, rule, finding or `SD` ids into a document or a commit message.
+3. **Every proposed edit is one commit and one ledger row:** `spec-worktree.py <workdir> add --id SD<n> --from <V|K|F row> --file <path> --section <section> --relation <adds|strengthens|stale|amends|contradicts> --basis <stated|inferred> [--depends SD<m>]`. The row starts `Open`. The commit message names the change, never its id. A change written over another one declares it with `--depends`; `build` refuses an approved change that stands on a rejected one.
+4. A **contradiction** is written too — with the recommended wording, both quotes, and status `Open`. The gate still stops. Approving it is the answer: the matrix row becomes `amends`, declared by the approval, and `resume` continues.
+5. Each row is a **specification decision** — `SD1`, `SD2`, … — in the specification report, gated by A1–A5 ([decision-gate.md](decision-gate.md) §9) and assessed (§6). A1–A5 decide `auto-approvable`; approval happens only by a person ([spec-apply](../spec-apply/SKILL.md) `approve`) or, for the rows the flag may approve, with `--auto-approve-specs`. A row with an `Undesirable` conclusion gets an alternative written beside it.
+6. `spec-worktree.py <workdir> build` rebuilds a clean branch from the approved commits, in ledger order, and writes `01-spec-approved.patch`; `apply --to checkout|branch` is the only thing that edits the checkout.
 
-**Patch only.** In `pr` and `diff` mode no document of the reviewed branch is edited: not by this module, and not by the autotake and [spec-sync.md](spec-sync.md) that follow. Nothing is posted to the PR, committed or pushed unless the user asks for it. In `docs` mode the documents are the user's own: the `SD`s are gated the same way (item 5) and spec sync writes the taken ones into the documents, while a contradiction with more than one reasonable answer is an ordinary `D` decision of [decision-gate.md](decision-gate.md) §8.
+**Never the checkout.** In `pr`, `diff` and `docs` mode alike, no document of the checkout is edited by this module, by the autotake or by the [spec-sync.md](spec-sync.md) that follows: every edit goes to `spec-wt/` first and lands only through `spec-apply apply`. Nothing is posted to the PR, committed to its branch or pushed unless the user asks for it. In `docs` mode a contradiction with more than one reasonable answer is an ordinary `D` decision of [decision-gate.md](decision-gate.md) §8, whose document edits become ledger rows the same way.
+
 
 ## 10. The specification report, and what the review says
 
 The audit is written to its **own file**, from the artifacts, as [templates/spec-report.md](templates/spec-report.md) says: `<workdir>/spec-report.md` in `pr` and `diff` mode, `<document-stem>-spec-audit.md` beside the document in `docs` mode. It has a different reader from a code review — the person who owns the documents — and one audit can serve several reviews. In order:
 
-1. **Header**: the change, the pinned commits, the author's membership, the gate result, the changes by conclusion, the risky and undesirable ones named.
-2. **Specification changes**: the inventory. When there are none, that sentence.
-3. **Specification divergence**: the matrix rows that are not `same`, and the coverage rows that are not `covered` or `n/a`; then the findings of §7. The count of the rows left out is given.
-4. **Change conclusions**: the table from `01-spec-gate.md`, then the side effects, the open ones first with what closes them.
-5. **Proposed specification updates**: the list, and the path of the patch. An `Undesirable` change has its alternative here.
-6. **Specification decisions**: `SD1…`, each with its A1–A5 verdict, its status, and under it the one-sentence choice and the rows it rests on (§9; [decision-gate.md](decision-gate.md) §9).
-7. **Specification gate**: the result, the reasons, the questions for the author, the unread sources.
-8. **Used by**: the reviews written against this audit, with their paths.
+1. **Header**: the change, the pinned commits, the author's membership, whether it is `private`, the gate result, the problem verdicts in one line, the changes by conclusion, the risky and undesirable ones named, and the spec changes by approval status.
+2. **Problem scope**: the table from `01-spec-problem.md` with both verdicts and the evidence; a problem that is `none stated`, `partly`, `not addressed` or `unclear` is named.
+3. **Specification changes**: the inventory. When there are none, that sentence.
+4. **Specification divergence**: the matrix rows that are not `same`, and the coverage rows that are not `covered` or `n/a`; then the findings of §7. The count of the rows left out is given.
+5. **Change conclusions**: the table from `01-spec-gate.md`, then the side effects, the open ones first with what closes them.
+6. **Proposed specification updates**: the ledger `06-spec-changes.md` as the **approval table** — `SD`, what it changes, relation, basis, auto-approvable, status — with the worktree branch, and `01-spec-approved.patch` once `build` ran. An `Undesirable` change has its alternative here. The next command is written at the end: `spec-apply approve <workdir> <ids>` while rows are `Open`, `spec-apply build <workdir>` once they are decided, `spec-apply apply <workdir> --to checkout` once built.
+7. **Specification decisions**: `SD1…`, each with its A1–A5 verdict, its status, and under it the one-sentence choice and the rows it rests on (§9; [decision-gate.md](decision-gate.md) §9).
+8. **Specification gate**: the result, the reasons, the questions for the author, the unread sources.
+9. **Used by**: the reviews written against this audit, with their paths.
 
-After `stop` the run ends with the report: **no review is written.** `resume <workdir>` continues after the author answered.
+After `stop` the run ends with the report: **no review is written.** `resume <workdir>` continues after the author answered; approving the Open contradiction is one form of the answer.
 
-**In the review**, right after the title, one short section as `review-part0.md` ([report.md](report.md) §1a): the gate and its reasons on one line; the changes by conclusion; every `Risky` or `Undesirable` change named with its conclusion; each `check in code` side effect with the result of its verification; and the path of the report. Nothing else of the audit is copied into the review — a reader follows the link. A PR's or a diff's review is written to `<workdir>/review.md` unless `--out` says otherwise, so the reviewed branch gains no file.
+**In the review**, right after the title, one short section as `review-part0.md` ([report.md](report.md) §1a): the gate and its reasons on one line; the problem verdicts (`PB1 addressed / solved`, …); the changes by conclusion; every `Risky` or `Undesirable` change named with its conclusion; the spec changes by approval status and the path of `06-spec-changes.md`; each `check in code` side effect with the result of its verification; and the path of the report. Nothing else of the audit is copied into the review — a reader follows the link. A PR's or a diff's review is written to `<workdir>/review.md` unless `--out` says otherwise, so the reviewed branch gains no file.
