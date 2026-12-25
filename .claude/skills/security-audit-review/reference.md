@@ -45,6 +45,7 @@ fingerprint: <file>::<function>::<sink>
 severity_proposal: Critical | High | Medium | Low
 when: Live | Latent (<precondition>)
 path: <fn_a> → <fn_b> → <sink>
+entry: <for code a framework calls: the framework entry and its steps between the events; none otherwise>
 broken_control: <what should have stopped it and why it does not>
 preconditions: <state or input needed>
 impact: <what an attacker or an accident achieves>
@@ -62,7 +63,7 @@ You are `verify <candidate>` — `reverify <candidate>` for the second pass of `
 
 1. Open every function on the path and confirm the value flows as claimed. Quote the controlling lines by function name.
 2. Name the precondition precisely, and whether it is reachable in the default configuration (Live) or needs something else (Latent, say what).
-3. Name the production entry points and the tests that reach the code the proposed fix changes. A production path, or a test path, keeps the candidate eligible. Test hardening and test fixes stay eligible when a test reaches the code. When neither a production path nor a test reaches that code, say so and name the callers and tests you checked.
+3. Name the production entry points and the tests that reach the code the proposed fix changes. A production path, or a test path, keeps the candidate eligible. Test hardening and test fixes stay eligible when a test reaches the code. When the finding depends on a stored value, Reach follows the reachable stored value rule in [../review-core/oracle.md](../review-core/oracle.md) §2a. A scratch test that changes that value does not make the finding reachable. When neither a production path nor a test reaches that code, say so and name the callers and tests you checked.
 4. Decide: `confirmed` (the path exists and the control does not hold), `needs_validation` (source-grounded but you cannot confirm the precondition or the sink's behaviour), `rejected` (the control holds, or the path does not exist; give the reason). A confirmed candidate whose proposed fix neither a production path nor a test reaches is still `confirmed`, and the parent writes its status as `Overstated`.
 5. For `confirmed`: propose a severity with the rubric and the proving test — the input at the boundary and the assertion that fails today. Do not invent a severity for `needs_validation`. Name the new branches, state, locks, helpers and error paths the proposed fix would add, against those already in the functions on the path. A performance win is named only with a measurement. The parent turns that proving test into the oracle and, when a local unit or mock test can reach the path, runs it in Phase 3b ([../review-core/oracle.md](../review-core/oracle.md)).
 

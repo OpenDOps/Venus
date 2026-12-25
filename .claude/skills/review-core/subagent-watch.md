@@ -51,6 +51,9 @@ python3 .claude/skills/review-core/scripts/watch-agents.py <workdir>/agents.watc
   - `STALL_IDLE label="..." agent=<id> phase=<api_wait|tool_wait|starting|unknown> since_progress=<s>s artifact=<state>(<bytes>B)` — emitted once per progress epoch when neither JSONL progress nor artifact mtime moved for `idle_seconds`.
   - `COMPLETE label="..." agent=<id> artifact=<state>(<bytes>B)` — emitted once when the artifact flips to `status: complete` or the agent finishes.
   - `ALL_COMPLETE` — emitted when every active row is complete, exiting `0`.
+  - `OVER_BUDGET label="..." agent=<id> active=<s>s` — with `--budget-seconds`, once an agent has been awake that long. The parent stops it; [challenge.md](challenge.md) §2 says what happens to its rows.
+  - `SLEPT seconds=<n>` — the machine slept. Sleep counts neither toward `since_progress` nor toward the budget, so a wake is not a stall.
+- A single agent with a time budget is watched too, not only a parallel wave.
 
 ---
 

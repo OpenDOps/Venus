@@ -227,6 +227,7 @@ The parent sends no hypothesis about *how* to implement beyond the review's fix 
 - `07-fixes/<fix-id>-test.md` — written by the fix agent before a test change, or by the parent when the committed test differs from the scratch proof: what was wrong, the old assertion, the new assertion, why the new test still fails on the unfixed code, and the diff.
 - `07-fixes/<fix-id>-recheck.md` — written by `recheck <id>`: the verdict (`accepted`, `test adjusted`, `test weakened`, `fix incomplete`) and the evidence it read.
 - `07-fixes/logs/` — every test run, written as it happens through `scripts/tlog.sh`: `<fix-id>-<kind>-<n>.log` per command (kinds: `regression`, `unit`, `e2e`, `measure`, `verify`, `unfixed`, `merge`; `e2e` runs add `<…>-services.log` for the slot's services), per stall a folder `<fix-id>/stall-<n>/` with the evidence and `NEXT`.
+- `09-closures.json`, `09-closures.md`, `09-closure-logs/`, in the work directory — which other issues each merge closed, reopened or left open (§16); written by `issue-closure.py`.
 - `07-fixes/slots/` — one `<fix-id>.slot` per e2e slot (project, directory, compose files, env file, port range) and its env file; `slot.sh sweep` reads them.
 - `07-fixes/99-integration.md` — per unit: merged commit on the base or the reason it was not merged (conflict files, failing test), the test results after the merge, the stalls, worktrees and slots removed or kept; the last wave with its checks; written as units merge, not at the end.
 - `<review-stem>-refindings<n>.md`, beside the review — the findings and the refound decisions of one run (§13): the Decisions block (`R-Dn`, blocking or not, Open or Taken), the findings (`RFn`), a hold's intersection analysis; written by the parent only, one finding at a time, as soon as the finding artifact exists. An `Overstated` issue is not written here.
@@ -344,10 +345,11 @@ Every status is written as the shared template defines it, with its color marker
 | the agent is briefed, the worktree is cut | `🟡 In progress` | `**Status:** 🟡 In progress (since YYYY-MM-DD, implement-fixes, branch `fix/<stem>-<id>`).` |
 | the artifact says `testing`, or the first test log after the change has its `START` record | `🟡 Testing` | `**Status:** 🟡 Testing (since YYYY-MM-DD: the change is written, the tests run).` |
 | merged into the base | `🟢 Done` | `**Status:** 🟢 Done (YYYY-MM-DD, commit `<sha>` on `<base>`).` then an `**Actual (YYYY-MM-DD, commit `<sha>`).**` paragraph |
+| another fix removed its cause (§16) | `🟢 Done (closed by <id>)` | `**Status:** 🟢 Done (closed by <id>, YYYY-MM-DD, commit `<sha>`).` then an `**Actual**` paragraph: what removed the cause, and which test covers it now |
 | failed, or blocked from inside the run | back to `🔴 Open` | `**Status:** 🔴 Open. <one line: what failed, where the logs are>` |
 | waits for something outside the run, a parked unit included | `🟡 Blocked` | `**Status:** 🟡 Blocked (<what is missing, who provides it>).` |
 | held by a blocking refound decision (§13.3) | `🟡 Paused (R-Dn: <refindings file>)` | `**Status:** 🟡 Paused (R-Dn: <refindings file>).` |
-| re-estimate finds the win small and the complexity at least doubled, or neither a production path nor a test reaches the code the fix changes (§14) | `🟢 Overstated` | `**Status:** 🟢 Overstated (YYYY-MM-DD: <the reason, with the callers and tests checked, or the two counts>).` |
+| re-estimate finds the win small and the complexity at least doubled, neither a production path nor a test reaches the code the fix changes, or the only reaching test changed a stored value and the stored value is neither Shown nor Build-only (§14). A Build-only issue is not marked here: it waits for its open decision | `🟢 Overstated` | `**Status:** 🟢 Overstated (YYYY-MM-DD: <the reason, with the callers and tests checked, or the two counts>).` |
 
 The `**Actual:**` paragraph is written by the parent from the unit's artifact, and it carries what the issue asked for:
 
@@ -448,7 +450,7 @@ A held unit's row and Status line read `🟡 Paused (R-Dn: <refindings file>)`; 
 
 The parent re-estimates every eligible code fix on the base as it is then, before the worktree is cut, and writes the result into `07-fixes/<fix-id>.md`. A documentation-only issue is re-estimated for reach only: the document a reader or a check uses is the path.
 
-1. **Reach.** Name the production callers and the tests that reach the code the fix changes. The fix is eligible when a production path reaches that code, or when a test reaches it. Test hardening and test fixes stay eligible when a test reaches the code. When neither a production path nor a test reaches it, mark the issue `🟢 Overstated`, write the callers and tests that were checked, and do not implement the fix. This case is not a refinding.
+1. **Reach.** Name the production callers and the tests that reach the code the fix changes. The fix is eligible when a production path reaches that code, or when a test reaches it. Test hardening and test fixes stay eligible when a test reaches the code. When the finding depends on a stored value, a scratch test that changes that value does not keep the fix eligible. The issue follows the reachable stored value rule in [../review-core/oracle.md](../review-core/oracle.md) §2a. When neither a production path nor a test reaches it, mark the issue `🟢 Overstated`, write the callers and tests that were checked, and do not implement the fix. This case is not a refinding.
 2. **The fix itself.** Re-read the taken decision and the **Fix**. If the fix does not match the code, or a smaller fix exists that the taken option does not allow, mark the issue `🟡 Paused` and append the finding to the current refindings file. The parent does not choose a new option.
 3. **Complexity and win.** Count the new branches, new state, new locks, new helpers and new error paths the fix would add, against those already in the functions named in **Where**. The complexity has doubled when the fix adds at least as much of that as those functions already contain. A correctness or security defect that a production caller or a test can hit is a large win. A performance issue is a large win only when a measurement shows it; the measurement runs before the fix is accepted. A log line, a counter with no reader, or a check for a state neither production nor a test reaches is a small win. A small win together with doubled complexity is `🟢 Overstated`, with both counts in the note. This case is not a refinding.
 
@@ -491,4 +493,14 @@ The rechecker reads the review oracle, the kept scratch proof, the committed tes
 | `fix incomplete` | the test is sound; the production change does not make the oracle pass for the right reason |
 
 The merge waits for `accepted` or `test adjusted`. A `test weakened` or `fix incomplete` verdict returns the issue to `Open`.
+
+## 16. Issues a fix closed or broke
+
+The rule and the script are in [../review-core/closure.md](../review-core/closure.md). In a run:
+
+1. Before the first unit starts, `issue-closure.py <workdir> check` exits 0. A review written before `oracle.json` existed gets one beside each scratch proof first, from its `README.md`.
+2. When a unit is merged, its `oracle.json` points to the promoted test ([../review-core/oracle.md](../review-core/oracle.md) §5). Then `run --before <base before the merge> --after <base after it> --fix <id>`. These are test and build commands: none runs inside a measurement window. Results at a commit are kept, so the next merge reuses this one's `after`.
+3. The parent reads each pending row and runs `resolve`. `closed`: the issue is recorded (§11), and its unit is removed from the plan if it has not started. When its agent is running, the agent finishes; a diff that is now only the test is merged as the regression test, and one that still changes production code means the issue was not closed.
+4. `regression`: an interaction between two units, handled as §8 item 4.
+5. At the end, `status` exits 0 and `clean` removes the worktree. With `--no-merge` there is no merged base to test: the report says that closures were not checked.
 

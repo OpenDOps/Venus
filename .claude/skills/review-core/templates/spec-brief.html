@@ -40,6 +40,9 @@
   th:first-child, td:first-child { text-align: left; }
   th { color: var(--muted); font-weight: 600; }
   tr.landed td { font-weight: 600; }
+  td.benefit-up { color: var(--good); font-weight: 600; }
+  .higher { margin: 10px 0 0; padding-left: 22px; }
+  .higher li { margin: 4px 0; }
   ol { padding-left: 22px; }
   .error { color: var(--bad); }
   footer { margin-top: 40px; color: var(--muted); font-size: 13px; }
@@ -81,14 +84,16 @@
   function paragraphs(list) { return (list || []).map(function (text) { return el("p", {}, [text]); }); }
   function num(value) { return String(Math.round(value * 100) / 100); }
 
-  function scoreTable(rows) {
+  function scoreTable(rows, landedBenefit) {
     var head = el("tr", {}, ["Solution", "Overall", "Benefit", "Risk", "Complexity"].map(function (name) {
       return el("th", {}, [name]);
     }));
     var body = rows.map(function (row) {
       var label = row.label + (row.estimate ? " (estimate)" : "");
+      var benefitUp = landedBenefit !== undefined && row.id !== "LANDED" && row.benefit > landedBenefit;
       return el("tr", { "class": row.id === "LANDED" ? "landed" : "" }, [
-        el("td", {}, [label]), el("td", {}, [num(row.overall)]), el("td", {}, [num(row.benefit)]),
+        el("td", {}, [label]), el("td", {}, [num(row.overall)]),
+        el("td", { "class": benefitUp ? "benefit-up" : "" }, [num(row.benefit)]),
         el("td", {}, [num(row.risk)]), el("td", {}, [row.complexity + " / 5"])
       ]);
     });
@@ -119,6 +124,15 @@
     brief.estimate ? el("span", { "class": "pill warn" }, ["Some scores are estimates"]) : el("span")
   ]));
   if (brief.verdictText) page.appendChild(el("div", { "class": "callout" + (tone === "good" ? " good" : "") }, [brief.verdictText]));
+  var higher = brief.higherBenefit || [];
+  if (higher.length) {
+    page.appendChild(el("p", {}, ["**Higher benefit.**"]));
+    page.appendChild(el("ul", { "class": "higher" }, higher.map(function (row) {
+      return el("li", {}, [row.label + ": Benefit " + num(row.benefit) + " against " + num(row.landedBenefit) + ". " + (row.text || "")]);
+    })));
+  } else {
+    page.appendChild(el("p", {}, ["**Higher benefit.** None. No alternative has a higher Benefit than the landed design."]));
+  }
 
   var stats = [];
   if (landed) stats.push([num(landed.overall), "Overall, change completely landed"]);
@@ -147,11 +161,24 @@
   var design = brief.design || {};
   if (landed) {
     page.appendChild(el("h3", {}, ["The PR design"]));
-    page.appendChild(scoreTable(head ? [landed, head] : [landed]));
+    page.appendChild(scoreTable(head ? [landed, head] : [landed], landed.benefit));
     if (head && Math.abs(head.overall - 5) <= 0.5) page.appendChild(el("p", { "class": "muted" }, [
       "A change that does nothing and risks nothing scores 5 on this scale."]));
     if (design.missing) page.appendChild(el("p", {}, [design.missing]));
     paragraphs(design.paragraphs).forEach(function (p) { page.appendChild(p); });
+  }
+
+  if ((brief.parts || []).length) {
+    page.appendChild(el("h3", {}, ["Parts of the change"]));
+    brief.parts.forEach(function (part) {
+      page.appendChild(el("h3", {}, [part.label || part.id]));
+      var rows = [];
+      if (part.landed) rows.push({ id: "LANDED", label: "This part, completely landed", overall: part.landed.overall, benefit: part.landed.benefit, risk: part.landed.risk, complexity: part.landed.complexity });
+      if (part.best) rows.push({ id: part.id, label: "Best alternative for this part", overall: part.best.overall, benefit: part.best.benefit, risk: part.best.risk, complexity: part.best.complexity });
+      if (rows.length) page.appendChild(scoreTable(rows, part.landed ? part.landed.benefit : undefined));
+      if (part.verdict) page.appendChild(el("p", {}, ["**Verdict.** " + part.verdict]));
+      if (part.text) page.appendChild(el("p", {}, [part.text]));
+    });
   }
 
   page.appendChild(el("h3", {}, ["Alternatives, most preferable first"]));
@@ -160,9 +187,19 @@
       var row = solutions[alt.id];
       if (!row) return;
       page.appendChild(el("h3", {}, [(index + 1) + ". " + alt.title]));
-      page.appendChild(scoreTable([row, landed]));
+      page.appendChild(scoreTable([row, landed], landed.benefit));
       if (alt.preferable) page.appendChild(el("p", {}, ["**Preferable to the PR.**"]));
       paragraphs(alt.paragraphs).forEach(function (p) { page.appendChild(p); });
+      [["How Benefit was estimated", alt.benefitHow], ["How Risk was estimated", alt.riskHow],
+       ["What is better than the landed change", alt.better],
+       ["What is worse than the landed change", alt.worse]].forEach(function (pair) {
+        if (!pair[1]) return;
+        page.appendChild(el("p", {}, ["**" + pair[0] + ".** " + pair[1]]));
+      });
+      if ((alt.risks || []).length) {
+        page.appendChild(el("p", {}, ["**Risks.**"]));
+        page.appendChild(el("ul", {}, alt.risks.map(function (risk) { return el("li", {}, [risk]); })));
+      }
     });
   } else {
     page.appendChild(el("p", {}, [brief.noAlternatives || "No alternative came close."]));

@@ -58,7 +58,7 @@ approves it, or `--auto-approve-specs` does for what it may; only `spec-worktree
 Ids stay in this file, the specification report and the review — never in a document or a commit message.
 
 | id | from | file | section | relation | basis | auto-approvable | status | commit | depends | decided |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 """
 
 

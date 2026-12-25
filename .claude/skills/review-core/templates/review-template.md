@@ -16,11 +16,11 @@ which also checks every anchor and removes the parts. Delete these comments and 
 
 ## Specification audit
 
-**Gate:** <pass | pass-with-proposals | limited> — <the reasons on one line>. **Problem:** <PB1 — spec `addressed`, code `solved` (E2); PB2 — spec `unclear`, code `not solved` → issue M3>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Each `Risky` or `Undesirable` change, one line: `V3` R4 retry — **Risky**: mitigations in the report.> **Spec changes:** open <n>, approved <n>, rejected <n> — `<workdir>/06-spec-changes.md`; next: `spec-apply approve <workdir> <ids>`. **Side effects verified here:** <S1 on R9 — verified in Step 4a: <result>; or "none open">. Brief: `<workdir>/spec-brief.md`, page `<workdir>/spec-brief.html`. Report: `<workdir>/spec-report.md`.
+**Gate:** <pass | pass-with-proposals | limited | redesign-part> — <the reasons on one line>. **Problem:** <PB1 — spec `addressed`, code `solved` (E2); PB2 — spec `unclear`, code `not solved` → issue M3>. **Changes:** <n> assessed — desirable <n>, neutral <n>, conditional <n>, risky <n>, undesirable <n>. <Each `Risky` or `Undesirable` change, one line: `V3` R4 retry — **Risky**: mitigations in the report.> **Spec changes:** open <n>, approved <n>, rejected <n> — `<workdir>/06-spec-changes.md`; next: `spec-apply approve <workdir> <ids>`. **Side effects verified here:** <S1 on R9 — verified in Step 4a: <result>; or "none open">. Brief: `<workdir>/spec-brief.md`, page `<workdir>/spec-brief.html`. Report: `<workdir>/spec-report.md`.
 
 This review checks [<doc>](<relative-path>) (<scope>) against its implementation (<YYYY-MM-DD>) using `<design-code-review-v2 | security-audit-review>`. Rule register: `.review-work/<review-stem>/01-rules.md` (levels present: <…>). Specification: <audited on YYYY-MM-DD, result … | assumed audited | audited on YYYY-MM-DD, changed since: … | limited: intent inferred from code>.
 
-**Method.** <Design review: static read + edge-case verification tests run / suites not run; scratch proofs kept under `.review-work/<stem>/tests/`. Security review: scanners run with versions, hunter and verifier counts, local oracle tests run for confirmed findings a unit or mock test can reach, live probing not run>. <A PR whose author is not a member of the repository: its code was not run — every experiment `Blocked (untrusted author)` — | its code ran only in a container (`--run-untrusted`).> Rechecked and found clean: <areas verified clean>. <Sibling-review linking note or "Blind run: sibling reviews were not read.">
+**Method.** <Design review: static read + edge-case verification tests run / suites not run; scratch proofs kept under `.review-work/<stem>/tests/`. Security review: scanners run with versions, hunter and verifier counts, local oracle tests run for confirmed findings a unit or mock test can reach, live probing not run>. <A PR whose author is not a member of the repository: its code was not run — every experiment `Blocked (untrusted author)`, confirmation did not run — | its code ran only in a container (`--run-untrusted`, or a yes to the Step 1a question).> Rechecked and found clean: <areas verified clean>. <Sibling-review linking note or "Blind run: sibling reviews were not read.">
 
 **Code map.**
 
@@ -28,7 +28,7 @@ This review checks [<doc>](<relative-path>) (<scope>) against its implementation
 | --- | --- |
 | [<file>](<relative-path>) | <functions / responsibility> |
 
-Code is referenced by file and function name, because line numbers move. **Live** issues happen under current defaults; **Latent** issues name their precondition.
+Code is referenced by file and function name, because line numbers move. **Live** issues happen under current defaults; **Latent** issues name their precondition. "Usually" or "rare" does not make a shown production path Latent.
 
 **Progress (<YYYY-MM-DD>).** Open: C1–C…, H1–H…, M1–M…, L1–L…. Open decisions: D1–D…. Verification experiments: <confirmed> confirmed, <disproved> disproved, <blocked> blocked.
 
@@ -47,6 +47,7 @@ One of the two, from `02-context.md`. A design review writes the Domain Context 
 | **Trust boundaries & actors** | <every input producer and entry boundary> |
 | **Dev-vs-production delta** | <local/test assumptions vs. real deployment conditions> |
 | **Stateful entities & knobs** | <state machines, persistent stores, tunable limits/timeouts> |
+| **Calling framework & call order** | <each framework that calls the code: entry, call order, locks held, inline or async; or none> |
 
 ## Decisions
 
@@ -99,6 +100,18 @@ Ordered by severity. Role tags: `Architect`, `Security`, `Performance`, `Cross-r
 | [L1](#l1-<slug>) | Low | <Short issue title> | Performance | Live | — | 🔴 Open |
 | [L2](#l2-<slug>) | Low | <Short issue title> | Architect / Reuse | Latent (next edit to either copy) | — | 🔴 Open |
 
+### Manual checks
+
+<Only when `04-stored-values.md` has them; copy its table. A person answers each once, and the answer closes or re-rates every issue that waits for it.>
+
+| Check | Question | Where to look | Who can answer | Waits for it |
+| --- | --- | --- | --- | --- |
+| MC1 | <Is any data stored by `<build>` still kept, and will this change read it?> | <table or host> | <who> | [L3](#l3-<slug>) |
+
+### Rebase notes
+
+<Only when the target branch is newer than the reviewed base and conflicts with the change. One line each: what collides, in which files, what the author must change. These are not issues.>
+
 ## Fix order
 
 1. **C1.** <Why first.>
@@ -115,9 +128,11 @@ The order is the reviewer's, by risk and dependency. It is the tie-break between
 
 **Where:** [<spec section>](<relative-path>) (<quoted rule>); rules <R7>, <R12> from the register. Code: `<fn_a>`, `<fn_b>` in [<file>](<relative-path>). <A reuse issue lists every copy here, each tagged `delegates` or `independent`, and names the one implementation or says there is none.>
 
-**Reach.** <The production callers and the tests that reach the code the fix changes. A production path, or a test path, keeps the issue eligible. Test hardening and test fixes stay eligible when a test reaches the code. When neither a production path nor a test reaches it, the status is `Overstated` and this line names the callers and tests that were checked.>
+**Reach.** <The production callers and the tests that reach the code the fix changes. When a framework calls that code, name the framework sequence that reaches the defect, with the framework steps in order. A production path, or a test path, keeps the issue eligible. Test hardening and test fixes stay eligible when a test reaches the code. When the finding depends on a stored value, Reach follows the reachable stored value rule in oracle.md §2a: name the writer, the code that writes the value, and the source showing that this writer runs, or has run, against a store the reviewed code reads. A scratch test that changes that value does not make the finding reachable. The status follows that rule. When neither a production path nor a test reaches it, the status is `Overstated` and this line names the callers and tests that were checked.>
 
 **Fix cost.** <The new branches, state, locks, helpers and error paths the fix would add, against those already in the functions named in Where. A performance win is named only with a measurement. When the win is small and the complexity at least doubles, the status is `Overstated` and this line holds both counts.>
+
+**Barrier.** <A reuse issue only; delete the line otherwise.> Copies differ: <yes | no>. Keeps them apart: <none | `<symbol>` is unexported, import allowed; source `<file>::<symbol>`>. Drift caught: <yes, `<TestA>` (our copy, by mutation), `<TestB>` (runs both) | no | blocked (<why>)>.
 
 **Affects.** <What breaks for users, operators, durability, or availability.>
 
@@ -139,7 +154,7 @@ sequenceDiagram
 
 1. <Concrete change 1.>
 2. <Concrete change 2.>
-3. **Test:** kind `<negative|pin|measure|blocked|none>`. Input: `<the input that hits the defect>`. Assertion: `<what fails on the reviewed code>`. Observed: `<exact failure, or blocked with the missing harness>` (experiment E1). Scratch proof: `.review-work/<stem>/tests/<issue-id>/` when one ran. After the fix: `<the post-fix expectation>`.
+3. **Test:** kind `<negative|pin|measure|blocked|none>`, level `<unit|framework>` for a negative test. Input: `<the input that hits the defect>`. Assertion: `<what fails on the reviewed code>`. Observed: `<exact failure, or blocked with the missing harness>` (experiment E1). Scratch proof: `.review-work/<stem>/tests/<issue-id>/` when one ran. After the fix: `<the post-fix expectation>`.
 
 **Trade-offs.** <Cost or edge case of the fix.>
 
@@ -168,7 +183,7 @@ A design review: edge-case tests derived from the Domain Context Profile and exe
 
 | Documented scenario / rule | Test function | Proves | Gaps / timing risks |
 | --- | --- | --- | --- |
-| <Scenario or rule> | `<test_fn>` | <What it checks> | <What it misses or races on> |
+| <Scenario or rule> | `<test_fn>` | <What it checks> | <the production inputs and entry the listed tests never send; — only when every named input of the rule is sent through the production entry> |
 
 ## Doc updates
 
